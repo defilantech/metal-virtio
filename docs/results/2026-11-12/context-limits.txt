@@ -1,0 +1,13 @@
+ctx=65536 short=[Hello there, my friend. ] long={"prompt_tokens":25628,"prompt_tps":618,"gen_tps":23,"reply":"The kubelet monitors pods assigned to its node, pulls images, starts containers "}
+-- memory (27B loaded, ctx 65536, after a 16k-token prompt); helper pid 62635, VM pid 89529:
+  helper: container-runtime-linux [62635]: 64-bit    Footprint: 181 MB (16384 bytes per page)
+  helper:   Dirty      Clean  Reclaimable    Regions    Category
+  helper: 8512 KB        0 B       384 KB        266    IOAccelerator (graphics)
+  helper:  112 KB        0 B          0 B          3    IOAccelerator
+  helper:     0 B        0 B          0 B          1    IOSurface
+  vm: com.apple.Virtualization.VirtualMachine [89529]: 64-bit    Footprint: 16 GB (16384 bytes per page)
+  vm:  181 KB        0 B          0 B       1233    unused dyld shared cache area
+  guest: MemTotal:       16489568 kB
+  guest: MemFree:          136224 kB
+  guest: Cached:         15345992 kB
+ctx=98304 short=[Hello there, my friend. ] long={"prompt_tokens":25628,"prompt_tps":584,"gen_tps":23.2,"reply":"The kubelet monitors pods assigned to its node, pulls images, starts containers "}

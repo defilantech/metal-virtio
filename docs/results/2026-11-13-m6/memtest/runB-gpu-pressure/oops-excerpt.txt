@@ -1,0 +1,41 @@
+mvgpu login: [   51.978112] Internal error: Oops - Undefined instruction: 0000000002000000 [#1] SMP
+[   51.982041] Modules linked in: binfmt_misc nls_ascii nls_cp437 vfat fat cfg80211 rfkill isofs cdrom aes_ce_blk aes_ce_cipher crct10dif_ce polyval_ce polyval_generic virtio_gpu ghash_ce gf128mul virtio_dma_buf sha3_ce drm_shmem_helper sha512_ce sha512_arm64 sha2_ce drm_kms_helper sha256_arm64 sha1_ce evdev drm configfs efi_pstore nfnetlink vsock_loopback vmw_vsock_virtio_transport_common vsock efivarfs virtio_rng ip_tables x_tables autofs4 ext4 crc16 mbcache jbd2 crc32c_generic virtio_net net_failover failover virtio_blk
+[   51.986946] CPU: 6 UID: 1000 PID: 762 Comm: llama-bench Not tainted 6.12.116+deb13-arm64 #1  Debian 6.12.116-1
+[   51.987840] Hardware name: Apple Inc. Apple Virtualization Generic Platform, BIOS 2167.0.0.0.0 10/03/2026
+[   51.987864] pstate: 23400005 (nzCv daif +PAN -UAO +TCO +DIT -SSBS BTYPE=--)
+[   51.987897] pc : drm_mm_interval_tree_add_node+0x0/0x140 [drm]
+[   51.990980] lr : drm_mm_insert_node_in_range+0x2e8/0x500 [drm]
+[   51.991020] sp : ffff8000815eb870
+[   51.991041] x29: ffff8000815eb8c0 x28: ffffffffffffffff x27: 0000000000100000
+[   51.991065] x26: 00000000100fff00 x25: 0000000000000400 x24: ffff192882599ac0
+[   51.991082] x23: ffff192882599ac0 x22: ffff192883573440 x21: ffff192883573420
+[   51.991098] x20: 0000000000100000 x19: ffff192882599aa0 x18: 0000000000000000
+[   51.991115] x17: 0000000000000000 x16: ffffd74168ade9e0 x15: 0000ffffd4b2c1b0
+[   51.991135] x14: 0000000000000000 x13: 0000000000000000 x12: 0000000000000000
+[   51.991153] x11: 0000000000000000 x10: 000000000e200080 x9 : 0000000000100000
+[   51.991169] x8 : 00000000100fff00 x7 : 0000000000000000 x6 : ffffffffffffffff
+[   51.991226] x5 : 0000000000000000 x4 : ffff192882599ac0 x3 : 000000000fffff00
+[   51.991258] x2 : ffff192882599ac0 x1 : ffff192883573420 x0 : ffff192882599aa0
+[   51.991377] Call trace:
+[   51.991395]  drm_mm_interval_tree_add_node+0x0/0x140 [drm]
+[   51.991498]  drm_vma_offset_add+0xb4/0xd0 [drm]
+[   51.991561]  drm_gem_create_mmap_offset+0x2c/0x40 [drm]
+[   51.991606]  virtio_gpu_vram_create+0x7c/0x280 [virtio_gpu]
+[   51.991650]  virtio_gpu_resource_create_blob_ioctl+0x264/0x2e0 [virtio_gpu]
+[   51.991713]  drm_ioctl_kernel+0xc8/0x140 [drm]
+[   51.991807]  drm_ioctl+0x250/0x550 [drm]
+[   51.991846]  __arm64_sys_ioctl+0xbc/0x100
+[   51.995573]  invoke_syscall+0x60/0xe0
+[   51.995819]  el0_svc_common.constprop.0+0x48/0xf0
+[   51.995838]  do_el0_svc+0x24/0x38
+[   51.995860]  el0_svc+0x38/0x148
+[   51.996606]  el0t_64_sync_handler+0xc8/0xe0
+[   51.996718]  el0t_64_sync+0x190/0x198
+[   51.996782] Code: 00000000 00000000 00000000 00000000 (00000000) 
+[   51.996811] ---[ end trace 0000000000000000 ]---
+[   73.010072] rcu: INFO: rcu_sched self-detected stall on CPU
+[   73.012434] rcu: 	1-....: (4498 ticks this GP) idle=ed34/1/0x4000000000000000 softirq=1029/1029 fqs=1974
+[   73.012606] rcu: 	(t=5251 jiffies g=-15 q=346 ncpus=8)
+[   73.012757] CPU: 1 UID: 1000 PID: 768 Comm: llama-bench Tainted: G      D            6.12.116+deb13-arm64 #1  Debian 6.12.116-1
+...
+fault lines in this console: 6

@@ -1,0 +1,41 @@
+[ 7232.653598] Unable to handle kernel NULL pointer dereference at virtual address 0000000000000008
+[ 7232.653727] Mem abort info:
+[ 7232.653755]   ESR = 0x0000000096000004
+[ 7232.653775]   EC = 0x25: DABT (current EL), IL = 32 bits
+[ 7232.653804]   SET = 0, FnV = 0
+[ 7232.653823]   EA = 0, S1PTW = 0
+[ 7232.653840]   FSC = 0x04: level 0 translation fault
+[ 7232.653860] Data abort info:
+[ 7232.653890]   ISV = 0, ISS = 0x00000004, ISS2 = 0x00000000
+[ 7232.653912]   CM = 0, WnR = 0, TnD = 0, TagAccess = 0
+[ 7232.653932]   GCS = 0, Overlay = 0, DirtyBit = 0, Xs = 0
+[ 7232.653954] user pgtable: 4k pages, 48-bit VAs, pgdp=0000000104016000
+[ 7232.653985] [0000000000000008] pgd=0000000000000000, p4d=0000000000000000
+[ 7232.654025] Internal error: Oops: 0000000096000004 [#1] SMP
+[ 7232.654056] Modules linked in: binfmt_misc nls_ascii nls_cp437 vfat fat cfg80211 rfkill isofs cdrom aes_ce_blk aes_ce_cipher crct10dif_ce polyval_ce polyval_generic virtio_gpu ghash_ce gf128mul virtio_dma_buf sha3_ce drm_shmem_helper sha512_ce sha512_arm64 drm_kms_helper sha2_ce sha256_arm64 sha1_ce evdev drm configfs efi_pstore nfnetlink vsock_loopback vmw_vsock_virtio_transport_common vsock efivarfs virtio_rng ip_tables x_tables autofs4 ext4 crc16 mbcache jbd2 crc32c_generic virtio_net net_failover virtio_blk failover
+[ 7232.654491] CPU: 4 UID: 0 PID: 96 Comm: kworker/4:1 Not tainted 6.12.116+deb13-arm64 #1  Debian 6.12.116-1
+[ 7232.654593] Hardware name: Apple Inc. Apple Virtualization Generic Platform, BIOS 2167.0.0.0.0 10/03/2026
+[ 7232.654676] Workqueue: events delayed_vfree_work
+[ 7232.654786] pstate: 63400005 (nZCv daif +PAN -UAO +TCO +DIT -SSBS BTYPE=--)
+[ 7232.654872] pc : rb_insert_color+0x10/0x148
+[ 7232.654933] lr : insert_vmap_area+0xb8/0x148
+[ 7232.654997] sp : ffff80008113bc90
+[ 7232.655025] x29: ffff80008113bc90 x28: ffff2cfee5ff0d80 x27: 0000000000000000
+[ 7232.655113] x26: 0000000000000000 x25: ffff2cfc8003ab40 x24: ffff2cfc80039300
+[ 7232.655198] x23: ffffa22f80c6c000 x22: 000000000000400d x21: ffff2cfc902cf658
+[ 7232.655276] x20: ffff2cfc83445580 x19: ffff2cfc902cf630 x18: ffff8000b0b83920
+[ 7232.655366] x17: 0000000000000001 x16: ffffffffffffffff x15: 0000ffff9ce8d000
+[ 7232.655443] x14: 0000000000000000 x13: 0000000000000030 x12: 0101010101010101
+[ 7232.655517] x11: 7f7f7f7f7f7f7f7f x10: fefefefefefefeff x9 : ffffa22f7eee0ca8
+[ 7232.655600] x8 : 8080808080808080 x7 : ffff8000b0b80000 x6 : ffff2cfc83445570
+[ 7232.655681] x5 : ffff2cfc83445568 x4 : 0000000000000000 x3 : 0000000000000000
+[ 7232.655770] x2 : ffff2cfc83445568 x1 : ffff2cfc8003ab28 x0 : ffff2cfc902cf640
+[ 7232.655846] Call trace:
+[ 7232.655881]  rb_insert_color+0x10/0x148
+[ 7232.655926]  free_vmap_area_noflush+0xf8/0x248
+[ 7232.655993]  remove_vm_area+0x50/0x88
+[ 7232.656042]  vfree+0x4c/0x300
+[ 7232.656098]  delayed_vfree_work+0x44/0x60
+[ 7232.656159]  process_one_work+0x178/0x3e0
+...
+fault lines in this console: 10

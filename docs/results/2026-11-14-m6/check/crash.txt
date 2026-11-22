@@ -1,0 +1,3 @@
+committing with an encoder open
+after the fatal call: the program is still running; the device answers 0
+mtlcpp: host: executor stopped: killed by signal 6

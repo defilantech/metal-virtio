@@ -1,0 +1,109 @@
+round=1 model=Qwen3.8-27B-Q4_K_M mode=native start=08:07:46
+| qwen35 27B Q4_K - Medium       |  17.66 GiB |    26.90 B | MTL,BLAS   |       6 |           pp512 |        783.53 ± 0.57 |
+| qwen35 27B Q4_K - Medium       |  17.66 GiB |    26.90 B | MTL,BLAS   |       6 |           tg128 |         26.40 ± 0.31 |
+round=1 model=Qwen3.8-27B-Q4_K_M mode=vm start=08:08:16
+| qwen35 27B Q4_K - Medium       |  17.66 GiB |    26.90 B | MTL        |  -1 |           pp512 |        725.26 ± 9.22 |
+| qwen35 27B Q4_K - Medium       |  17.66 GiB |    26.90 B | MTL        |  -1 |           tg128 |         25.34 ± 0.72 |
+round=1 model=Qwen3.8-27B-Q4_K_M mode=container start=08:08:53
+| qwen35 27B Q4_K - Medium       |  17.66 GiB |    26.90 B | MTL        |  -1 |           pp512 |       699.08 ± 27.41 |
+| qwen35 27B Q4_K - Medium       |  17.66 GiB |    26.90 B | MTL        |  -1 |           tg128 |         26.12 ± 0.45 |
+round=1 model=Qwen3.8-27B-Q4_K_M mode=pod start=08:10:03
+| qwen35 27B Q4_K - Medium       |  17.66 GiB |    26.90 B | MTL        |  -1 |           pp512 |        758.35 ± 6.10 |
+| qwen35 27B Q4_K - Medium       |  17.66 GiB |    26.90 B | MTL        |  -1 |           tg128 |         26.60 ± 0.35 |
+round=1 model=Qwen3-8B-Q4_K_M mode=native start=08:11:01
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL,BLAS   |       6 |           pp512 |      2702.01 ± 32.43 |
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL,BLAS   |       6 |           tg128 |         96.72 ± 2.46 |
+round=1 model=Qwen3-8B-Q4_K_M mode=vm start=08:11:10
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL        |  -1 |           pp512 |      2711.20 ± 34.78 |
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL        |  -1 |           tg128 |         96.74 ± 1.27 |
+round=1 model=Qwen3-8B-Q4_K_M mode=container start=08:11:19
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL        |  -1 |           pp512 |      2711.43 ± 30.35 |
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL        |  -1 |           tg128 |         97.84 ± 0.74 |
+round=1 model=Qwen3-8B-Q4_K_M mode=pod start=08:11:30
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL        |  -1 |           pp512 |      2723.76 ± 33.55 |
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL        |  -1 |           tg128 |         97.62 ± 0.72 |
+round=1 model=Qwen3-0.6B-Q8_0 mode=native start=08:11:40
+| qwen3 0.6B Q8_0                | 604.15 MiB |   596.05 M | MTL,BLAS   |       6 |           pp512 |     25840.84 ± 93.84 |
+| qwen3 0.6B Q8_0                | 604.15 MiB |   596.05 M | MTL,BLAS   |       6 |           tg128 |        386.04 ± 0.76 |
+round=1 model=Qwen3-0.6B-Q8_0 mode=vm start=08:11:42
+| qwen3 0.6B Q8_0                | 604.15 MiB |   596.05 M | MTL        |  -1 |           pp512 |    25138.08 ± 137.47 |
+| qwen3 0.6B Q8_0                | 604.15 MiB |   596.05 M | MTL        |  -1 |           tg128 |        365.91 ± 0.92 |
+round=1 model=Qwen3-0.6B-Q8_0 mode=container start=08:11:44
+| qwen3 0.6B Q8_0                | 604.15 MiB |   596.05 M | MTL        |  -1 |           pp512 |    25500.58 ± 156.39 |
+| qwen3 0.6B Q8_0                | 604.15 MiB |   596.05 M | MTL        |  -1 |           tg128 |        370.85 ± 0.73 |
+round=1 model=Qwen3-0.6B-Q8_0 mode=pod start=08:12:06
+| qwen3 0.6B Q8_0                | 604.15 MiB |   596.05 M | MTL        |  -1 |           pp512 |    25471.29 ± 176.84 |
+| qwen3 0.6B Q8_0                | 604.15 MiB |   596.05 M | MTL        |  -1 |           tg128 |        370.01 ± 2.11 |
+round=2 model=Qwen3.8-27B-Q4_K_M mode=native start=08:12:09
+| qwen35 27B Q4_K - Medium       |  17.66 GiB |    26.90 B | MTL,BLAS   |       6 |           pp512 |       616.04 ± 36.44 |
+| qwen35 27B Q4_K - Medium       |  17.66 GiB |    26.90 B | MTL,BLAS   |       6 |           tg128 |         24.74 ± 0.24 |
+round=2 model=Qwen3.8-27B-Q4_K_M mode=vm start=08:12:41
+| qwen35 27B Q4_K - Medium       |  17.66 GiB |    26.90 B | MTL        |  -1 |           pp512 |       629.97 ± 39.26 |
+| qwen35 27B Q4_K - Medium       |  17.66 GiB |    26.90 B | MTL        |  -1 |           tg128 |         24.97 ± 0.26 |
+round=2 model=Qwen3.8-27B-Q4_K_M mode=container start=08:13:19
+| qwen35 27B Q4_K - Medium       |  17.66 GiB |    26.90 B | MTL        |  -1 |           pp512 |      560.59 ± 131.30 |
+| qwen35 27B Q4_K - Medium       |  17.66 GiB |    26.90 B | MTL        |  -1 |           tg128 |         24.69 ± 0.37 |
+round=2 model=Qwen3.8-27B-Q4_K_M mode=pod start=08:14:10
+| qwen35 27B Q4_K - Medium       |  17.66 GiB |    26.90 B | MTL        |  -1 |           pp512 |       660.45 ± 22.09 |
+| qwen35 27B Q4_K - Medium       |  17.66 GiB |    26.90 B | MTL        |  -1 |           tg128 |         25.13 ± 0.30 |
+round=2 model=Qwen3-8B-Q4_K_M mode=native start=08:14:53
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL,BLAS   |       6 |           pp512 |       2442.19 ± 7.26 |
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL,BLAS   |       6 |           tg128 |         92.61 ± 1.25 |
+round=2 model=Qwen3-8B-Q4_K_M mode=vm start=08:15:01
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL        |  -1 |           pp512 |      2771.50 ± 34.02 |
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL        |  -1 |           tg128 |         91.75 ± 3.57 |
+round=2 model=Qwen3-8B-Q4_K_M mode=container start=08:15:11
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL        |  -1 |           pp512 |     2684.57 ± 185.18 |
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL        |  -1 |           tg128 |         90.63 ± 1.95 |
+round=2 model=Qwen3-8B-Q4_K_M mode=pod start=08:15:41
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL        |  -1 |           pp512 |     2752.45 ± 109.44 |
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL        |  -1 |           tg128 |         91.17 ± 1.81 |
+round=2 model=Qwen3-0.6B-Q8_0 mode=native start=08:15:58
+| qwen3 0.6B Q8_0                | 604.15 MiB |   596.05 M | MTL,BLAS   |       6 |           pp512 |    25844.25 ± 114.77 |
+| qwen3 0.6B Q8_0                | 604.15 MiB |   596.05 M | MTL,BLAS   |       6 |           tg128 |        384.83 ± 1.46 |
+round=2 model=Qwen3-0.6B-Q8_0 mode=vm start=08:16:00
+| qwen3 0.6B Q8_0                | 604.15 MiB |   596.05 M | MTL        |  -1 |           pp512 |    24897.28 ± 334.32 |
+| qwen3 0.6B Q8_0                | 604.15 MiB |   596.05 M | MTL        |  -1 |           tg128 |        366.50 ± 0.98 |
+round=2 model=Qwen3-0.6B-Q8_0 mode=container start=08:16:02
+| qwen3 0.6B Q8_0                | 604.15 MiB |   596.05 M | MTL        |  -1 |           pp512 |     25647.66 ± 30.55 |
+| qwen3 0.6B Q8_0                | 604.15 MiB |   596.05 M | MTL        |  -1 |           tg128 |        367.72 ± 0.74 |
+round=2 model=Qwen3-0.6B-Q8_0 mode=pod start=08:16:05
+| qwen3 0.6B Q8_0                | 604.15 MiB |   596.05 M | MTL        |  -1 |           pp512 |     25503.47 ± 52.87 |
+| qwen3 0.6B Q8_0                | 604.15 MiB |   596.05 M | MTL        |  -1 |           tg128 |       362.51 ± 24.28 |
+round=3 model=Qwen3.8-27B-Q4_K_M mode=native start=08:16:07
+| qwen35 27B Q4_K - Medium       |  17.66 GiB |    26.90 B | MTL,BLAS   |       6 |           pp512 |       679.41 ± 24.32 |
+| qwen35 27B Q4_K - Medium       |  17.66 GiB |    26.90 B | MTL,BLAS   |       6 |           tg128 |         25.22 ± 0.65 |
+round=3 model=Qwen3.8-27B-Q4_K_M mode=vm start=08:16:38
+| qwen35 27B Q4_K - Medium       |  17.66 GiB |    26.90 B | MTL        |  -1 |           pp512 |       665.64 ± 32.60 |
+| qwen35 27B Q4_K - Medium       |  17.66 GiB |    26.90 B | MTL        |  -1 |           tg128 |         25.15 ± 0.36 |
+round=3 model=Qwen3.8-27B-Q4_K_M mode=container start=08:17:16
+| qwen35 27B Q4_K - Medium       |  17.66 GiB |    26.90 B | MTL        |  -1 |           pp512 |      565.25 ± 105.45 |
+| qwen35 27B Q4_K - Medium       |  17.66 GiB |    26.90 B | MTL        |  -1 |           tg128 |         25.27 ± 0.39 |
+round=3 model=Qwen3.8-27B-Q4_K_M mode=pod start=08:18:25
+| qwen35 27B Q4_K - Medium       |  17.66 GiB |    26.90 B | MTL        |  -1 |           pp512 |       697.79 ± 18.98 |
+| qwen35 27B Q4_K - Medium       |  17.66 GiB |    26.90 B | MTL        |  -1 |           tg128 |         25.38 ± 0.52 |
+round=3 model=Qwen3-8B-Q4_K_M mode=native start=08:19:05
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL,BLAS   |       6 |           pp512 |     2488.26 ± 199.42 |
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL,BLAS   |       6 |           tg128 |         93.64 ± 2.24 |
+round=3 model=Qwen3-8B-Q4_K_M mode=vm start=08:19:14
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL        |  -1 |           pp512 |      2748.83 ± 26.65 |
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL        |  -1 |           tg128 |         94.65 ± 4.36 |
+round=3 model=Qwen3-8B-Q4_K_M mode=container start=08:19:23
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL        |  -1 |           pp512 |      2763.84 ± 11.24 |
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL        |  -1 |           tg128 |         97.75 ± 0.48 |
+round=3 model=Qwen3-8B-Q4_K_M mode=pod start=08:19:34
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL        |  -1 |           pp512 |      2757.71 ± 25.36 |
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL        |  -1 |           tg128 |         96.12 ± 3.24 |
+round=3 model=Qwen3-0.6B-Q8_0 mode=native start=08:19:44
+| qwen3 0.6B Q8_0                | 604.15 MiB |   596.05 M | MTL,BLAS   |       6 |           pp512 |    25816.88 ± 100.92 |
+| qwen3 0.6B Q8_0                | 604.15 MiB |   596.05 M | MTL,BLAS   |       6 |           tg128 |        385.98 ± 0.86 |
+round=3 model=Qwen3-0.6B-Q8_0 mode=vm start=08:19:45
+| qwen3 0.6B Q8_0                | 604.15 MiB |   596.05 M | MTL        |  -1 |           pp512 |    25182.03 ± 129.46 |
+| qwen3 0.6B Q8_0                | 604.15 MiB |   596.05 M | MTL        |  -1 |           tg128 |        367.35 ± 1.07 |
+round=3 model=Qwen3-0.6B-Q8_0 mode=container start=08:19:48
+| qwen3 0.6B Q8_0                | 604.15 MiB |   596.05 M | MTL        |  -1 |           pp512 |     25752.62 ± 56.25 |
+| qwen3 0.6B Q8_0                | 604.15 MiB |   596.05 M | MTL        |  -1 |           tg128 |        369.68 ± 0.60 |
+round=3 model=Qwen3-0.6B-Q8_0 mode=pod start=08:19:51
+| qwen3 0.6B Q8_0                | 604.15 MiB |   596.05 M | MTL        |  -1 |           pp512 |     25531.56 ± 61.38 |
+| qwen3 0.6B Q8_0                | 604.15 MiB |   596.05 M | MTL        |  -1 |           tg128 |        368.74 ± 4.45 |
+done 08:19:53

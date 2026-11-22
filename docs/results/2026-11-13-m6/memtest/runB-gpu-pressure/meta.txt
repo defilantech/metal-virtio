@@ -1,0 +1,3 @@
+start=1794606446 mode=gpu hog=16 dur=2400 vz=36584
+fault seen at 1794606502 (t+127 s)
+fault seen at 1794606512 (t+66 s)

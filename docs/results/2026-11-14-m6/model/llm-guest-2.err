@@ -1,0 +1,3 @@
+loaded 290 tensors in 193 ms
+prompt 5 tokens in 36.6 ms; decode 9.41 ms per token (106.3 tokens/s) over 30 steps
+mtlcpp stats: 543037 messages, 179 round trips; guest 0.497 us/message, host and transport 696.8 us/round trip

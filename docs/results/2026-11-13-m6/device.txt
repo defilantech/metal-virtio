@@ -1,0 +1,30 @@
+== native
+ggml_metal_device_init: GPU family: MTLGPUFamilyApple11  (1011)
+ggml_metal_device_init: GPU family: MTLGPUFamilyMetal4  (5002)
+ggml_metal_device_init: GPU name:   MTL0 (Apple M6)
+ggml_metal_device_init: has bfloat            = true
+ggml_metal_device_init: has tensor            = true
+ggml_metal_device_init: has unified memory    = true
+ggml_metal_device_init: recommendedMaxWorkingSetSize  = 26800.60 MB
+ggml_metal_device_init: simdgroup matrix mul. = true
+ggml_metal_device_init: simdgroup reduction   = true
+ggml_metal_device_init: use residency sets    = true
+ggml_metal_device_init: use shared buffers    = true
+== guest
+ggml_metal_device_init: GPU family: MTLGPUFamilyApple10  (1010)
+ggml_metal_device_init: GPU family: MTLGPUFamilyMetal4  (5002)
+ggml_metal_device_init: GPU name:   MTL0 (Apple M6)
+ggml_metal_device_init: has bfloat            = true
+ggml_metal_device_init: has tensor            = true
+ggml_metal_device_init: has unified memory    = true
+ggml_metal_device_init: recommendedMaxWorkingSetSize  = 26800.60 MB
+ggml_metal_device_init: simdgroup matrix mul. = true
+ggml_metal_device_init: simdgroup reduction   = true
+ggml_metal_device_init: use residency sets    = false
+ggml_metal_device_init: use shared buffers    = true
+
+== guest after the GPU family fix (host probes 1001...1020 and 5001...5010)
+ggml_metal_device_init: GPU family: MTLGPUFamilyApple11  (1011)
+ggml_metal_device_init: GPU family: MTLGPUFamilyMetal4  (5002)
+test-backend-ops -o FLASH_ATTN_EXT in the guest:  5351/5351 tests passed
+passing FLASH_ATTN_EXT names, guest (fixed) vs native: 5351 vs 5351, 0 differing lines

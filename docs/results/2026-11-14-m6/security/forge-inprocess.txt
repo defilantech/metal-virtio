@@ -1,0 +1,2 @@
+another process's buffer, by GPU address: finished 1, GPU error 0, the other's values seen: 1024 of 1024
+a buffer on another queue in this process, by GPU address: finished 1, GPU error 0, the other's values seen: 1024 of 1024

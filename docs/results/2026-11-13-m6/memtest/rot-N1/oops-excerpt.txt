@@ -1,0 +1,1 @@
+no kernel faults in 404 console lines

@@ -1,0 +1,12 @@
+execcheck: 3072 MiB, 786432 pages, interval 60 s, start 1794612801
+pass 1 t=1794612895 took=33.5s bad_pages=0 total=0
+pass 2 t=1794613004 took=49.1s bad_pages=0 total=0
+pass 3 t=1794613133 took=69.5s bad_pages=0 total=0
+pass 4 t=1794613286 took=92.8s bad_pages=0 total=0
+pass 5 t=1794613406 took=59.5s bad_pages=0 total=0
+pass 6 t=1794613552 took=86.4s bad_pages=0 total=0
+pass 7 t=1794613688 took=75.6s bad_pages=0 total=0
+pass 8 t=1794613813 took=64.9s bad_pages=0 total=0
+pass 9 t=1794613911 took=38.8s bad_pages=0 total=0
+pass 10 t=1794614008 took=36.5s bad_pages=0 total=0
+execcheck done: passes=10 bad_pages=0

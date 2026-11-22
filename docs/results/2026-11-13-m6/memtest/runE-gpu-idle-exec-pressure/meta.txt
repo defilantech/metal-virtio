@@ -1,0 +1,2 @@
+start=1794612794 mode=gpu shm=8 exec_mib=3072 work=read prehog=16 hog=16 dur=1200 vz=66565
+end=1794614073

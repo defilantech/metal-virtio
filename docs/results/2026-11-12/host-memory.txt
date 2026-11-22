@@ -1,0 +1,9 @@
+Qwen3.8-27B Q4_K_M in a --gpus container (llama-server, ctx 8192), measured before and after load:
+GPU driver 'In use system memory' (ioreg IOAccelerator): 0.22 GiB -> 0.10 GiB
+wired: 6.85 GiB -> 6.75 GiB
+new VM process: footprint 16 GB, rss 32.2 GiB
+new runtime helper (container-runtime-linux): footprint 149 MB, rss 0.1 GiB
+  IOAccelerator (graphics) dirty 1088 KB, reclaimable 7104 KB
+guest /proc/meminfo: MemTotal 16489568 kB, MemFree 129568 kB, Cached 16044220 kB
+after stop: GPU in use 0.03 GiB, wired 6.62 GiB
+executor's own accounting at stop: blobs=9 blobBytes=17.86 GiB

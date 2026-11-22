@@ -1,0 +1,8 @@
+llama.cpp 1.0.0 (b1b770d, the v1.0.0 tag), Apple M6 32 GB, macOS 27.2.1, 2026-11-14 01:00 PST.
+scripts/bench-interleaved.sh: llama-bench -p 512 -n 128 -r 3, three interleaved rounds after a
+warm-up, native then VM each round. Mean of the three round means, tokens/s.
+
+Qwen3-8B-Q4_K_M                  pp512: native   856.94 (rounds 854.19, 855.79, 860.84)  VM   860.99 (rounds 862.32, 863.08, 857.57)  VM/native 100.5%
+Qwen3-8B-Q4_K_M                  tg128: native    30.16 (rounds 30.26, 30.10, 30.12)  VM    30.32 (rounds 30.31, 30.31, 30.34)  VM/native 100.5%
+google_gemma-3-12b-it-Q5_K_M     pp512: native   553.06 (rounds 550.26, 554.21, 554.71)  VM   552.86 (rounds 552.56, 551.94, 554.07)  VM/native 100.0%
+google_gemma-3-12b-it-Q5_K_M     tg128: native    17.20 (rounds 17.34, 17.25, 17.01)  VM    17.15 (rounds 17.19, 17.18, 17.09)  VM/native 99.7%

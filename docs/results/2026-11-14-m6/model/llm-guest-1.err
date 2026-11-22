@@ -1,0 +1,18 @@
+loaded 290 tensors in 192 ms
+prompt 5 tokens in 36.5 ms; decode 9.33 ms per token (107.2 tokens/s) over 30 steps
+mtlcpp stats: 542906 messages, 179 round trips; guest 0.468 us/message, host and transport 700.8 us/round trip
+        34 waited  MTL::SharedEvent waitUntilSignaledValue:timeoutMS:
+        34 waited  MTL::SharedEvent signaledValue
+        32 waited  NSString stringWithCString:encoding:
+        17 waited  NS::Object newComputePipelineStateWithFunction:error:
+        12 waited  MTL::Library newFunctionWithName:
+        10 waited  MTL::ComputePipelineState maxTotalThreadsPerThreadgroup
+         9 waited  NS::Object newLibraryWithSource:options:error:
+         5 waited  MTLFunctionDescriptor functionDescriptor
+         5 waited  MTL::Library newFunctionWithDescriptor:error:
+         2 waited  NS::String UTF8String
+         2 waited  NS::Object recommendedMaxWorkingSetSize
+         1 waited  NS::Object supportsFamily:
+         1 waited  NS::Object respondsToSelector:
+         1 waited  NS::Object newResidencySetWithDescriptor:error:
+         1 waited  NS::Object newLibraryWithData:error:

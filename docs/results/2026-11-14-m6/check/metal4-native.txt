@@ -1,0 +1,6 @@
+metal 4 queue: 1, compiler: 1
+library and pipeline from the metal 4 compiler: 1 1
+residency set: 3 allocations
+two dispatches with a barrier: finished 1, values wrong 0; feedback called 1, error 0, end after start 1
+allocator reset and command buffer reused: finished 1, values wrong 0
+two command buffers in one commit: finished 1, values wrong 0 0

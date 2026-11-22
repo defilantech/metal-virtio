@@ -1,0 +1,70 @@
+# Routes the Mac node VM's subnet through the Mac, on every other node of the cluster.
+#
+# apple/container gives a VM a NAT (vmnet shared) or host-only network, no bridged mode, so the
+# LAN cannot reach the node VM by itself. The Mac already forwards between its LAN interface and
+# the VM bridge (net.inet.ip.forwarding is 1 while vmnet is up), and replies to traffic from the
+# LAN leave the VM with its own address, so a route to the VM subnet via the Mac is all a node
+# needs to reach the kubelet (10250/tcp) and Calico VXLAN (4789/udp) on the Mac node.
+#
+# Set MAC_LAN_IP (give the Mac a DHCP reservation) and VM_SUBNET (container network list) below.
+# A node that already routes VM_SUBNET some other way is left alone and says so in its log.
+# Deleting the DaemonSet removes the routes.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: mac-node-routes
+  namespace: kube-system
+  labels:
+    app: mac-node-routes
+spec:
+  selector:
+    matchLabels:
+      app: mac-node-routes
+  template:
+    metadata:
+      labels:
+        app: mac-node-routes
+    spec:
+      hostNetwork: true
+      priorityClassName: system-node-critical
+      tolerations:
+        - operator: Exists
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: accelerator
+                    operator: NotIn
+                    values: ["metal-vm"]
+      terminationGracePeriodSeconds: 10
+      containers:
+        - name: route
+          image: docker.io/library/busybox:1.37
+          env:
+            - name: MAC_LAN_IP
+              value: "<mac-host-lan-ip>"   # the Mac host's LAN address; set before applying
+            - name: VM_SUBNET
+              value: "192.168.64.0/24"
+          securityContext:
+            capabilities:
+              add: ["NET_ADMIN"]
+          resources:
+            requests:
+              cpu: 1m
+              memory: 4Mi
+            limits:
+              memory: 16Mi
+          command:
+            - sh
+            - -c
+            - |
+              cur=$(ip route show "$VM_SUBNET")
+              if [ -n "$cur" ] && ! echo "$cur" | grep -q "via $MAC_LAN_IP "; then
+                echo "$VM_SUBNET is already routed here ($cur); leaving it"
+                exec sleep 2147483647
+              fi
+              ip route replace "$VM_SUBNET" via "$MAC_LAN_IP" || exit 1
+              echo "$VM_SUBNET via $MAC_LAN_IP"
+              trap 'ip route del "$VM_SUBNET" via "$MAC_LAN_IP"; echo "route removed"; exit 0' TERM INT
+              while true; do sleep 600 & wait $!; ip route replace "$VM_SUBNET" via "$MAC_LAN_IP"; done

@@ -1,0 +1,6 @@
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
+[672.794] vm: custom virtio max shm regions = 1, max memory = 32 GiB
+[672.795] vm: configuration valid (cpus=8 mem=12GiB shm=8GiB)
+[672.873] vm: started
+[945.519] vm: signal 15, requesting guest shutdown (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[948.191] vm: guest stopped (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)

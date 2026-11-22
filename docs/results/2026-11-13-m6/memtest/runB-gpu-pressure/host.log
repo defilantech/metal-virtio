@@ -1,0 +1,14 @@
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
+[439.600] vm: custom virtio max shm regions = 1, max memory = 32 GiB
+[439.601] vm: configuration valid (cpus=8 mem=12GiB shm=8GiB)
+[439.601] gpu: device created, shm regions: ["id=1 size=8192MiB"], metal: Apple M6
+[439.683] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[439.683] vm: started
+[439.729] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[439.735] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[439.735] gpu: DRIVER_OK, negotiated features lo=0x00000000 hi=0x00000001
+[439.737] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[440.562] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[441.153] gpu: DRIVER_OK, negotiated features lo=0x30000019 hi=0x00000005
+[492.416] gpu: ctx 1 created capset=24 name=llama-bench
+[492.459] gpu: ctx 1 created capset=24 name=llama-bench

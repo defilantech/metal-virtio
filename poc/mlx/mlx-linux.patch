@@ -1,0 +1,139 @@
+diff --git i/CMakeLists.txt w/CMakeLists.txt
+index ece8f46..edb56ec 100644
+--- i/CMakeLists.txt
++++ w/CMakeLists.txt
+@@ -73,7 +73,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+   endif()
+ elseif(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+   # Enable the Metal backend by default on iOS; the caller selects the SDK.
+-else()
++elseif(NOT MLX_METAL_LINUX)
++  # MLX_METAL_LINUX: a Linux system with a metal-cpp runtime (for example a VM that forwards
++  # Metal to its Mac host) keeps the Metal backend.
+   set(MLX_BUILD_METAL OFF)
+ endif()
+ 
+@@ -222,7 +224,7 @@ if(MLX_BUILD_METAL)
+       OUTPUT_VARIABLE MLX_METAL_VERSION
+       OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
+     message(STATUS "Metal version: ${MLX_METAL_VERSION}")
+-  else()
++  elseif(NOT DEFINED MLX_METAL_VERSION)
+     set(MLX_METAL_VERSION 0)
+   endif()
+ 
+diff --git i/mlx/backend/metal/CMakeLists.txt w/mlx/backend/metal/CMakeLists.txt
+index cccaad8..3fe3d64 100644
+--- i/mlx/backend/metal/CMakeLists.txt
++++ w/mlx/backend/metal/CMakeLists.txt
+@@ -9,6 +9,12 @@ function(make_jit_source SRC_FILE)
+   # Additional arguments to this function are treated as dependencies in the
+   # Cmake build system.
+   get_filename_component(SRC_NAME ${SRC_FILE} NAME)
++  if(NOT APPLE)
++    # The generator needs Apple's metal compiler; elsewhere use the sources it produced on a Mac
++    # (plain C++), from MLX_JIT_SOURCE_DIR.
++    target_sources(mlx PRIVATE ${MLX_JIT_SOURCE_DIR}/${SRC_NAME}.cpp)
++    return()
++  endif()
+   add_custom_command(
+     OUTPUT jit/${SRC_NAME}.cpp
+     COMMAND
+@@ -161,7 +167,9 @@ if(NOT MLX_METAL_PATH)
+   set(MLX_METAL_PATH ${CMAKE_CURRENT_BINARY_DIR}/kernels/)
+ endif()
+ 
+-add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/kernels)
++if(APPLE)
++  add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/kernels)
++endif() # elsewhere: mlx.metallib built on a Mac, at MLX_METAL_PATH
+ 
+ target_compile_definitions(mlx
+                            PRIVATE METAL_PATH="${MLX_METAL_PATH}/mlx.metallib")
+diff --git i/mlx/backend/metal/allocator.cpp w/mlx/backend/metal/allocator.cpp
+index ff12293..5b2c386 100644
+--- i/mlx/backend/metal/allocator.cpp
++++ w/mlx/backend/metal/allocator.cpp
+@@ -5,7 +5,11 @@
+ #include "mlx/backend/metal/resident.h"
+ #include "mlx/memory.h"
+ 
++#ifdef __APPLE__
+ #include <mach/vm_page_size.h>
++#else  // metal-cpp in a Linux VM: the host's page size
++static const size_t vm_page_size = 16384;
++#endif
+ #include <unistd.h>
+ #include <cassert>
+ #include <cstdlib>
+diff --git i/mlx/backend/metal/device.cpp w/mlx/backend/metal/device.cpp
+index 6c0c92f..e97814f 100644
+--- i/mlx/backend/metal/device.cpp
++++ w/mlx/backend/metal/device.cpp
+@@ -6,7 +6,7 @@
+ #include <fmt/format.h>
+ 
+ #include <TargetConditionals.h>
+-#if TARGET_OS_OSX
++#if TARGET_OS_OSX && defined(__APPLE__)
+ #include <IOKit/IOKitLib.h>
+ #endif
+ 
+@@ -21,6 +21,8 @@
+ #include "mlx/backend/metal/utils.h"
+ #include "mlx/utils.h"
+ 
++// metal-cpp 27 defines this hash itself; MLX_METAL_CPP_27 is set when building against it.
++#ifndef MLX_METAL_CPP_27
+ namespace std {
+ 
+ // Required for putting the pointer in unordered_set.
+@@ -32,6 +34,7 @@ struct hash<NS::SharedPtr<T>> {
+ };
+ 
+ } // namespace std
++#endif
+ 
+ namespace mlx::core::metal {
+ 
+@@ -1067,7 +1070,7 @@ bool is_nax_available() {
+ int gpu_core_count() {
+   static int count = []() {
+     int count = 0;
+-#if TARGET_OS_OSX
++#if TARGET_OS_OSX && defined(__APPLE__)  // no IORegistry off macOS (metal-cpp in a Linux VM)
+     io_iterator_t it;
+     if (IOServiceGetMatchingServices(
+             kIOMainPortDefault, IOServiceMatching("AGXAccelerator"), &it) !=
+diff --git i/mlx/backend/metal/device_info.cpp w/mlx/backend/metal/device_info.cpp
+index 3902e6b..0740581 100644
+--- i/mlx/backend/metal/device_info.cpp
++++ w/mlx/backend/metal/device_info.cpp
+@@ -1,6 +1,10 @@
+ // Copyright © 2026 Apple Inc.
+ 
++#ifdef __APPLE__
+ #include <sys/sysctl.h>
++#else  // metal-cpp in a Linux VM: memory from sysconf, no iogpu limit
++#include <unistd.h>
++#endif
+ 
+ #include "mlx/backend/gpu/device_info.h"
+ #include "mlx/backend/metal/device.h"
+@@ -33,10 +37,14 @@ device_info(int device_index) {
+ 
+     size_t memsize = 0;
+     size_t length = sizeof(memsize);
+-    sysctlbyname("hw.memsize", &memsize, &length, NULL, 0);
+-
+     size_t rsrc_limit = 0;
++#ifdef __APPLE__
++    sysctlbyname("hw.memsize", &memsize, &length, NULL, 0);
+     sysctlbyname("iogpu.rsrc_limit", &rsrc_limit, &length, NULL, 0);
++#else
++    memsize = (size_t)sysconf(_SC_PHYS_PAGES) * (size_t)sysconf(_SC_PAGESIZE);
++    (void)length;
++#endif
+     if (rsrc_limit == 0) {
+       rsrc_limit = 499000;
+     }

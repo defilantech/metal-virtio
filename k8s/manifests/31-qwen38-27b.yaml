@@ -1,0 +1,37 @@
+# Qwen3.8-27B (17.7 GB) on the Mac GPU. Weights are copied once into GPU-only host memory, so
+# they don't need guest RAM or the 8 GiB shared window; the KV cache and compute buffers do use
+# the window, so context stays at 8192. The node advertises one devic.es/metal-gpu: scale the 8B
+# service to 0 first.
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata:
+  name: qwen38-27b-mtlv
+  namespace: metal-virtio
+spec:
+  source: pvc://mac-models/Qwen3.8-27B-Q4_K_M.gguf
+  format: gguf
+  quantization: Q4_K_M
+  hardware:
+    accelerator: vulkan
+    gpu:
+      enabled: true
+      count: 1
+      resourceName: devic.es/metal-gpu
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: InferenceService
+metadata:
+  name: qwen38-27b-mtlv
+  namespace: metal-virtio
+spec:
+  modelRef: qwen38-27b-mtlv
+  replicas: 1
+  image: docker.io/library/llmkube-llama-mtlv:dev
+  imagePullPolicy: IfNotPresent
+  contextSize: 8192
+  nodeSelector:
+    accelerator: metal-vm
+  resources:
+    cpu: "6"
+    # Page cache for the mmap'd 17.7 GB file is charged here; clean pages are reclaimable.
+    memory: 12Gi

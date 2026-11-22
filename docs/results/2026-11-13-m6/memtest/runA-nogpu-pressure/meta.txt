@@ -1,0 +1,2 @@
+start=1794606678 mode=nogpu prehog=16 hog=16 dur=1200 vz=37733
+end=1794607955

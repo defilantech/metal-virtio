@@ -1,0 +1,31 @@
+MLX hang in the guest (poc/mlx/repeat.sh, run 25 of 200), 2026-11-14, before the fix.
+Captured by run-guarded.sh at the 120 s limit (gdb, every thread). Nine threads: seven OpenBLAS
+workers idle in pthread_cond_wait, and these two:
+
+  Thread 2 (Thread 0xffff85c0ffa0 (LWP 4188) "mlx_check-guest"):
+  #0  0x0000ffff9a4f2f6c in ?? () from /lib/aarch64-linux-gnu/libc.so.6
+  #1  0x0000ffff9a4f9750 [PAC] in pthread_mutex_lock () from /lib/aarch64-linux-gnu/libc.so.6
+  #2  0x0000ffff9a8127ec [PAC] in std::__1::mutex::lock() () from /lib/aarch64-linux-gnu/libc++.so.1
+  #3  0x0000aaaabb9201a0 [PAC] in std::__1::unique_lock<std::__1::mutex>::unique_lock[abi:ne190107](std::__1::mutex&) (this=0xffff85c0ed80, __m=...) at /usr/lib/llvm-19/bin/../include/c++/v1/__mutex/unique_lock.h:42
+  #4  mtlcpp_virtio_backend (c=0xffff85c0eea8, ret=0xffff85c0ee60) at runtime/transport_virtio.cpp:822
+  #5  0x0000aaaabb91b5d4 in dispatch (r=0xffff85c0f3f0) at runtime/runtime.cpp:539
+  Thread 1 (Thread 0xffff9a19e020 (LWP 4179) "mlx_check-guest"):
+  #0  0x0000ffff9a4f2f6c in ?? () from /lib/aarch64-linux-gnu/libc.so.6
+  #1  0x0000ffff9a4f9750 [PAC] in pthread_mutex_lock () from /lib/aarch64-linux-gnu/libc.so.6
+  #2  0x0000ffff9a8127ec [PAC] in std::__1::mutex::lock() () from /lib/aarch64-linux-gnu/libc++.so.1
+  #3  0x0000aaaabb922b4c [PAC] in std::__1::lock_guard<std::__1::mutex>::lock_guard[abi:ne190107](std::__1::mutex&) (this=<optimized out>, __m=...) at /usr/lib/llvm-19/bin/../include/c++/v1/__mutex/lock_guard.h:33
+  #4  (anonymous namespace)::Transport::register_block (block=<optimized out>, info=<optimized out>, this=<optimized out>) at runtime/transport_virtio.cpp:454
+  #5  (anonymous namespace)::encode (c=c@entry=0xfffff94010a8, flags=flags@entry=0, sel_id=<optimized out>, cls=<optimized out>, cls@entry=0xaaaabba8d17f "", outs=outs@entry=0xfffff9400fa8, mem_args=0) at runtime/transport_virtio.cpp:692
+  #6  0x0000aaaabb921940 in mtlcpp_virtio_backend (c=0xfffff94010a8, ret=0xfffff9401060) at runtime/transport_virtio.cpp:971
+
+Thread 1 holds the transport lock (in encode) and waits for the callbacks lock to add a handler.
+Thread 2 is the events thread: it holds the callbacks lock while freeing a finished handler, whose
+captured state (MLX's buffers) releases Metal objects, which waits for the transport lock.
+
+The executor process on the host, sampled while hung: idle, waiting in recvmsg for the next
+message (__recvmsg 2369 of 2369 samples on its reader thread).
+
+tests/threads.cpp, the case "handlers that free Metal objects, added while others finish",
+reproduced it on 3 of 3 guest runs before the fix, with the events thread at
+transport_virtio.cpp:555 (_Block_release) and then :822 (the transport lock); 5 of 5 pass after.
+MLX: 100 of 100 runs identical to native after (mlx-repeat-100.log); before, 1 hang in 25 to 40.

@@ -1,0 +1,23 @@
+device: Apple M6
+unified memory: 1
+max threads per threadgroup: 1024 x 1024 x 1024
+max threadgroup memory: 32768
+max buffer length: 20100448256
+recommended working set: 26800603136
+supports Apple7: 1
+supports Apple8: 1
+supports Apple9: 1
+supports Apple10: 1
+supports Apple11: 1
+supports Metal3: 1
+library functions: 3
+function: add_arrays type 3
+missing function is null: 1
+pipeline: max threads 1024, execution width 32, static tg memory 0
+buffer length: 4194304
+command buffer status: 4, error: none
+out[0..3]: -50.000 -46.375 -42.750 41.375
+out hash: 8d346605f75aa250
+block sums hash: 6d88deffa7f2d890 total 100057798.000
+blit copy: first 5a, last copied 5a, untouched 00
+bad source: library null, error set, code 3, domain MTLLibraryErrorDomain

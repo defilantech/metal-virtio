@@ -1,0 +1,16 @@
+2026-11-14 ~02:12 PST. The Mac node (M6, container machine "macnode", 8 GB, worker in the home
+cluster) serves Qwen3-8B Q4_K_M through LLMKube. A pod on another node of the cluster calls the
+InferenceService's Service, so the request and reply cross the Calico VXLAN overlay through the
+routed path (k8s/join).
+
+$ kubectl -n metal-virtio run net-test --image=docker.io/library/busybox:1.37 --restart=Never --rm -i \
+    --overrides='{"spec":{"nodeName":"<another-node>"}}' -- wget -qO- -T 60 \
+    --header 'Content-Type: application/json' \
+    --post-data '{"model":"qwen3-8b-mtlv","messages":[{"role":"user","content":"What is the capital of France? Answer in one word. /no_think"}],"max_tokens":32,"temperature":0}' \
+    http://qwen3-8b-mtlv.metal-virtio.svc.cluster.local:8080/v1/chat/completions
+
+answer: 'Paris.'          (last 40 characters of the message content)
+prompt 92.3 t/s, generation 27.6 t/s   (the reply's timings; a 32-token reply)
+
+Native llama-bench on the M6 at the same time (node machine and pod running): tg128 28.10 t/s.
+The InferenceService was later redeployed as "qwen3-8b" (same spec) for a public screenshot.

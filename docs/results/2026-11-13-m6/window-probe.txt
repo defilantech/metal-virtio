@@ -1,0 +1,14 @@
+scripts/shm-sizes.sh 12 4 8 9 10 12 16 24 on Apple M6, 32 GB, macOS 27.2.1 (EFI boot, 12 GB guest RAM, 4 vCPU)
+
+mem=12G shm=4G: boots, driver OK, guest: Host memory window: 0x400000000 +0x100000000
+mem=12G shm=8G: boots, driver OK, guest: Host memory window: 0x400000000 +0x200000000
+mem=12G shm=9G: VM stops after start
+mem=12G shm=10G: VM stops after start
+mem=12G shm=12G: VM stops after start
+mem=12G shm=16G: VM stops after start
+mem=12G shm=24G: VM stops after start
+
+host log, shm=9G:
+[86.570] vm: started
+[86.620] gpu: stop (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[86.621] vm: guest stopped (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)

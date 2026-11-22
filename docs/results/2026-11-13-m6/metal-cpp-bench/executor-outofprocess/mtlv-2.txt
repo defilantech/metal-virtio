@@ -1,0 +1,8 @@
+backend: mtlv
+sync call: 33.29 us (2000 calls, check 2)
+empty cb: 56.4 us
+one dispatch: 145.3 us
+dispatch rate: encode 0.07 us/dispatch, total 1390873 dispatches/s (status 4)
+token loop: 238.4 us per command buffer of 100 dispatches (0 failed)
+bandwidth: 144.5 GB/s (best of 20, read + write)
+check: small[0] = 51000

@@ -1,0 +1,13 @@
++[NSTask launchedTaskWithLaunchPath:arguments:]            refused
+-[NSString writeToFile:atomically:]                        refused
+-[MTLDevice newLibraryWithURL:error:]                      refused
+setBytes with an honest length (control)                   ran
+setBytes claiming 1 MiB, sending 4 bytes                   refused
+raw value for an out pointer (getDefaultSamplePositions:)  refused
+object for a block argument (addCompletedHandler:)         refused
+exception in the host call (objectAtIndex: 99)             refused
+replaceRegion with 4 bytes for an 8 KiB region             refused
+out-parameter for an object array (useResources:count:)    refused
+NULL where Metal writes (getDefaultSamplePositions:)       refused
+legitimate call afterwards                                 ok (32768)
+all refused

@@ -1,0 +1,46 @@
+== greedy-native-Qwen3-0.6B-Q8_0.txt sha256=1b73dcd82ff3d5d9
+The first version of the Linux kernel was released in 1991, and the second version was released in 1993. The third version was released in 1995, and so on. The first version of the Linux kernel was released in 1991, and the second version was released in 1993.
+
+== greedy-native-Qwen3.8-27B-Q4_K_M.txt sha256=fdd21caf8c9715b3
+The first version of the Linux kernel was released in 1991 by Linus Torvalds.
+The Linux kernel is the core of the Linux operating system, managing hardware and software resources.
+It is open-source, allowing anyone to view, modify, and distribute the code
+
+== greedy-container-Qwen3-0.6B-Q8_0.txt sha256=1b73dcd82ff3d5d9
+The first version of the Linux kernel was released in 1991, and the second version was released in 1993. The third version was released in 1995, and so on. The first version of the Linux kernel was released in 1991, and the second version was released in 1993.
+
+== greedy-container-Qwen3.8-27B-Q4_K_M.txt sha256=fdd21caf8c9715b3
+The first version of the Linux kernel was released in 1991 by Linus Torvalds.
+The Linux kernel is the core of the Linux operating system, managing hardware and software resources.
+It is open-source, allowing anyone to view, modify, and distribute the code
+
+== greedy-chat-native.txt sha256=ea5a95bc9d972984
+Here are the eight planets of our solar system, listed in order of their distance from the Sun, along with one distinct fact for each:
+
+1. **Mercury**  
+   - It has the most extreme temperature variations of any planet, ranging from about 430°C (800°F) during the day to -180°C (-290°F) at night, due to its thin atmosphere and proximity to the Sun.
+
+2. **Venus**  
+   - It is the hottest planet in the solar system (average surface temperature ~465°C or 870°F) due to a runaway greenhouse effect caused by its thick carbon dioxide atmosphere.
+
+3. **Earth**  
+   - It is the only known planet to have liquid water on its surface and the only one confirmed to harbor life.
+
+4. **Mars**  
+   - It hosts Olympus Mons, the largest volcano and highest known mountain in the solar system, standing
+
+== greedy-chat-pod.txt sha256=ea5a95bc9d972984
+Here are the eight planets of our solar system, listed in order of their distance from the Sun, along with one distinct fact for each:
+
+1. **Mercury**  
+   - It has the most extreme temperature variations of any planet, ranging from about 430°C (800°F) during the day to -180°C (-290°F) at night, due to its thin atmosphere and proximity to the Sun.
+
+2. **Venus**  
+   - It is the hottest planet in the solar system (average surface temperature ~465°C or 870°F) due to a runaway greenhouse effect caused by its thick carbon dioxide atmosphere.
+
+3. **Earth**  
+   - It is the only known planet to have liquid water on its surface and the only one confirmed to harbor life.
+
+4. **Mars**  
+   - It hosts Olympus Mons, the largest volcano and highest known mountain in the solar system, standing
+

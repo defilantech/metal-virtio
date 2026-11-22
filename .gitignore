@@ -1,0 +1,29 @@
+# VM state: disk image, EFI vars, cloud-init seed, spike-only ssh key, logs
+vm/
+
+# build output
+host/.build/
+*.o
+__pycache__/
+
+# llama.cpp working trees (recreate with poc/setup-llama.sh) and models
+poc/llama.cpp/
+poc/llama.cpp-native/
+poc/models/
+
+# large test logs
+poc/*.log
+
+# Kubernetes POC build output (image tarballs)
+k8s/out/
+
+# metal-cpp, fetched by poc/mtlcpp/setup.sh
+poc/mtlcpp/metal-cpp/
+poc/mtlcpp/out/
+poc/mtlcpp/gen/out/signatures.json
+
+# metallibs built on a Mac with Xcode (poc/mtlcpp/make-metallib.sh)
+poc/mtlcpp/prebuilt/
+poc/mtlcpp/out/
+poc/mtlcpp/out-libcxx/
+k8s/join/.join

@@ -1,0 +1,21 @@
+texture descriptor: 64 x 32, format 70, usage 3, storage 0, mipmaps 1
+texture: 64 x 32, format 70, type 2, usage 3
+replaceRegion/getBytes round trip: identical
+sub-region read: first 87, last 104, hash 3fe6f1c60f58303b
+compute-written texture: pixel (63,31) = 255 255 128 255, hash cf3aeeee35b340eb
+sampled: first 0.0078 0.0157, hash bdcf12cbcf1f3f77
+blit texture -> buffer matches getBytes: 1; through a private texture and back: 1
+mipmaps: 7 levels, level 2 hash 4b2574c3f7085443
+function constants: function made, x[0] -0.5, x[10] -30.5, x[63] -189.5
+missing constants: function made, error none
+argument buffer by GPU address: sum 136.0 (address nonzero 1)
+argument encoder: encoded length nonzero 1, data[3] 4.0, texel 0.0784
+event across queues: waiter saw 41 (writer wrote 41)
+shared event before the CPU signals: value 0, gated status 0
+after the CPU signals 5: value 6, buffer 42, status 4
+heap: size 1048576, buffer from heap made, heap used > 0: 1, filled 3c 3c
+render: pipeline made, clear color at (0,0) = 64 128 191 255, center = 61 71 123 255, hash 75081a8fe7419793
+arrays: setBuffers with offsets copied 1004..1035, NS::Array of 2
+CopyAllDevices: array, count 1
+constants: NSCocoaErrorDomain NSCocoaErrorDomain, MTLCounterErrorDomain MTLCounterErrorDomain, NSLocalizedDescriptionKey NSLocalizedDescription
+constant compares equal to the host's: 1, integer constant 1

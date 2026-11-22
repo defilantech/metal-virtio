@@ -1,0 +1,1439 @@
+From f1041eee2b6b029c085e89dafebaff20a530894a Mon Sep 17 00:00:00 2001
+From: Christopher Maher <7034124+Defilan@users.noreply.github.com>
+Date: Wed, 11 Nov 2026 23:40:28 -0700
+Subject: [PATCH 1/2] Attach a Metal virtio-gpu device to container VMs with
+ --gpus
+
+Prototype. Adds a ContainerMetalGPU target carrying the metal-virtio device
+(VZCustomVirtioDevice, macOS 27) and its Metal executor, ported unchanged from
+the standalone spike host. The device is a VZInstanceExtension; because
+LinuxContainer builds its VMConfiguration without extensions, RuntimeService
+wraps VZVirtualMachineManager and appends the extension when the container
+configuration asks for the GPU.
+
+- container run/create --gpus all|1, and container machine create --gpus
+  (machine config key gpu=true|false)
+- ContainerConfiguration.gpu and MachineConfig.gpu, decoded with a false default
+- 8 GiB host-visible shared memory window
+- device log lines go to the runtime helper's logger
+
+The guest kernel needs CONFIG_DRM_VIRTIO_GPU; pass one with --kernel.
+---
+ Package.swift                                 |  12 +
+ .../Machine/MachineCreate.swift               |  10 +
+ Sources/ContainerMetalGPU/MetalExecutor.swift | 479 ++++++++++++++++++
+ .../ContainerMetalGPU/MetalGPUExtension.swift |  65 +++
+ Sources/ContainerMetalGPU/Protocol.swift      | 164 ++++++
+ Sources/ContainerMetalGPU/VirtioGPU.swift     | 399 +++++++++++++++
+ .../ContainerPersistence/MachineConfig.swift  |  17 +-
+ .../Container/ContainerConfiguration.swift    |   4 +
+ .../ContainerAPIService/Client/Flags.swift    |   9 +
+ .../ContainerAPIService/Client/Utility.swift  |   1 +
+ .../Server/MachinesService.swift              |   1 +
+ .../RuntimeLinux/Server/RuntimeService.swift  |  12 +-
+ 12 files changed, 1169 insertions(+), 4 deletions(-)
+ create mode 100644 Sources/ContainerMetalGPU/MetalExecutor.swift
+ create mode 100644 Sources/ContainerMetalGPU/MetalGPUExtension.swift
+ create mode 100644 Sources/ContainerMetalGPU/Protocol.swift
+ create mode 100644 Sources/ContainerMetalGPU/VirtioGPU.swift
+
+diff --git a/Package.swift b/Package.swift
+index f5e5b0ea..da19c954 100644
+--- a/Package.swift
++++ b/Package.swift
+@@ -537,6 +537,17 @@ let package = Package(
+             path: "Sources/Plugins/RuntimeLinux",
+             exclude: ["config.toml"]
+         ),
++        .target(
++            name: "ContainerMetalGPU",
++            dependencies: [
++                .product(name: "Logging", package: "swift-log"),
++                .product(name: "Containerization", package: "containerization"),
++                .product(name: "ContainerizationExtras", package: "containerization"),
++            ],
++            path: "Sources/ContainerMetalGPU",
++            swiftSettings: [.swiftLanguageMode(.v5)],
++            linkerSettings: [.linkedFramework("Metal"), .linkedFramework("Virtualization")]
++        ),
+         .target(
+             name: "ContainerRuntimeLinuxServer",
+             dependencies: [
+@@ -553,6 +564,7 @@ let package = Package(
+                 "ContainerRuntimeClient",
+                 "ContainerRuntimeLinuxClient",
+                 "ContainerXPC",
++                "ContainerMetalGPU",
+                 "SocketForwarder",
+             ],
+             path: "Sources/Services/RuntimeLinux/Server"
+diff --git a/Sources/ContainerCommands/Machine/MachineCreate.swift b/Sources/ContainerCommands/Machine/MachineCreate.swift
+index b6496642..943541be 100644
+--- a/Sources/ContainerCommands/Machine/MachineCreate.swift
++++ b/Sources/ContainerCommands/Machine/MachineCreate.swift
+@@ -74,6 +74,12 @@ extension Application {
+         @Option(name: .long, help: "Path to a custom kernel binary (e.g. vmlinux).")
+         public var kernel: String?
+ 
++        @Option(
++            name: .long,
++            help: "Attach the host GPU through the Metal virtio-gpu device (all or 1; requires macOS 27 and a kernel with CONFIG_DRM_VIRTIO_GPU)"
++        )
++        public var gpus: String?
++
+         @Argument(help: "Container image reference (e.g., alpine:3.22)")
+         var image: String
+ 
+@@ -81,6 +87,9 @@ extension Application {
+             if virtualization {
+                 try MachineCapabilities.requireNestedVirtualizationSupported()
+             }
++            if let gpus, gpus != "all", gpus != "1" {
++                throw ContainerizationError(.invalidArgument, message: "`--gpus` accepts `all` or `1`; this host has one GPU")
++            }
+             let resolvedKernel = try kernel.map { try MachineConfig.validateKernelPath($0) }
+ 
+             let progressConfig = try self.progressFlags.makeConfig(
+@@ -105,6 +114,7 @@ extension Application {
+                     "home-mount": homeMount,
+                     "virtualization": virtualization ? "true" : nil,
+                     "kernel": resolvedKernel?.string,
++                    "gpu": gpus != nil ? "true" : nil,
+                 ].compactMapValues { $0 }
+             )
+ 
+diff --git a/Sources/ContainerMetalGPU/MetalExecutor.swift b/Sources/ContainerMetalGPU/MetalExecutor.swift
+new file mode 100644
+index 00000000..b423a818
+--- /dev/null
++++ b/Sources/ContainerMetalGPU/MetalExecutor.swift
+@@ -0,0 +1,479 @@
++import Foundation
++import Metal
++
++/// Host side of the POC Metal context protocol v2 (see poc/mtlv/mtlv_proto.h).
++/// All state is touched on the device queue; shader compilation runs on `compileQueue` and hops
++/// back. THROWAWAY POC.
++final class MetalExecutor {
++    final class Resource {
++        let id: UInt32
++        let ptr: UnsafeMutableRawPointer
++        let size: Int
++        let buffer: MTLBuffer
++        /// Offset of the live guest mapping (exactly `size` bytes), if any. While this is set the
++        /// pages must not be freed: the guest can still reach them.
++        var mappedOffset: UInt64?
++        var mapInFlight = false
++        var unmapInFlight = false
++        /// Run once the in-flight map or unmap completes.
++        var transitionWaiters: [() -> Void] = []
++
++        init(id: UInt32, ptr: UnsafeMutableRawPointer, size: Int, buffer: MTLBuffer) {
++            self.id = id
++            self.ptr = ptr
++            self.size = size
++            self.buffer = buffer
++        }
++    }
++
++    final class Context {
++        let id: UInt32
++        let name: String
++        var libraries: [UInt32: MTLLibrary] = [:]
++        var pipelines: [UInt32: MTLComputePipelineState] = [:]
++        var events: [UInt32: MTLSharedEvent] = [:]
++        var replyRes: UInt32 = 0
++        var statusRes: UInt32 = 0
++
++        init(id: UInt32, name: String) {
++            self.id = id
++            self.name = name
++        }
++    }
++
++    struct Stats {
++        var submits = 0
++        var dispatches = 0
++        var queries = 0
++        var commandBytes = 0
++        var resourcesCreated = 0
++        var bytesAllocated = 0
++        var hostEncodeNS: UInt64 = 0
++    }
++
++    let device: MTLDevice
++    let queue: MTLCommandQueue
++    let pageSize = Int(getpagesize())
++    let compileQueue = DispatchQueue(label: "mvgpu.compile", qos: .userInitiated)
++    private(set) var resources: [UInt32: Resource] = [:]
++    private(set) var contexts: [UInt32: Context] = [:]
++    var stats = Stats()
++
++    init() throws {
++        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(maxCommandBufferCount: 256)
++        else { throw ProtocolError("no Metal device") }
++        self.device = device
++        self.queue = queue
++    }
++
++    // MARK: caps
++
++    func capsData(shmSize: UInt64) -> Data {
++        var w = Writer()
++        w.u32(MV.magic)
++        w.u32(MV.capsetVersion)
++        w.u64(shmSize)
++        w.u32(UInt32(pageSize))
++        w.u32(MV.maxBuffers)
++        var name = Data(device.name.utf8.prefix(127))
++        name.append(Data(count: 128 - name.count))
++        w.append(name)
++        w.u64(UInt64(device.maxBufferLength))
++        w.u64(device.recommendedMaxWorkingSetSize)
++        w.u64(UInt64(device.maxThreadgroupMemoryLength))
++        w.u32(device.hasUnifiedMemory ? 1 : 0)
++        w.u32(UInt32(device.location.rawValue))
++        let candidates = Array(1001...1020) + [2001, 2002, 3001, 3002, 3003] + Array(5001...5010)
++        let families = candidates.filter { raw in
++            guard let f = MTLGPUFamily(rawValue: raw) else { return false }
++            return device.supportsFamily(f)
++        }
++        w.u32(UInt32(families.count))
++        for i in 0..<32 { w.u32(i < families.count ? UInt32(bitPattern: Int32(families[i])) : 0) }
++        w.u32(0) // pad to sizeof(mtlv_caps) == 320
++        return w.data
++    }
++
++    // MARK: resources
++
++    func createResource(id: UInt32, size: Int) throws {
++        guard resources[id] == nil else { throw ProtocolError("resource \(id) exists") }
++        guard size > 0, size % pageSize == 0 else { throw ProtocolError("size \(size) not a multiple of \(pageSize)") }
++        let p = mmap(nil, size, PROT_READ | PROT_WRITE, MAP_ANON | MAP_SHARED, -1, 0)
++        guard let p, p != MAP_FAILED else { throw ProtocolError("mmap \(size) failed: errno \(errno)") }
++        guard let buffer = device.makeBuffer(
++            bytesNoCopy: p, length: size, options: .storageModeShared,
++            deallocator: { ptr, len in munmap(ptr, len) })
++        else {
++            munmap(p, size)
++            throw ProtocolError("makeBuffer(bytesNoCopy:) failed for \(size) bytes")
++        }
++        resources[id] = Resource(id: id, ptr: p, size: size, buffer: buffer)
++        stats.resourcesCreated += 1
++        stats.bytesAllocated += size
++    }
++
++    func resource(_ id: UInt32) -> Resource? { resources[id] }
++
++    /// Removes the resource from the lookup table so no new command can reference it. The caller
++    /// owns the returned object and decides when its memory may be released.
++    func removeResource(_ id: UInt32) -> Resource? { resources.removeValue(forKey: id) }
++
++    /// Removes every resource (device reset); same ownership rule as removeResource.
++    func takeAllResources() -> [Resource] {
++        let all = Array(resources.values)
++        resources.removeAll()
++        return all
++    }
++
++    // MARK: contexts
++
++    func createContext(id: UInt32, capset: UInt32, name: String) throws {
++        guard capset == MV.capsetID else { throw ProtocolError("unsupported capset \(capset)") }
++        contexts[id] = Context(id: id, name: name)
++    }
++
++    func context(_ id: UInt32) -> Context? { contexts[id] }
++    func destroyContext(_ id: UInt32) { contexts.removeValue(forKey: id) }
++
++    /// Drops contexts. Resources are taken separately (takeAllResources) so the device can keep
++    /// any still-mapped memory alive until it is unmapped.
++    func reset() {
++        contexts.removeAll()
++    }
++
++    // MARK: replies and status
++
++    private func writeReply(_ ctx: Context, seq: UInt32, err: Int32, data: Data) {
++        guard let res = resources[ctx.replyRes], res.size >= 16 else { return }
++        let n = min(data.count, res.size - 16)
++        let p = res.ptr
++        p.storeBytes(of: err.littleEndian, toByteOffset: 4, as: Int32.self)
++        p.storeBytes(of: UInt32(n).littleEndian, toByteOffset: 8, as: UInt32.self)
++        if n > 0 { data.withUnsafeBytes { (p + 16).copyMemory(from: $0.baseAddress!, byteCount: n) } }
++        p.storeBytes(of: seq.littleEndian, toByteOffset: 0, as: UInt32.self)
++    }
++
++    private func writeStatus(_ ctx: Context, seq: UInt32, slot: UInt32, failure: String?) {
++        guard let res = resources[ctx.statusRes] else { return }
++        let off = Int(slot % MV.statusSlots) * MV.statusSlotSize
++        guard off + MV.statusSlotSize <= res.size else { return }
++        let p = res.ptr + off
++        p.storeBytes(of: Int32(failure == nil ? 0 : -1).littleEndian, toByteOffset: 4, as: Int32.self)
++        let msg = Array((failure ?? "").utf8.prefix(55)) + [0]
++        msg.withUnsafeBytes { (p + 8).copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
++        p.storeBytes(of: seq.littleEndian, toByteOffset: 0, as: UInt32.self)
++    }
++
++    // MARK: ring 1 queries
++
++    /// Handles one query record. `done` runs on `deviceQueue` after the reply is written.
++    func query(_ ctx: Context, payload: Data, deviceQueue: DispatchQueue, done: @escaping () -> Void) {
++        stats.queries += 1
++        var r = Reader(payload)
++        var seq: UInt32 = 0
++        func reply(_ err: Int32, _ data: Data = Data()) {
++            writeReply(ctx, seq: seq, err: err, data: data)
++            done()
++        }
++        func fail(_ msg: String) {
++            log("ctx \(ctx.id) query failed: \(msg)")
++            reply(-1, Data(msg.utf8) + Data([0]))
++        }
++        do {
++            let op = try r.u32()
++            _ = try r.u32()
++            seq = try r.u32()
++            switch op {
++            case MV.opSetup:
++                ctx.replyRes = try r.u32()
++                ctx.statusRes = try r.u32()
++                reply(0)
++
++            case MV.opLibraryNew:
++                let libID = try r.u32()
++                let lang = try r.u32()
++                let nMacros = try r.u32()
++                var macros: [String: NSObject] = [:]
++                for _ in 0..<nMacros {
++                    let k = try r.str()
++                    let v = try r.str()
++                    macros[k] = v as NSString
++                }
++                let src = try r.str()
++                let device = self.device
++                compileQueue.async {
++                    let opts = MTLCompileOptions()
++                    opts.preprocessorMacros = macros
++                    if lang != 0, let lv = MTLLanguageVersion(rawValue: UInt(lang)) { opts.languageVersion = lv }
++                    let result: Result<MTLLibrary, Error> = Result { try device.makeLibrary(source: src, options: opts) }
++                    deviceQueue.async {
++                        switch result {
++                        case .success(let lib):
++                            ctx.libraries[libID] = lib
++                            reply(0)
++                        case .failure(let e):
++                            fail("library \(libID): \(e)")
++                        }
++                    }
++                }
++
++            case MV.opLibraryNames:
++                let libID = try r.u32()
++                guard let lib = ctx.libraries[libID] else { return fail("no library \(libID)") }
++                var d = Data()
++                for n in lib.functionNames {
++                    d.append(Data(n.utf8))
++                    d.append(0)
++                }
++                reply(0, d)
++
++            case MV.opPipelineNew:
++                let pipeID = try r.u32()
++                let libID = try r.u32()
++                let nConsts = try r.u32()
++                let name = try r.str()
++                var consts: [(UInt32, UInt32, UInt32)] = []
++                for _ in 0..<nConsts { consts.append((try r.u32(), try r.u32(), try r.u32())) }
++                guard let lib = ctx.libraries[libID] else { return fail("no library \(libID)") }
++                let device = self.device
++                compileQueue.async {
++                    let result: Result<MTLComputePipelineState, Error> = Result {
++                        let fn: MTLFunction
++                        if consts.isEmpty {
++                            guard let f = lib.makeFunction(name: name) else { throw ProtocolError("no function \(name)") }
++                            fn = f
++                        } else {
++                            let cv = MTLFunctionConstantValues()
++                            for (idx, type, value) in consts {
++                                switch type {
++                                case MV.constShort:
++                                    var v = Int16(truncatingIfNeeded: Int32(bitPattern: value))
++                                    cv.setConstantValue(&v, type: .short, index: Int(idx))
++                                case MV.constInt:
++                                    var v = Int32(bitPattern: value)
++                                    cv.setConstantValue(&v, type: .int, index: Int(idx))
++                                default:
++                                    var v: Bool = value != 0
++                                    cv.setConstantValue(&v, type: .bool, index: Int(idx))
++                                }
++                            }
++                            fn = try lib.makeFunction(name: name, constantValues: cv)
++                        }
++                        return try device.makeComputePipelineState(function: fn)
++                    }
++                    deviceQueue.async {
++                        switch result {
++                        case .success(let ps):
++                            ctx.pipelines[pipeID] = ps
++                            var w = Writer()
++                            w.u32(UInt32(ps.maxTotalThreadsPerThreadgroup))
++                            w.u32(UInt32(ps.threadExecutionWidth))
++                            w.u32(UInt32(ps.staticThreadgroupMemoryLength))
++                            w.u32(0)
++                            reply(0, w.data)
++                        case .failure(let e):
++                            fail("pipeline \(name): \(e)")
++                        }
++                    }
++                }
++
++            case MV.opEventNew:
++                let evID = try r.u32()
++                guard let ev = device.makeSharedEvent() else { return fail("makeSharedEvent failed") }
++                ctx.events[evID] = ev
++                reply(0)
++
++            case MV.opEventQuery:
++                let evID = try r.u32()
++                guard let ev = ctx.events[evID] else { return fail("no event \(evID)") }
++                var w = Writer()
++                w.u64(ev.signaledValue)
++                reply(0, w.data)
++
++            case MV.opObjectFree:
++                let type = try r.u32()
++                let id = try r.u32()
++                switch type {
++                case 1: ctx.libraries.removeValue(forKey: id)
++                case 2: ctx.pipelines.removeValue(forKey: id)
++                case 3: ctx.events.removeValue(forKey: id)
++                default: break
++                }
++                reply(0)
++
++            case MV.opMemoryInfo:
++                var w = Writer()
++                w.u64(UInt64(device.currentAllocatedSize))
++                w.u64(device.recommendedMaxWorkingSetSize)
++                reply(0, w.data)
++
++            default:
++                fail("unknown query op \(op)")
++            }
++        } catch {
++            fail("malformed query: \(error)")
++        }
++    }
++
++    // MARK: ring 0 command buffers
++
++    /// Replays one command buffer. `done` runs on `deviceQueue` after GPU completion and the
++    /// status slot is written (or immediately on a validation failure).
++    func submitCommandBuffer(_ ctx: Context, payload: Data, deviceQueue: DispatchQueue, done: @escaping () -> Void) {
++        let t0 = DispatchTime.now().uptimeNanoseconds
++        stats.submits += 1
++        stats.commandBytes += payload.count
++        guard let cb = queue.makeCommandBuffer() else {
++            log("ctx \(ctx.id): makeCommandBuffer failed")
++            return done()
++        }
++        var seq: UInt32 = 0
++        var slot: UInt32 = 0
++        var compute: MTLComputeCommandEncoder?
++        var blit: MTLBlitCommandEncoder?
++        var pipe: MTLComputePipelineState?
++        var dispatches = 0
++
++        func endEncoders() {
++            compute?.endEncoding()
++            blit?.endEncoding()
++            compute = nil
++            blit = nil
++        }
++
++        let failure: String? = payload.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> String? in
++            let n = raw.count
++            var off = 0
++            @inline(__always) func u32(_ at: Int) -> UInt32 { UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: at, as: UInt32.self)) }
++            @inline(__always) func u64(_ at: Int) -> UInt64 { UInt64(littleEndian: raw.loadUnaligned(fromByteOffset: at, as: UInt64.self)) }
++            func buffer(_ res: UInt32, _ offset: UInt64) throws -> MTLBuffer {
++                guard let r = resources[res] else { throw ProtocolError("no resource \(res)") }
++                guard offset <= UInt64(r.size) else { throw ProtocolError("offset \(offset) > \(r.size)") }
++                return r.buffer
++            }
++            do {
++                while off + 8 <= n {
++                    let op = u32(off)
++                    let len = Int(u32(off + 4))
++                    guard len >= 8, len % 4 == 0, off + len <= n else { throw ProtocolError("bad record len \(len) op \(op)") }
++                    let b = off + 8
++                    let body = len - 8
++                    func need(_ k: Int) throws { if body < k { throw ProtocolError("short op \(op)") } }
++                    switch op {
++                    case MV.opCBBegin:
++                        try need(8)
++                        seq = u32(b)
++                        slot = u32(b + 4)
++                    case MV.opEncCompute:
++                        try need(4)
++                        endEncoders()
++                        compute = cb.makeComputeCommandEncoder(dispatchType: u32(b) != 0 ? .concurrent : .serial)
++                    case MV.opSetPipeline:
++                        try need(4)
++                        guard let c = compute else { throw ProtocolError("no compute encoder") }
++                        guard let p = ctx.pipelines[u32(b)] else { throw ProtocolError("no pipeline \(u32(b))") }
++                        c.setComputePipelineState(p)
++                        pipe = p
++                    case MV.opSetBuffer:
++                        try need(16)
++                        guard let c = compute else { throw ProtocolError("no compute encoder") }
++                        let index = Int(u32(b))
++                        guard index < Int(MV.maxBuffers) else { throw ProtocolError("buffer index \(index)") }
++                        let res = u32(b + 4)
++                        let o = u64(b + 8)
++                        if res == 0 {
++                            c.setBuffer(nil, offset: 0, index: index)
++                        } else {
++                            c.setBuffer(try buffer(res, o), offset: Int(o), index: index)
++                        }
++                    case MV.opSetBytes:
++                        try need(8)
++                        guard let c = compute else { throw ProtocolError("no compute encoder") }
++                        let index = Int(u32(b))
++                        let l = Int(u32(b + 4))
++                        guard index < Int(MV.maxBuffers), l <= 4096, 8 + l <= body else { throw ProtocolError("setBytes \(l)") }
++                        c.setBytes(raw.baseAddress! + b + 8, length: l, index: index)
++                    case MV.opSetTGMem:
++                        try need(8)
++                        guard let c = compute else { throw ProtocolError("no compute encoder") }
++                        let l = Int(u32(b + 4))
++                        guard l <= device.maxThreadgroupMemoryLength else { throw ProtocolError("tg mem \(l)") }
++                        c.setThreadgroupMemoryLength(l, index: Int(u32(b)))
++                    case MV.opDispatch:
++                        try need(24)
++                        guard let c = compute, let p = pipe else { throw ProtocolError("dispatch without pipeline") }
++                        let tg = MTLSize(width: Int(u32(b)), height: Int(u32(b + 4)), depth: Int(u32(b + 8)))
++                        let tp = MTLSize(width: Int(u32(b + 12)), height: Int(u32(b + 16)), depth: Int(u32(b + 20)))
++                        let threads = tp.width * tp.height * tp.depth
++                        guard threads > 0, threads <= p.maxTotalThreadsPerThreadgroup else {
++                            throw ProtocolError("threadgroup \(threads) > \(p.maxTotalThreadsPerThreadgroup)")
++                        }
++                        if tg.width > 0 && tg.height > 0 && tg.depth > 0 {
++                            c.dispatchThreadgroups(tg, threadsPerThreadgroup: tp)
++                        }
++                        dispatches += 1
++                    case MV.opBarrier:
++                        compute?.memoryBarrier(scope: .buffers)
++                    case MV.opEncBlit:
++                        endEncoders()
++                        blit = cb.makeBlitCommandEncoder()
++                    case MV.opBlitCopy:
++                        try need(32)
++                        guard let bl = blit else { throw ProtocolError("no blit encoder") }
++                        let src = u32(b), dst = u32(b + 4)
++                        let so = u64(b + 8), dO = u64(b + 16), sz = u64(b + 24)
++                        guard let rs = resources[src], let rd = resources[dst],
++                              so + sz <= UInt64(rs.size), dO + sz <= UInt64(rd.size)
++                        else { throw ProtocolError("blit copy out of range") }
++                        if sz > 0 {
++                            bl.copy(from: rs.buffer, sourceOffset: Int(so), to: rd.buffer, destinationOffset: Int(dO), size: Int(sz))
++                        }
++                    case MV.opBlitFill:
++                        try need(24)
++                        guard let bl = blit else { throw ProtocolError("no blit encoder") }
++                        let res = u32(b), value = UInt8(truncatingIfNeeded: u32(b + 4))
++                        let o = u64(b + 8), l = u64(b + 16)
++                        guard let rr = resources[res], o + l <= UInt64(rr.size) else { throw ProtocolError("fill out of range") }
++                        if l > 0 { bl.fill(buffer: rr.buffer, range: Int(o)..<Int(o + l), value: value) }
++                    case MV.opEncEnd:
++                        endEncoders()
++                    case MV.opEventSignal, MV.opEventWait:
++                        try need(16)
++                        guard let ev = ctx.events[u32(b)] else { throw ProtocolError("no event \(u32(b))") }
++                        endEncoders()
++                        if op == MV.opEventSignal {
++                            cb.encodeSignalEvent(ev, value: u64(b + 8))
++                        } else {
++                            cb.encodeWaitForEvent(ev, value: u64(b + 8))
++                        }
++                    default:
++                        throw ProtocolError("unknown op \(op)")
++                    }
++                    off += len
++                }
++                return nil
++            } catch {
++                return "\(error)"
++            }
++        }
++        endEncoders()
++        stats.dispatches += dispatches
++        stats.hostEncodeNS += DispatchTime.now().uptimeNanoseconds - t0
++
++        if let failure {
++            log("ctx \(ctx.id) cb \(seq) rejected: \(failure)")
++            writeStatus(ctx, seq: seq, slot: slot, failure: failure)
++            return done()
++        }
++        cb.addCompletedHandler { [weak self] cb in
++            let err = cb.error.map { "\($0.localizedDescription)" }
++            deviceQueue.async {
++                if let err { log("ctx \(ctx.id) cb \(seq) GPU error: \(err)") }
++                self?.writeStatus(ctx, seq: seq, slot: slot, failure: err)
++                done()
++            }
++        }
++        cb.commit()
++    }
++}
+diff --git a/Sources/ContainerMetalGPU/MetalGPUExtension.swift b/Sources/ContainerMetalGPU/MetalGPUExtension.swift
+new file mode 100644
+index 00000000..b5800e41
+--- /dev/null
++++ b/Sources/ContainerMetalGPU/MetalGPUExtension.swift
+@@ -0,0 +1,65 @@
++// Metal compute for Linux containers: attaches the metal-virtio GPU device (VirtioGPU.swift,
++// ported from the standalone spike host) to a container's VM through containerization's
++// VZInstanceExtension hook. PROTOTYPE.
++
++import Containerization
++import ContainerizationExtras
++import Foundation
++import Logging
++@preconcurrency import Virtualization
++
++/// Adds one Metal virtio-gpu device to the VM. The guest sees it as /dev/dri/renderD128
++/// through the stock Linux virtio_gpu driver (the kernel needs CONFIG_DRM_VIRTIO_GPU).
++@available(macOS 27, *)
++public final class MetalGPUExtension: VZInstanceExtension, @unchecked Sendable {
++    /// Size of the host-visible shared memory window. 8 GiB is the largest that validated on
++    /// the M5 Max the spike ran on; KV cache and compute buffers live in it.
++    public static let defaultSharedMemoryBytes: UInt64 = 8 << 30
++
++    let gpu: MetalVirtioGPU
++
++    public init(sharedMemoryBytes: UInt64 = MetalGPUExtension.defaultSharedMemoryBytes) throws {
++        self.gpu = try MetalVirtioGPU(shmSize: sharedMemoryBytes)
++    }
++
++    public func configureVZ(
++        _ config: inout VZVirtualMachineConfiguration,
++        allocator: any AddressAllocator<Character>,
++        storageDeviceCount: Int,
++        mountsByID: [String: [Mount]]
++    ) throws {
++        config.customVirtioDevices.append(gpu.makeConfiguration())
++        log("gpu: attached Metal virtio-gpu device (shm=\(gpu.shmSize >> 30)GiB, metal=\(gpu.exec.device.name))")
++    }
++
++    public func willStop(_ instance: VZVirtualMachineInstance) async throws {
++        log("gpu: vm stopping (\(gpu.summary()))")
++    }
++}
++
++/// Wraps the VZ VM manager so every VM it creates carries the Metal GPU device.
++/// LinuxContainer builds its VMConfiguration without extensions, so the device is added here,
++/// between LinuxContainer and the real manager.
++@available(macOS 27, *)
++public struct MetalGPUVirtualMachineManager: VirtualMachineManager {
++    let base: VZVirtualMachineManager
++    let sharedMemoryBytes: UInt64
++
++    public init(
++        base: VZVirtualMachineManager,
++        sharedMemoryBytes: UInt64 = MetalGPUExtension.defaultSharedMemoryBytes,
++        logger: Logger? = nil
++    ) {
++        self.base = base
++        self.sharedMemoryBytes = sharedMemoryBytes
++        if let logger {
++            metalGPULogSink = { line in logger.info("\(line)") }
++        }
++    }
++
++    public func create(config: some VMCreationConfig) async throws -> any VirtualMachineInstance {
++        var vmConfig = config.configuration
++        vmConfig.extensions.append(try MetalGPUExtension(sharedMemoryBytes: sharedMemoryBytes))
++        return try base.create(config: StandardVMConfig(configuration: vmConfig))
++    }
++}
+diff --git a/Sources/ContainerMetalGPU/Protocol.swift b/Sources/ContainerMetalGPU/Protocol.swift
+new file mode 100644
+index 00000000..2afab734
+--- /dev/null
++++ b/Sources/ContainerMetalGPU/Protocol.swift
+@@ -0,0 +1,164 @@
++import Foundation
++
++/// virtio-gpu wire constants (Linux include/uapi/linux/virtio_gpu.h, v6.12).
++enum VGPU {
++    static let cmdGetDisplayInfo: UInt32 = 0x0100
++    static let cmdResourceUnref: UInt32 = 0x0102
++    static let cmdResourceAttachBacking: UInt32 = 0x0106
++    static let cmdResourceDetachBacking: UInt32 = 0x0107
++    static let cmdGetCapsetInfo: UInt32 = 0x0108
++    static let cmdGetCapset: UInt32 = 0x0109
++    static let cmdResourceCreateBlob: UInt32 = 0x010c
++    static let cmdCtxCreate: UInt32 = 0x0200
++    static let cmdCtxDestroy: UInt32 = 0x0201
++    static let cmdCtxAttachResource: UInt32 = 0x0202
++    static let cmdCtxDetachResource: UInt32 = 0x0203
++    static let cmdSubmit3D: UInt32 = 0x0207
++    static let cmdResourceMapBlob: UInt32 = 0x0208
++    static let cmdResourceUnmapBlob: UInt32 = 0x0209
++
++    static let respOkNodata: UInt32 = 0x1100
++    static let respOkDisplayInfo: UInt32 = 0x1101
++    static let respOkCapsetInfo: UInt32 = 0x1102
++    static let respOkCapset: UInt32 = 0x1103
++    static let respOkMapInfo: UInt32 = 0x1106
++    static let respErrUnspec: UInt32 = 0x1200
++    static let respErrOutOfMemory: UInt32 = 0x1201
++    static let respErrInvalidResourceID: UInt32 = 0x1203
++    static let respErrInvalidContextID: UInt32 = 0x1204
++    static let respErrInvalidParameter: UInt32 = 0x1205
++
++    static let flagFence: UInt32 = 1 << 0
++    static let flagInfoRingIdx: UInt32 = 1 << 1
++
++    static let featVirgl: UInt32 = 1 << 0  // required: gates CONTEXT_INIT, EXECBUFFER, HOST3D blobs
++    static let featResourceBlob: UInt32 = 1 << 3
++    static let featContextInit: UInt32 = 1 << 4
++
++    static let blobMemHost3D: UInt32 = 2
++    static let mapCacheCached: UInt32 = 1
++    static let shmIDHostVisible: UInt8 = 1
++    static let headerSize = 24
++}
++
++/// POC Metal context protocol v2 (mirrors poc/mtlv/mtlv_proto.h).
++enum MV {
++    static let capsetID: UInt32 = 24
++    static let capsetVersion: UInt32 = 2
++    static let magic: UInt32 = 0x4D54_4C56
++    static let maxBuffers: UInt32 = 31
++    static let capsSize = 320
++    static let statusSlots: UInt32 = 4096
++    static let statusSlotSize = 64
++
++    // ring 1 queries
++    static let opSetup: UInt32 = 1
++    static let opLibraryNew: UInt32 = 2
++    static let opLibraryNames: UInt32 = 3
++    static let opPipelineNew: UInt32 = 4
++    static let opEventNew: UInt32 = 5
++    static let opEventQuery: UInt32 = 6
++    static let opObjectFree: UInt32 = 7
++    static let opMemoryInfo: UInt32 = 8
++
++    // ring 0 command buffer
++    static let opCBBegin: UInt32 = 16
++    static let opEncCompute: UInt32 = 17
++    static let opSetPipeline: UInt32 = 18
++    static let opSetBuffer: UInt32 = 19
++    static let opSetBytes: UInt32 = 20
++    static let opSetTGMem: UInt32 = 21
++    static let opDispatch: UInt32 = 22
++    static let opBarrier: UInt32 = 23
++    static let opEncBlit: UInt32 = 24
++    static let opBlitCopy: UInt32 = 25
++    static let opBlitFill: UInt32 = 26
++    static let opEncEnd: UInt32 = 27
++    static let opEventSignal: UInt32 = 28
++    static let opEventWait: UInt32 = 29
++
++    static let constShort: UInt32 = 1
++    static let constInt: UInt32 = 2
++    static let constBool: UInt32 = 3
++}
++
++struct ProtocolError: Error, CustomStringConvertible {
++    let description: String
++    init(_ d: String) { description = d }
++}
++
++/// Bounds-checked little-endian reader over a private copy of guest bytes.
++struct Reader {
++    private let data: Data
++    private(set) var offset = 0
++
++    init(_ data: Data) { self.data = data }
++
++    var remaining: Int { data.count - offset }
++
++    private mutating func take<T: FixedWidthInteger>(_: T.Type) throws -> T {
++        let n = MemoryLayout<T>.size
++        guard remaining >= n else { throw ProtocolError("short read: need \(n), have \(remaining)") }
++        let v = data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: offset, as: T.self) }
++        offset += n
++        return T(littleEndian: v)
++    }
++
++    mutating func u8() throws -> UInt8 { try take(UInt8.self) }
++    mutating func u32() throws -> UInt32 { try take(UInt32.self) }
++    mutating func u64() throws -> UInt64 { try take(UInt64.self) }
++
++    mutating func bytes(_ n: Int) throws -> Data {
++        guard n >= 0, remaining >= n else { throw ProtocolError("short read: need \(n), have \(remaining)") }
++        let start = data.startIndex + offset
++        offset += n
++        return data.subdata(in: start..<(start + n))
++    }
++
++    mutating func skip(_ n: Int) throws { _ = try bytes(n) }
++
++    /// u32 length, bytes, padding to 4.
++    mutating func str() throws -> String {
++        let n = Int(try u32())
++        let d = try bytes(n)
++        try skip((4 - n % 4) % 4)
++        return String(decoding: d, as: UTF8.self)
++    }
++}
++
++struct Writer {
++    private(set) var data = Data()
++    mutating func u8(_ v: UInt8) { data.append(v) }
++    mutating func u32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { data.append(contentsOf: $0) } }
++    mutating func u64(_ v: UInt64) { withUnsafeBytes(of: v.littleEndian) { data.append(contentsOf: $0) } }
++    mutating func append(_ d: Data) { data.append(d) }
++    mutating func zeros(_ n: Int) { data.append(Data(count: n)) }
++}
++
++struct CtrlHeader {
++    var type: UInt32
++    var flags: UInt32
++    var fenceID: UInt64
++    var ctxID: UInt32
++    var ringIdx: UInt8
++
++    init(_ r: inout Reader) throws {
++        type = try r.u32()
++        flags = try r.u32()
++        fenceID = try r.u64()
++        ctxID = try r.u32()
++        ringIdx = try r.u8()
++        try r.skip(3)
++    }
++}
++
++/// Where device log lines go. The runtime helper points this at its Logger; the default
++/// writes to stderr the way the standalone spike host did.
++nonisolated(unsafe) var metalGPULogSink: (String) -> Void = { s in
++    let ts = String(format: "%.3f", Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 1000))
++    FileHandle.standardError.write(Data("[\(ts)] \(s)\n".utf8))
++}
++
++func log(_ s: String) {
++    metalGPULogSink(s)
++}
+diff --git a/Sources/ContainerMetalGPU/VirtioGPU.swift b/Sources/ContainerMetalGPU/VirtioGPU.swift
+new file mode 100644
+index 00000000..5feeafdb
+--- /dev/null
++++ b/Sources/ContainerMetalGPU/VirtioGPU.swift
+@@ -0,0 +1,399 @@
++import Foundation
++import Metal
++import Virtualization
++
++/// Minimal virtio-gpu device built on VZCustomVirtioDevice (macOS 27+).
++/// Render-only (0 scanouts), one capset (the spike Metal protocol), host-visible
++/// shared memory region 1 for zero-copy HOST3D blobs.
++@available(macOS 27, *)
++final class MetalVirtioGPU: NSObject, VZCustomVirtioDeviceConfigurationDelegate, VZCustomVirtioDeviceDelegate {
++    let deviceQueue = DispatchQueue(label: "mvgpu.device", qos: .userInteractive)
++    let shmSize: UInt64
++    let exec: MetalExecutor
++    private var device: VZCustomVirtioDevice?
++    private var commands = 0
++
++    init(shmSize: UInt64) throws {
++        self.shmSize = shmSize
++        self.exec = try MetalExecutor()
++        super.init()
++    }
++
++    private var region: VZVirtioSharedMemoryRegion? {
++        device?.sharedMemoryRegions.first { $0.regionID == VGPU.shmIDHostVisible }
++    }
++
++    func makeConfiguration() -> VZCustomVirtioDeviceConfiguration {
++        let c = VZCustomVirtioDeviceConfiguration()
++        c.deviceID = 16  // virtio-gpu
++        c.pciClassID = 0x03  // display controller
++        c.pciSubclassID = 0x80  // other
++        c.virtioQueueCount = 2  // controlq, cursorq
++        c.optionalFeatures.subset0 = VGPU.featVirgl | VGPU.featResourceBlob | VGPU.featContextInit
++        var cfg = Writer()
++        cfg.u32(0)  // events_read
++        cfg.u32(0)  // events_clear
++        cfg.u32(0)  // num_scanouts: render-only
++        cfg.u32(1)  // num_capsets
++        c.deviceSpecificConfiguration = VZVirtioDeviceSpecificConfiguration(configurationData: cfg.data)
++        c.sharedMemoryRegions = [
++            VZVirtioSharedMemoryRegionConfiguration(regionID: VGPU.shmIDHostVisible, size: shmSize)
++        ]
++        c.provider = VZCustomVirtioDeviceDelegateProvider(deviceQueue: deviceQueue, delegate: self)
++        return c
++    }
++
++    func summary() -> String {
++        let s = exec.stats
++        let encUS = s.submits > 0 ? Double(s.hostEncodeNS) / Double(s.submits) / 1000 : 0
++        return "commands=\(commands) cbs=\(s.submits) queries=\(s.queries) dispatches=\(s.dispatches) "
++            + "submitBytes=\(s.commandBytes) blobs=\(s.resourcesCreated) blobBytes=\(s.bytesAllocated) "
++            + String(format: "hostEncode/cb=%.1fus", encUS)
++    }
++
++    // MARK: VZCustomVirtioDeviceConfigurationDelegate
++
++    func customVirtioConfiguration(
++        _ deviceConfiguration: VZCustomVirtioDeviceConfiguration, didCreateDevice device: VZCustomVirtioDevice
++    ) {
++        self.device = device
++        device.delegate = self
++        let regions = device.sharedMemoryRegions.map { "id=\($0.regionID) size=\($0.size >> 20)MiB" }
++        log("gpu: device created, shm regions: \(regions), metal: \(exec.device.name)")
++    }
++
++    // MARK: VZCustomVirtioDeviceDelegate
++
++    func customVirtioDeviceDidAcceptDriverOk(_ device: VZCustomVirtioDevice) {
++        if let f = device.negotiatedFeatures {
++            log(String(format: "gpu: DRIVER_OK, negotiated features lo=0x%08x hi=0x%08x", f.subset0, f.subset1))
++        } else {
++            log("gpu: DRIVER_OK")
++        }
++        if ProcessInfo.processInfo.environment["MVGPU_UNMAP_EXPERIMENT"] == "1" { unmapExperiment() }
++    }
++
++    func customVirtioDeviceWillReset(_ device: VZCustomVirtioDevice) {
++        log("gpu: reset (\(summary()))")
++        rings.removeAll()
++        // Mappings survive a device reset. Keep every still-mapped resource alive until its
++        // mapping is gone; freeing it first would leave the guest pointing at freed host memory.
++        for res in exec.takeAllResources() where res.mappedOffset != nil || res.mapInFlight || res.unmapInFlight {
++            pin(res)
++            unmap(res) { ok in if ok { self.unpin(res) } }
++        }
++        exec.reset()
++    }
++
++    func customVirtioDeviceWillStop(_ device: VZCustomVirtioDevice) {
++        log("gpu: stop (\(summary()))")
++    }
++
++    func customVirtioDevice(_ device: VZCustomVirtioDevice, didReceiveNotificationFor queue: VZVirtioQueue) {
++        while let el = queue.nextElement() {
++            if queue.queueIndex == 0 {
++                handleControl(el)
++            } else {
++                el.returnToQueue()  // cursor queue: nothing to do, no response payload
++            }
++        }
++    }
++
++    // MARK: control queue
++
++    private func handleControl(_ el: VZVirtioQueueElement) {
++        commands += 1
++        let req: Data
++        do {
++            // Copy the request exactly once (TOCTOU guidance); all parsing uses this copy.
++            req = try el.readBytes(withExactLength: el.readBuffersAvailableByteCount)
++        } catch {
++            log("gpu: read failed: \(error)")
++            el.returnToQueue()
++            return
++        }
++        var r = Reader(req)
++        let hdr: CtrlHeader
++        do { hdr = try CtrlHeader(&r) } catch {
++            log("gpu: bad header (\(req.count) bytes)")
++            el.returnToQueue()
++            return
++        }
++
++        do {
++            switch hdr.type {
++            case VGPU.cmdGetDisplayInfo:
++                var w = Writer()
++                w.zeros(16 * 24)  // 16 x virtio_gpu_display_one, all disabled
++                respond(el, hdr, VGPU.respOkDisplayInfo, w.data)
++
++            case VGPU.cmdGetCapsetInfo:
++                let index = try r.u32()
++                guard index == 0 else { return respond(el, hdr, VGPU.respErrInvalidParameter) }
++                var w = Writer()
++                w.u32(MV.capsetID)
++                w.u32(MV.capsetVersion)
++                w.u32(UInt32(MV.capsSize))
++                w.u32(0)
++                respond(el, hdr, VGPU.respOkCapsetInfo, w.data)
++
++            case VGPU.cmdGetCapset:
++                let id = try r.u32()
++                _ = try r.u32()
++                guard id == MV.capsetID else { return respond(el, hdr, VGPU.respErrInvalidParameter) }
++                respond(el, hdr, VGPU.respOkCapset, exec.capsData(shmSize: shmSize))
++
++            case VGPU.cmdCtxCreate:
++                let nlen = Int(try r.u32())
++                let contextInit = try r.u32()
++                let nameBytes = try r.bytes(64)
++                let name = String(decoding: nameBytes.prefix(min(nlen, 64)), as: UTF8.self)
++                let capset = contextInit & 0xff
++                do {
++                    try exec.createContext(id: hdr.ctxID, capset: capset, name: name)
++                    log("gpu: ctx \(hdr.ctxID) created capset=\(capset) name=\(name)")
++                    respond(el, hdr, VGPU.respOkNodata)
++                } catch {
++                    log("gpu: ctx create failed: \(error)")
++                    respond(el, hdr, VGPU.respErrInvalidParameter)
++                }
++
++            case VGPU.cmdCtxDestroy:
++                exec.destroyContext(hdr.ctxID)
++                respond(el, hdr, VGPU.respOkNodata)
++
++            case VGPU.cmdCtxAttachResource, VGPU.cmdCtxDetachResource:
++                respond(el, hdr, VGPU.respOkNodata)
++
++            case VGPU.cmdResourceCreateBlob:
++                let resID = try r.u32()
++                let blobMem = try r.u32()
++                let blobFlags = try r.u32()
++                let nrEntries = try r.u32()
++                let blobID = try r.u64()
++                let size = try r.u64()
++                guard blobMem == VGPU.blobMemHost3D, nrEntries == 0 else {
++                    log("gpu: unsupported blob mem=\(blobMem) entries=\(nrEntries)")
++                    return respond(el, hdr, VGPU.respErrInvalidParameter)
++                }
++                // Only guest-mappable blobs live in the shared window; GPU-only blobs are bounded by
++                // host memory and the Metal buffer limit.
++                let mappable = (blobFlags & 0x1) != 0
++                guard mappable ? size <= shmSize : size <= UInt64(exec.device.maxBufferLength) else {
++                    log("gpu: blob \(resID) size \(size) too large (mappable=\(mappable))")
++                    return respond(el, hdr, VGPU.respErrOutOfMemory)
++                }
++                do {
++                    try exec.createResource(id: resID, size: Int(size))
++                    respond(el, hdr, VGPU.respOkNodata)
++                } catch {
++                    log("gpu: blob \(resID) (blob_id=\(blobID) flags=\(blobFlags) size=\(size)) failed: \(error)")
++                    respond(el, hdr, VGPU.respErrOutOfMemory)
++                }
++
++            case VGPU.cmdResourceMapBlob:
++                let resID = try r.u32()
++                _ = try r.u32()
++                let offset = try r.u64()
++                mapBlob(el, hdr, resID: resID, offset: offset)
++
++            case VGPU.cmdResourceUnmapBlob:
++                let resID = try r.u32()
++                guard let res = exec.resource(resID) else { return respond(el, hdr, VGPU.respErrInvalidResourceID) }
++                unmap(res) { ok in
++                    self.respond(el, hdr, ok ? VGPU.respOkNodata : VGPU.respErrUnspec)
++                }
++
++            case VGPU.cmdResourceUnref:
++                let resID = try r.u32()
++                // Out of the table first, so no new command can reference it. In-flight GPU work
++                // keeps its MTLBuffer alive (retained references). The pages are released when
++                // `res` goes away, which only happens once no guest mapping remains.
++                guard let res = exec.removeResource(resID) else { return respond(el, hdr, VGPU.respErrInvalidResourceID) }
++                unmap(res) { _ in
++                    self.respond(el, hdr, VGPU.respOkNodata)
++                }
++
++            case VGPU.cmdSubmit3D:
++                let size = Int(try r.u32())
++                _ = try r.u32()
++                let payload = try r.bytes(size)
++                guard let ctx = exec.context(hdr.ctxID) else { return respond(el, hdr, VGPU.respErrInvalidContextID) }
++                let pending = enqueueFenced(el, hdr)
++                let firstOp: UInt32 = payload.count >= 4 ? payload.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) } : 0
++                if firstOp >= MV.opCBBegin {
++                    exec.submitCommandBuffer(ctx, payload: payload, deviceQueue: deviceQueue) { self.complete(pending) }
++                } else {
++                    exec.query(ctx, payload: payload, deviceQueue: deviceQueue) { self.complete(pending) }
++                }
++
++            default:
++                log(String(format: "gpu: unsupported command 0x%04x", hdr.type))
++                respond(el, hdr, VGPU.respErrUnspec)
++            }
++        } catch {
++            log(String(format: "gpu: malformed command 0x%04x: %@", hdr.type, "\(error)"))
++            respond(el, hdr, VGPU.respErrInvalidParameter)
++        }
++    }
++
++    private func mapBlob(_ el: VZVirtioQueueElement, _ hdr: CtrlHeader, resID: UInt32, offset: UInt64) {
++        guard let res = exec.resource(resID), let region else {
++            return respond(el, hdr, VGPU.respErrInvalidResourceID)
++        }
++        let page = UInt64(exec.pageSize)
++        // One live mapping per resource. A second map (even at a non-overlapping offset) would
++        // leave the first one untracked, and it would outlive the pages when the resource is freed.
++        // Overlapping maps of different resources are refused by VZ itself.
++        guard res.mappedOffset == nil, !res.mapInFlight, !res.unmapInFlight else {
++            log("gpu: map res \(resID) rejected: already mapped or transitioning")
++            return respond(el, hdr, VGPU.respErrInvalidParameter)
++        }
++        guard offset % page == 0, offset + UInt64(res.size) <= region.size else {
++            log("gpu: map res \(resID) at 0x\(String(offset, radix: 16)) rejected (alignment \(page) / region)")
++            return respond(el, hdr, VGPU.respErrInvalidParameter)
++        }
++        res.mapInFlight = true
++        region.mapMemory(res.ptr, atOffset: offset, size: UInt64(res.size)) { error in
++            res.mapInFlight = false
++            if let error {
++                log("gpu: mapMemory res \(resID) off=0x\(String(offset, radix: 16)) size=\(res.size) failed: \(error)")
++                self.respond(el, hdr, VGPU.respErrUnspec)
++            } else {
++                res.mappedOffset = offset
++                var w = Writer()
++                w.u32(VGPU.mapCacheCached)
++                w.u32(0)
++                self.respond(el, hdr, VGPU.respOkMapInfo, w.data)
++            }
++            self.runTransitionWaiters(res)
++        }
++    }
++
++    /// Resources whose pages must outlive their table entry: still mapped into the guest (or an
++    /// unmap failed). They are never freed while the guest can reach them.
++    private var pinned: [MetalExecutor.Resource] = []
++
++    private func pin(_ res: MetalExecutor.Resource) {
++        if !pinned.contains(where: { $0 === res }) { pinned.append(res) }
++    }
++
++    private func unpin(_ res: MetalExecutor.Resource) {
++        pinned.removeAll { $0 === res }
++    }
++
++    private func runTransitionWaiters(_ res: MetalExecutor.Resource) {
++        let waiters = res.transitionWaiters
++        res.transitionWaiters = []
++        waiters.forEach { $0() }
++    }
++
++    /// Removes the resource's guest mapping, if any. Waits for an in-flight map or unmap first:
++    /// VZ only unmaps an exact previously-mapped range, and UNMAP_BLOB and UNREF arrive back to
++    /// back. On failure the resource is pinned for the life of the VM.
++    private func unmap(_ res: MetalExecutor.Resource, then: @escaping (Bool) -> Void) {
++        if res.mapInFlight || res.unmapInFlight {
++            res.transitionWaiters.append { self.unmap(res, then: then) }
++            return
++        }
++        guard let offset = res.mappedOffset else { return then(true) }
++        guard let region else {
++            pin(res)
++            return then(false)
++        }
++        res.unmapInFlight = true
++        region.unmapMemory(atOffset: offset, size: UInt64(res.size)) { error in
++            res.unmapInFlight = false
++            if let error {
++                log("gpu: unmap res \(res.id) off=0x\(String(offset, radix: 16)) failed: \((error as NSError).code) - pinning")
++                self.pin(res)
++            } else {
++                res.mappedOffset = nil
++            }
++            then(error == nil)
++            self.runTransitionWaiters(res)
++        }
++    }
++
++    /// Spike experiment (MVGPU_UNMAP_EXPERIMENT=1): probe what the shared-memory API allows,
++    /// using scratch pages at the top of the region that the guest allocator reaches last.
++    private func unmapExperiment() {
++        guard let region else { return }
++        let page = exec.pageSize
++        func scratch() -> UnsafeMutableRawPointer {
++            mmap(nil, page * 4, PROT_READ | PROT_WRITE, MAP_ANON | MAP_SHARED, -1, 0)!
++        }
++        let a = scratch(), b = scratch()
++        let off = region.size - UInt64(page * 4)
++        let size = UInt64(page * 4)
++        func code(_ e: Error?) -> String { e.map { "err \(($0 as NSError).code)" } ?? "ok" }
++        region.mapMemory(a, atOffset: off, size: size) { e1 in
++            log("exp: map A @top              -> \(code(e1))")
++            region.unmapMemory(atOffset: off, size: size) { e2 in
++                log("exp: unmap A same range      -> \(code(e2))")
++                region.mapMemory(b, atOffset: off, size: size) { e3 in
++                    log("exp: map B over A (same off) -> \(code(e3))")
++                    region.unmapMemory(atOffset: off, size: UInt64(page)) { e4 in
++                        log("exp: unmap first page only   -> \(code(e4))")
++                        region.unmapMemory(atOffset: 0, size: region.size) { e5 in
++                            log("exp: unmap whole region      -> \(code(e5))")
++                            region.mapMemory(a, atOffset: off, size: size) { e6 in
++                                log("exp: map A again @top        -> \(code(e6))")
++                            }
++                        }
++                    }
++                }
++            }
++        }
++    }
++
++    private func respond(_ el: VZVirtioQueueElement, _ hdr: CtrlHeader, _ type: UInt32, _ body: Data = Data()) {
++        var w = Writer()
++        w.u32(type)
++        w.u32(hdr.flags & (VGPU.flagFence | VGPU.flagInfoRingIdx))
++        w.u64(hdr.fenceID)
++        w.u32(hdr.ctxID)
++        w.u8(hdr.ringIdx)
++        w.zeros(3)
++        w.append(body)
++        let out = w.data.prefix(el.writeBuffersAvailableByteCount)
++        do { try el.write(Data(out)) } catch { log("gpu: write response failed: \(error)") }
++        el.returnToQueue()
++    }
++
++    // MARK: fenced completion order
++
++    /// Fences on one context ring must complete in submission order: the driver signals every
++    /// earlier fence on that ring when it sees a later one.
++    final class Pending {
++        let el: VZVirtioQueueElement
++        let hdr: CtrlHeader
++        var done = false
++        init(el: VZVirtioQueueElement, hdr: CtrlHeader) {
++            self.el = el
++            self.hdr = hdr
++        }
++    }
++
++    private var rings: [UInt64: [Pending]] = [:]
++
++    private func ringKey(_ hdr: CtrlHeader) -> UInt64 {
++        let ring = (hdr.flags & VGPU.flagInfoRingIdx) != 0 ? UInt64(hdr.ringIdx) : 0
++        return (UInt64(hdr.ctxID) << 8) | ring
++    }
++
++    private func enqueueFenced(_ el: VZVirtioQueueElement, _ hdr: CtrlHeader) -> Pending {
++        let p = Pending(el: el, hdr: hdr)
++        rings[ringKey(hdr), default: []].append(p)
++        return p
++    }
++
++    private func complete(_ p: Pending) {
++        p.done = true
++        let key = ringKey(p.hdr)
++        while let first = rings[key]?.first, first.done {
++            rings[key]!.removeFirst()
++            respond(first.el, first.hdr, VGPU.respOkNodata)
++        }
++    }
++}
+diff --git a/Sources/ContainerPersistence/MachineConfig.swift b/Sources/ContainerPersistence/MachineConfig.swift
+index 6c816124..5d426d51 100644
+--- a/Sources/ContainerPersistence/MachineConfig.swift
++++ b/Sources/ContainerPersistence/MachineConfig.swift
+@@ -56,6 +56,8 @@ public struct MachineConfig: Codable, Sendable {
+     public let virtualization: Bool
+     /// Optional path to a custom kernel binary. nil falls back to the system default.
+     public let kernelPath: FilePath?
++    /// Whether to attach the Metal virtio-gpu device to the container machine (macOS 27+).
++    public let gpu: Bool
+ 
+     private enum CodingKeys: String, CodingKey {
+         case cpus
+@@ -63,6 +65,7 @@ public struct MachineConfig: Codable, Sendable {
+         case homeMount
+         case virtualization
+         case kernelPath
++        case gpu
+     }
+ 
+     /// Settable keys and their descriptions, for CLI help text generation.
+@@ -72,6 +75,7 @@ public struct MachineConfig: Codable, Sendable {
+         ("home-mount", "<string>", "User home directory mount option (ro, rw, none). Default: rw"),
+         ("virtualization", "<bool>", "Enable nested virtualization (true|false). Requires Apple Silicon M3+ and macOS 15+ and kernel with CONFIG_KVM=y."),
+         ("kernel", "<path>", "Path to a custom kernel binary. Empty value resets to the system default."),
++        ("gpu", "<bool>", "Attach the host GPU through the Metal virtio-gpu device (true|false). Requires macOS 27 and a kernel with CONFIG_DRM_VIRTIO_GPU."),
+     ]
+ 
+     public init(
+@@ -79,13 +83,15 @@ public struct MachineConfig: Codable, Sendable {
+         memory: MemorySize?,
+         homeMount: HomeMountOption?,
+         virtualization: Bool?,
+-        kernelPath: FilePath?
++        kernelPath: FilePath?,
++        gpu: Bool? = nil
+     ) throws {
+         self.cpus = cpus ?? Self.defaultCPUs
+         self.memory = memory ?? Self.defaultMemory
+         self.homeMount = homeMount ?? Self.defaultHomeMount
+         self.virtualization = virtualization ?? false
+         self.kernelPath = kernelPath
++        self.gpu = gpu ?? false
+ 
+         try self.validate()
+     }
+@@ -101,13 +107,15 @@ public struct MachineConfig: Codable, Sendable {
+         // which the project's ConfigSnapshotDecoder can't handle. Persist as a plain String
+         // and lift to FilePath in memory.
+         let kernelPath = try container.decodeIfPresent(String.self, forKey: .kernelPath).map { FilePath($0) }
++        let gpu = try container.decodeIfPresent(Bool.self, forKey: .gpu)
+ 
+         try self.init(
+             cpus: cpus,
+             memory: memory,
+             homeMount: homeMount,
+             virtualization: virtualization,
+-            kernelPath: kernelPath)
++            kernelPath: kernelPath,
++            gpu: gpu)
+     }
+ 
+     public func encode(to encoder: any Encoder) throws {
+@@ -117,6 +125,7 @@ public struct MachineConfig: Codable, Sendable {
+         try container.encode(homeMount, forKey: .homeMount)
+         try container.encode(virtualization, forKey: .virtualization)
+         try container.encodeIfPresent(kernelPath?.string, forKey: .kernelPath)
++        try container.encode(gpu, forKey: .gpu)
+     }
+ 
+     private func validate() throws {
+@@ -161,6 +170,7 @@ extension MachineConfig {
+         let memory = try kwargs["memory"].map { try MemorySize($0) }
+         let homeMount = try kwargs["home-mount"].map { try Self.parseHomeMount($0) }
+         let virtualization = try kwargs["virtualization"].map { try Self.parseBool($0, for: "virtualization") }
++        let gpu = try kwargs["gpu"].map { try Self.parseBool($0, for: "gpu") }
+         // Empty string explicitly clears the kernel override; absent key leaves it unchanged.
+         let kernelPath: FilePath?
+         if let raw = kwargs["kernel"] {
+@@ -174,7 +184,8 @@ extension MachineConfig {
+             memory: memory ?? self.memory,
+             homeMount: homeMount ?? self.homeMount,
+             virtualization: virtualization ?? self.virtualization,
+-            kernelPath: kernelPath
++            kernelPath: kernelPath,
++            gpu: gpu ?? self.gpu
+         )
+     }
+ 
+diff --git a/Sources/ContainerResource/Container/ContainerConfiguration.swift b/Sources/ContainerResource/Container/ContainerConfiguration.swift
+index 87e0f904..e63fc44d 100644
+--- a/Sources/ContainerResource/Container/ContainerConfiguration.swift
++++ b/Sources/ContainerResource/Container/ContainerConfiguration.swift
+@@ -48,6 +48,8 @@ public struct ContainerConfiguration: Sendable, Codable {
+     public var runtimeHandler: String = "container-runtime-linux"
+     /// Configure exposing virtualization support in the container.
+     public var virtualization: Bool = false
++    /// Attach the Metal virtio-gpu device to the container's VM (macOS 27+).
++    public var gpu: Bool = false
+     /// Enable SSH agent socket forwarding from host to container.
+     public var ssh: Bool = false
+     /// Whether to mount the rootfs as read-only.
+@@ -89,6 +91,7 @@ public struct ContainerConfiguration: Sendable, Codable {
+         case resources
+         case runtimeHandler
+         case virtualization
++        case gpu
+         case ssh
+         case readOnly
+         case useInit
+@@ -127,6 +130,7 @@ public struct ContainerConfiguration: Sendable, Codable {
+         resources = try container.decodeIfPresent(Resources.self, forKey: .resources) ?? .init()
+         runtimeHandler = try container.decodeIfPresent(String.self, forKey: .runtimeHandler) ?? "container-runtime-linux"
+         virtualization = try container.decodeIfPresent(Bool.self, forKey: .virtualization) ?? false
++        gpu = try container.decodeIfPresent(Bool.self, forKey: .gpu) ?? false
+         ssh = try container.decodeIfPresent(Bool.self, forKey: .ssh) ?? false
+         readOnly = try container.decodeIfPresent(Bool.self, forKey: .readOnly) ?? false
+         useInit = try container.decodeIfPresent(Bool.self, forKey: .useInit) ?? false
+diff --git a/Sources/Services/ContainerAPIService/Client/Flags.swift b/Sources/Services/ContainerAPIService/Client/Flags.swift
+index a067cb62..a928a4f4 100644
+--- a/Sources/Services/ContainerAPIService/Client/Flags.swift
++++ b/Sources/Services/ContainerAPIService/Client/Flags.swift
+@@ -379,10 +379,19 @@ public struct Flags {
+         )
+         public var virtualization: Bool = false
+ 
++        @Option(
++            name: .long,
++            help: "Attach the host GPU to the container through the Metal virtio-gpu device (all or 1; requires macOS 27 and a kernel with CONFIG_DRM_VIRTIO_GPU)"
++        )
++        public var gpus: String?
++
+         @Option(name: [.customLong("volume"), .short], help: "Bind mount a volume into the container")
+         public var volumes: [String] = []
+ 
+         public func validate() throws {
++            if let gpus, gpus != "all", gpus != "1" {
++                throw ValidationError("`--gpus` accepts `all` or `1`; this host has one GPU")
++            }
+             if dnsDisabled {
+                 let hasDNSConfig =
+                     !dns.nameservers.isEmpty
+diff --git a/Sources/Services/ContainerAPIService/Client/Utility.swift b/Sources/Services/ContainerAPIService/Client/Utility.swift
+index 03ae3fbc..0d32f07f 100644
+--- a/Sources/Services/ContainerAPIService/Client/Utility.swift
++++ b/Sources/Services/ContainerAPIService/Client/Utility.swift
+@@ -201,6 +201,7 @@ public struct Utility {
+         }
+ 
+         config.virtualization = management.virtualization
++        config.gpu = management.gpus != nil
+ 
+         // Parse network specifications with properties
+         let parsedNetworks = try management.networks.map { try Parser.network($0) }
+diff --git a/Sources/Services/MachineAPIService/Server/MachinesService.swift b/Sources/Services/MachineAPIService/Server/MachinesService.swift
+index d82abd43..6b1044fc 100644
+--- a/Sources/Services/MachineAPIService/Server/MachinesService.swift
++++ b/Sources/Services/MachineAPIService/Server/MachinesService.swift
+@@ -365,6 +365,7 @@ public actor MachinesService {
+                 virtualization: bootConfig.virtualization,
+             )
+ 
++            config.gpu = bootConfig.gpu
+             config.resources.cpus = bootConfig.cpus
+             config.resources.cpuOverhead = 0
+             config.resources.memoryInBytes = bootConfig.memory.toUInt64(unit: .bytes)
+diff --git a/Sources/Services/RuntimeLinux/Server/RuntimeService.swift b/Sources/Services/RuntimeLinux/Server/RuntimeService.swift
+index 8ecc932d..31407047 100644
+--- a/Sources/Services/RuntimeLinux/Server/RuntimeService.swift
++++ b/Sources/Services/RuntimeLinux/Server/RuntimeService.swift
+@@ -25,6 +25,7 @@ import ContainerizationError
+ import ContainerizationExtras
+ import ContainerizationOCI
+ import ContainerizationOS
++import ContainerMetalGPU
+ import Foundation
+ import Logging
+ import NIO
+@@ -172,12 +173,21 @@ public actor RuntimeService {
+                 }
+                 kernel.commandLine.kernelArgs.append("\(key)=\(value)")
+             }
+-            let vmm = VZVirtualMachineManager(
++            let baseVMM = VZVirtualMachineManager(
+                 kernel: kernel,
+                 initialFilesystem: bundle.initialFilesystem.asMount,
+                 rosetta: config.rosetta,
+                 logger: self.log
+             )
++            let vmm: any VirtualMachineManager
++            if config.gpu {
++                guard #available(macOS 27, *) else {
++                    throw ContainerizationError(.unsupported, message: "--gpus requires macOS 27 or later")
++                }
++                vmm = MetalGPUVirtualMachineManager(base: baseVMM, logger: self.log)
++            } else {
++                vmm = baseVMM
++            }
+ 
+             let networkBootstrapInfos = try message.networkBootstrapInfos()
+ 
+-- 
+2.54.0 (Apple Git-157)
+

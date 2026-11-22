@@ -1,0 +1,3 @@
+native: OK 19267, FAIL 0, not supported 8143;  19266/19266 tests passed; 3/3 backends passed
+guest: OK 19267, FAIL 0, not supported 8143;  19266/19266 tests passed; 2/2 backends passed
+passing Metal test names, guest vs native: 0 differing lines (of 19267 native)

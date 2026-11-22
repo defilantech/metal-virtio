@@ -1,0 +1,10 @@
+memcheck: 4096 MiB, 1048576 pages, interval 60 s, start 1794612800
+pass 1 t=1794612905 took=44.8s bad_pages=0 total=0
+pass 2 t=1794613021 took=56.3s bad_pages=0 total=0
+pass 3 t=1794613191 took=109.3s bad_pages=0 total=0
+pass 4 t=1794613324 took=73.7s bad_pages=0 total=0
+pass 5 t=1794613456 took=71.5s bad_pages=0 total=0
+pass 6 t=1794613611 took=95.6s bad_pages=0 total=0
+pass 7 t=1794613751 took=79.2s bad_pages=0 total=0
+pass 8 t=1794613868 took=56.7s bad_pages=0 total=0
+pass 9 t=1794613987 took=59.0s bad_pages=0 total=0

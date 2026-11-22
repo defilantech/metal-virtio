@@ -1,0 +1,8 @@
+backend: metal-cpp
+sync call: 0.00 us (2000 calls, check 32768)
+empty cb: 11.4 us
+one dispatch: 99.1 us
+dispatch rate: encode 0.10 us/dispatch, total 1516981 dispatches/s (status 4)
+token loop: 169.4 us per command buffer of 100 dispatches (0 failed)
+bandwidth: 145.0 GB/s (best of 20, read + write)
+check: small[0] = 51000

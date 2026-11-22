@@ -1,0 +1,14 @@
+[584.750] vm: custom virtio max shm regions = 1, max memory = 32 GiB
+[584.750] vm: configuration valid (cpus=8 mem=12GiB shm=0GiB)
+[584.750] gpu: device created, shm regions: [], metal: Apple M6
+[584.822] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[584.822] vm: started
+[584.865] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[584.870] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[584.872] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[584.872] gpu: DRIVER_OK, negotiated features lo=0x00000000 hi=0x00000001
+[584.872] gpu: unsupported command 0x0101
+[584.872] gpu: reset (commands=2 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[585.698] gpu: reset (commands=2 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[586.328] gpu: DRIVER_OK, negotiated features lo=0x30000019 hi=0x00000005
+[903.854] vm: signal 15, requesting guest shutdown (commands=3 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)

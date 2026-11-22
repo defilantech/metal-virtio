@@ -1,0 +1,17 @@
+A) Two --gpus containers at once (two VMs, two devices, one host GPU), Qwen3-8B Q4_K_M,
+   llama-bench -p 512 -n 128 -r 3 in each:
+container1 | qwen3 8B Q4_K - Medium | 4.68 GiB | 8.19 B | MTL | -1 | pp512 | 1960.29 ± 461.77
+container1 | qwen3 8B Q4_K - Medium | 4.68 GiB | 8.19 B | MTL | -1 | tg128 |   58.18 ± 0.53
+container2 | qwen3 8B Q4_K - Medium | 4.68 GiB | 8.19 B | MTL | -1 | pp512 | 1695.05 ± 268.57
+container2 | qwen3 8B Q4_K - Medium | 4.68 GiB | 8.19 B | MTL | -1 | tg128 |   56.45 ± 1.89
+(one container alone, same night: 2,720 pp512 / 95.4 tg128)
+
+B) Two LLMKube pods in one node VM, device plugin count 2:
+first try: 8B pod Pending, FailedScheduling "Insufficient cpu, Insufficient memory" (27B requests
+6 CPU / 12Gi on an 8 CPU / 16 GB node VM; 8B asked 4 / 8Gi). Not a GPU limit.
+8B requests lowered to 1 CPU / 3Gi: both Ready.
+qwen3-8b-mtlv     Running gpu=1 cpu=1 mem=3Gi
+qwen38-27b-mtlv   Running gpu=1 cpu=6 mem=12Gi
+concurrent requests: {"svc":"8B","tokens":26,"gen_tps":29.33}  {"svc":"27B","tokens":26,"gen_tps":22.30}
+host log: gpu: ctx 2 created capset=24 name=llama-server [uuid=macnode-...]
+8B alone afterwards (still 1 CPU / 3Gi): 90.38 and 89.93 t/s

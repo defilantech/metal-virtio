@@ -1,0 +1,4 @@
+metallib: library made, 2 functions: offset scale2
+kernels from the file: x[1] 2.5, x[255] 510.5, status 4
+missing file: library null, error set
+reloaded 20 times with 1 MiB buffers made and freed

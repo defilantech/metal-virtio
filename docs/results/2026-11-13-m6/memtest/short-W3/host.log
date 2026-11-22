@@ -1,0 +1,16 @@
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
+[194.878] vm: custom virtio max shm regions = 1, max memory = 32 GiB
+[194.879] vm: configuration valid (cpus=8 mem=12GiB shm=8GiB)
+[194.879] gpu: device created, shm regions: ["id=1 size=8192MiB"], metal: Apple M6
+[194.956] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[194.956] vm: started
+[194.999] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[194.999] gpu: DRIVER_OK, negotiated features lo=0x00000000 hi=0x00000001
+[195.004] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[195.006] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[195.853] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[196.545] gpu: DRIVER_OK, negotiated features lo=0x30000019 hi=0x00000005
+[508.033] vm: signal 15, requesting guest shutdown (commands=1 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[510.904] gpu: reset (commands=1 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[511.134] gpu: stop (commands=1 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[511.156] vm: guest stopped (commands=1 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)

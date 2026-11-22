@@ -1,0 +1,21 @@
+[   56.050188] Kernel panic - not syncing: corrupted stack end detected inside scheduler
+[   56.059888] CPU: 6 UID: 0 PID: 230 Comm: kworker/6:1 Not tainted 6.12.116+deb13-arm64 #1  Debian 6.12.116-1
+[   56.061866] Hardware name: Apple Inc. Apple Virtualization Generic Platform, BIOS 2167.0.0.0.0 10/03/2026
+[   56.062293] Workqueue:  0x0 (mm_percpu_wq)
+[   56.064168] Call trace:
+[   56.064914]  dump_backtrace+0xd8/0x130
+[   56.069425]  show_stack+0x20/0x38
+[   56.069526]  dump_stack_lvl+0x60/0x80
+[   56.070758]  dump_stack+0x18/0x28
+[   56.070783]  panic+0x160/0x378
+[   56.073184]  __schedule+0xf08/0xf10
+[   56.073271]  schedule+0x30/0xf8
+[   56.073298]  worker_thread+0x170/0x390
+[   56.076382]  kthread+0xe8/0xf8
+[   56.076438]  ret_from_fork+0x10/0x20
+[   56.076481] SMP: stopping secondary CPUs
+[   56.079377] Kernel Offset: 0x53b672440000 from 0xffff800080000000
+[   56.080492] PHYS_OFFSET: 0xfff0cc0c40000000
+[   56.080796] CPU features: 0x00,00000003,00222928,6627f727
+[   56.081860] Memory Limit: none
+[   56.098129] ---[ end Kernel panic - not syncing: corrupted stack end detected inside scheduler ]---

@@ -1,0 +1,6 @@
+test-backend-ops -b MTL0 in a --gpus container (llmkube-llama-mtlv:test)
+8138 not supported
+19206 OK
+  19204/19204 tests passed
+2/2 backends passed
+passing test names vs native: 0 differing lines; vs VM: 0 differing lines

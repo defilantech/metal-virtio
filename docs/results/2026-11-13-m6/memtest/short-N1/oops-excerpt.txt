@@ -1,0 +1,21 @@
+mvgpu login: [   74.047260] Kernel panic - not syncing: corrupted stack end detected inside scheduler
+[   74.056078] CPU: 1 UID: 0 PID: 219 Comm: kworker/1:1H Not tainted 6.12.116+deb13-arm64 #1  Debian 6.12.116-1
+[   74.061661] Hardware name: Apple Inc. Apple Virtualization Generic Platform, BIOS 2167.0.0.0.0 10/03/2026
+[   74.061699] Workqueue:  0x0 (kblockd)
+[   74.062196] Call trace:
+[   74.062236]  dump_backtrace+0xd8/0x130
+[   74.062970]  show_stack+0x20/0x38
+[   74.062987]  dump_stack_lvl+0x60/0x80
+[   74.063375]  dump_stack+0x18/0x28
+[   74.063405]  panic+0x160/0x378
+[   74.063433]  __schedule+0xf08/0xf10
+[   74.063451]  schedule+0x30/0xf8
+[   74.063499]  worker_thread+0x170/0x390
+[   74.063709]  kthread+0xe8/0xf8
+[   74.063733]  ret_from_fork+0x10/0x20
+[   74.063752] SMP: stopping secondary CPUs
+[   74.064292] Kernel Offset: 0x259185850000 from 0xffff800080000000
+[   74.064346] PHYS_OFFSET: 0xfff0b5aa40000000
+[   74.064356] CPU features: 0x00,00000003,00222928,6627f727
+[   74.064370] Memory Limit: none
+[   74.086816] ---[ end Kernel panic - not syncing: corrupted stack end detected inside scheduler ]---

@@ -1,0 +1,36 @@
+# The Mac's model directory, seen by the node VM through container machine's home mount (same
+# path as on the Mac). Pre-staged, so LLMKube uses it as a pvc:// source and downloads nothing.
+# Set path to your checkout's poc/models before applying.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: mac-models
+spec:
+  capacity:
+    storage: 100Gi
+  accessModes: [ReadOnlyMany]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  hostPath:
+    path: /path/to/metal-virtio/poc/models
+    type: Directory
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: accelerator
+              operator: In
+              values: [metal-vm]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mac-models
+  namespace: metal-virtio
+spec:
+  accessModes: [ReadOnlyMany]
+  storageClassName: ""
+  volumeName: mac-models
+  resources:
+    requests:
+      storage: 100Gi

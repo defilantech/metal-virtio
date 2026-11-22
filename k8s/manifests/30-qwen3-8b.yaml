@@ -1,0 +1,38 @@
+# Qwen3-8B on the Mac GPU through the metal-virtio device. accelerator: vulkan selects LLMKube's
+# generic /dev/dri path; gpu.resourceName points it at the Mac's resource (it also becomes the
+# toleration key), and spec.image swaps in the mtlv llama-server build.
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata:
+  name: qwen3-8b-mtlv
+  namespace: metal-virtio
+spec:
+  source: pvc://mac-models/Qwen3-8B-Q4_K_M.gguf
+  format: gguf
+  quantization: Q4_K_M
+  hardware:
+    accelerator: vulkan
+    gpu:
+      enabled: true
+      count: 1
+      resourceName: devic.es/metal-gpu
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: InferenceService
+metadata:
+  name: qwen3-8b-mtlv
+  namespace: metal-virtio
+spec:
+  modelRef: qwen3-8b-mtlv
+  replicas: 1
+  image: docker.io/library/llmkube-llama-mtlv:dev
+  imagePullPolicy: IfNotPresent
+  # KV cache and compute buffers live in the 8 GiB shared window, so keep context modest.
+  contextSize: 8192
+  nodeSelector:
+    accelerator: metal-vm
+  # Weights sit in GPU-only host memory, not guest RAM, so the pod needs little of either: at
+  # 1 CPU and 3Gi it still generated at 90 t/s, and that's what let it share the node with the 27B.
+  resources:
+    cpu: "2"
+    memory: 4Gi

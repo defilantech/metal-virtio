@@ -1,0 +1,3 @@
+start=1794617592 mode=gpu shm=0 exec_mib=0 work=read prehog=16 hog=16 dur=240 vz=85924
+fault seen at 1794617898 (t+306 s)
+end=1794617913

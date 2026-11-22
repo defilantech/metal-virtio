@@ -1,0 +1,50 @@
+Guest memory corruption on the M6 under host memory pressure (2026-11-13). Cause not yet isolated.
+
+Run 1 (bench, 10:58 PST): the guest froze about 3 s into round 2's VM tg128 (its pp512 had
+completed). Afterwards: no ping, ssh port closed, the VM process at ~700% CPU (8 vCPUs spinning),
+GPU utilization 1%, mvgpu-host idle with no thread in a Metal wait, no errors in the host log. The
+guest kernel did not log to hvc0 then, so there is no trace; the persistent journal's last entry
+is the ssh session that started round 2 (18:58:48 UTC). Host counters after the run: 9.0 of 10 GB
+swap used. Cumulative device traffic: 246,913 command buffers, 477,564 dispatches.
+
+Run 2 (bench, 11:23 to 11:28 PST, kernel console now on hvc0, same host binary): all rounds
+completed, but the guest kernel oopsed at uptime 146.25 s = 11:25:13 PST, during the native
+Gemma 3 12B warm-up on the host (8.4 GB model load), 7 s after the VM's last GPU work ended.
+The faulting code is virtio_rng's virtio_read, loaded at boot, whose instructions read back as
+zeros: a guest RAM page holding kernel text was zeroed. Host memory at the end of the run: 26%
+free, 12.7 of 14.3 GB swap used, 1.47M swapouts since boot. Also running on the host: a browser
+(about 10 GB) and another VM (3.1 GB).
+
+The M5 Max spike guest's journal (11 boots, about 30 hours including the 2026-11-12 overnight
+runs, no host swap) has no oops, lockup or stall.
+
+The device never writes guest RAM except virtqueue responses through VZ's element API (24-byte,
+non-zero headers); all blobs are host memory. poc/memcheck.c (pattern fill + verify with guest
+physical addresses) is for the next step: corruption rate and addresses with and without host
+memory pressure, with and without the GPU device.
+
+Oops (guest console, run 2):
+[  146.252658] Internal error: Oops - Undefined instruction: 0000000002000000 [#1] SMP
+[  146.258311] Modules linked in: binfmt_misc nls_ascii nls_cp437 vfat fat cfg80211 rfkill isofs cdrom aes_ce_blk aes_ce_cipher crct10dif_ce polyval_ce virtio_gpu polyval_generic ghash_ce gf128mul virtio_dma_buf drm_shmem_helper sha3_ce sha512_ce drm_kms_helper sha512_arm64 sha2_ce sha256_arm64 sha1_ce evdev drm configfs efi_pstore nfnetlink vsock_loopback vmw_vsock_virtio_transport_common vsock efivarfs virtio_rng ip_tables x_tables autofs4 ext4 crc16 mbcache jbd2 crc32c_generic virtio_net net_failover virtio_blk failover
+[  146.261337] CPU: 4 UID: 0 PID: 289 Comm: hwrng Not tainted 6.12.116+deb13-arm64 #1  Debian 6.12.116-1
+[  146.261799] Hardware name: Apple Inc. Apple Virtualization Generic Platform, BIOS 2167.0.0.0.0 10/03/2026
+[  146.262252] pstate: a3400805 (NzCv daif +PAN -UAO +TCO +DIT -SSBS BTYPE=-c)
+[  146.262351] pc : virtio_read+0x0/0xe8 [virtio_rng]
+[  146.262438] lr : hwrng_fillfn+0xa4/0x2a8
+[  146.262484] sp : ffff8000818b3e10
+[  146.262517] x29: ffff8000818b3e10 x28: 0000000000000040 x27: ffff25c706dca250
+[  146.262576] x26: ffffb1715e2367c0 x25: 0000000000000040 x24: ffffb1715e236000
+[  146.262627] x23: ffffb1715e08f568 x22: 0000000000000000 x21: ffffb1715e08f5f0
+[  146.262670] x20: ffff25c700ff2500 x19: ffff25c706dca200 x18: 0000000000000000
+[  146.262990] x17: 0000000000000000 x16: 0000000000000000 x15: 0000000000000000
+[  146.263013] x14: 0000000000000000 x13: 0000000000000397 x12: 0000000000000000
+[  146.263046] x11: 00000000000000c0 x10: 22ef50e94a36a989 x9 : ffffb1715c7fcdec
+[  146.263121] x8 : ffff25c707a949a8 x7 : 0000000000000000 x6 : 0000000000000070
+[  146.263175] x5 : 0000000000000001 x4 : ffffb171394e8688 x3 : 0000000000000001
+[  146.263200] x2 : 0000000000000040 x1 : ffff25c700ff2500 x0 : ffff25c706dca200
+[  146.263261] Call trace:
+[  146.263272]  virtio_read+0x0/0xe8 [virtio_rng]
+[  146.263289]  kthread+0xe8/0xf8
+[  146.263546]  ret_from_fork+0x10/0x20
+[  146.263761] Code: 00000000 00000000 00000000 00000000 (00000000) 
+[  146.263799] ---[ end trace 0000000000000000 ]---

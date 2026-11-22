@@ -1,0 +1,1 @@
+start=1794608060 mode=gpu work=read prehog=16 hog=16 dur=1200 vz=44088

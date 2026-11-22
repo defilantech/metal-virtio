@@ -1,0 +1,6 @@
+event wait released by another thread: 1, before the 10 s timeout: 1
+waitUntilCompleted released by another thread's signal: status 4, result 1, waited under 5 s: 1
+event signaled from a completion handler: 1, before the timeout: 1
+2000 handlers that free Metal objects, added while others finish: all finished 1, all ran 1
+handler holding an NS::SharedPtr ran: length 64
+4 threads x 50 command buffers: failed 0, results 50 50 50 50

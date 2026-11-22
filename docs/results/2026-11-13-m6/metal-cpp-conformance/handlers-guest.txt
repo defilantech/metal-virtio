@@ -1,0 +1,8 @@
+scheduled handler ran: 1, completed handler ran: 1
+status seen in the handler: 4, handler got the same command buffer: 1
+kernel result: 1
+50 command buffers, completed handlers: 50, kernel result: 51
+async library: handler ran 1, library made, error none, function add1
+async bad library: handler ran 1, library null, error code 3
+async pipeline: handler ran 1, pipeline made, execution width 32
+shared event: handler ran 1, value 7, signaled value 7

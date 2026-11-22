@@ -1,0 +1,17 @@
+compile_all: ok
+abi: 236 shape tests, 236 passed, 0 failed
+escape: all refused
+compute run 1: identical to native (23 lines)
+compute run 2: identical to native (23 lines)
+conformance run 1: identical to native (21 lines)
+conformance run 2: identical to native (21 lines)
+handlers run 1: identical to native (8 lines)
+handlers run 2: identical to native (8 lines)
+threads run 1: identical to native (4 lines)
+threads run 2: identical to native (4 lines)
+metallib run 1: identical to native (4 lines)
+metallib run 2: identical to native (4 lines)
+crash isolation: the guest program carried on, the host kept running, the next program is identical to native
+mlx run 1: identical to native (14 lines)
+mlx run 2: identical to native (14 lines)
+PASS

@@ -1,0 +1,13 @@
+test-backend-ops (no -b; Metal section shown) on Apple M6, 32 GB, macOS 27.2.1, llama.cpp 5d4c8ee
+
+native:
+  OK lines: 19205, FAIL: 0, not supported: 8138
+  19204/19204 tests passed
+3/3 backends passed
+
+guest:
+  OK lines: 19205, FAIL: 0, not supported: 8138
+  19204/19204 tests passed
+2/2 backends passed
+
+passing Metal test names, guest vs native: 0 differing lines

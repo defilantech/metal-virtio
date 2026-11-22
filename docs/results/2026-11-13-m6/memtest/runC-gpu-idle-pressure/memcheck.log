@@ -1,0 +1,15 @@
+memcheck: 7168 MiB, 1835008 pages, interval 60 s, start 1794608066
+pass 1 t=1794608160 took=34.5s bad_pages=0 total=0
+pass 2 t=1794608256 took=35.6s bad_pages=0 total=0
+pass 3 t=1794608350 took=34.4s bad_pages=0 total=0
+pass 4 t=1794608435 took=24.6s bad_pages=0 total=0
+pass 5 t=1794608530 took=34.7s bad_pages=0 total=0
+pass 6 t=1794608626 took=36.6s bad_pages=0 total=0
+pass 7 t=1794608720 took=33.3s bad_pages=0 total=0
+pass 8 t=1794608815 took=35.2s bad_pages=0 total=0
+pass 9 t=1794608909 took=34.1s bad_pages=0 total=0
+pass 10 t=1794609004 took=34.5s bad_pages=0 total=0
+pass 11 t=1794609099 took=35.4s bad_pages=0 total=0
+pass 12 t=1794609193 took=34.1s bad_pages=0 total=0
+pass 13 t=1794609290 took=37.3s bad_pages=0 total=0
+memcheck done: passes=13 bad_pages=0

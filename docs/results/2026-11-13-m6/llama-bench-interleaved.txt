@@ -1,0 +1,55 @@
+Apple M6, 32 GB, macOS 27.2.1. scripts/bench-interleaved.sh: warm-up, then three interleaved rounds of native and VM, llama-bench -p 512 -n 128 -r 3.
+Run 2 (complete). Conditions at start and end (date, load average, memory_pressure):
+Fri Nov 13 11:23:04 PST 2026
+{ 3.80 7.36 7.19 }
+System-wide memory free percentage: 79%
+Fri Nov 13 11:28:23 PST 2026
+{ 1.84 4.09 5.70 }
+System-wide memory free percentage: 26%
+
+round=1 model=Qwen3-8B-Q4_K_M mode=native start=11:23:29
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL,BLAS   |       2 |           pp512 |        864.18 ± 5.64 |
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL,BLAS   |       2 |           tg128 |         29.56 ± 0.08 |
+round=1 model=Qwen3-8B-Q4_K_M mode=vm start=11:23:45
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL        |  -1 |           pp512 |        856.77 ± 1.22 |
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL        |  -1 |           tg128 |         30.02 ± 0.06 |
+round=2 model=Qwen3-8B-Q4_K_M mode=native start=11:24:02
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL,BLAS   |       2 |           pp512 |        863.09 ± 3.05 |
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL,BLAS   |       2 |           tg128 |         29.53 ± 0.11 |
+round=2 model=Qwen3-8B-Q4_K_M mode=vm start=11:24:18
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL        |  -1 |           pp512 |        859.59 ± 1.45 |
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL        |  -1 |           tg128 |         30.04 ± 0.02 |
+round=3 model=Qwen3-8B-Q4_K_M mode=native start=11:24:34
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL,BLAS   |       2 |           pp512 |        866.44 ± 1.23 |
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL,BLAS   |       2 |           tg128 |         29.50 ± 0.08 |
+round=3 model=Qwen3-8B-Q4_K_M mode=vm start=11:24:50
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL        |  -1 |           pp512 |        857.17 ± 0.52 |
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL        |  -1 |           tg128 |         29.91 ± 0.07 |
+round=1 model=google_gemma-3-12b-it-Q5_K_M mode=native start=11:25:18
+| gemma3 12B Q5_K - Medium       |   7.86 GiB |    11.77 B | MTL,BLAS   |       2 |           pp512 |        552.50 ± 0.58 |
+| gemma3 12B Q5_K - Medium       |   7.86 GiB |    11.77 B | MTL,BLAS   |       2 |           tg128 |         16.67 ± 0.32 |
+round=1 model=google_gemma-3-12b-it-Q5_K_M mode=vm start=11:25:46
+| gemma3 12B Q5_K - Medium       |   7.86 GiB |    11.77 B | MTL        |  -1 |           pp512 |       533.47 ± 13.94 |
+| gemma3 12B Q5_K - Medium       |   7.86 GiB |    11.77 B | MTL        |  -1 |           tg128 |         16.67 ± 0.11 |
+round=2 model=google_gemma-3-12b-it-Q5_K_M mode=native start=11:26:19
+| gemma3 12B Q5_K - Medium       |   7.86 GiB |    11.77 B | MTL,BLAS   |       2 |           pp512 |        508.07 ± 9.53 |
+| gemma3 12B Q5_K - Medium       |   7.86 GiB |    11.77 B | MTL,BLAS   |       2 |           tg128 |         16.33 ± 0.23 |
+round=2 model=google_gemma-3-12b-it-Q5_K_M mode=vm start=11:26:48
+| gemma3 12B Q5_K - Medium       |   7.86 GiB |    11.77 B | MTL        |  -1 |           pp512 |        543.78 ± 7.16 |
+| gemma3 12B Q5_K - Medium       |   7.86 GiB |    11.77 B | MTL        |  -1 |           tg128 |         16.73 ± 0.03 |
+round=3 model=google_gemma-3-12b-it-Q5_K_M mode=native start=11:27:22
+| gemma3 12B Q5_K - Medium       |   7.86 GiB |    11.77 B | MTL,BLAS   |       2 |           pp512 |       529.32 ± 21.22 |
+| gemma3 12B Q5_K - Medium       |   7.86 GiB |    11.77 B | MTL,BLAS   |       2 |           tg128 |         16.85 ± 0.03 |
+round=3 model=google_gemma-3-12b-it-Q5_K_M mode=vm start=11:27:50
+| gemma3 12B Q5_K - Medium       |   7.86 GiB |    11.77 B | MTL        |  -1 |           pp512 |        550.96 ± 1.07 |
+| gemma3 12B Q5_K - Medium       |   7.86 GiB |    11.77 B | MTL        |  -1 |           tg128 |         16.64 ± 0.02 |
+
+Run 1 (the guest hung during round 2 VM tg128; only round 1 is a clean pair):
+round=1 model=Qwen3-8B-Q4_K_M mode=native start=10:57:58
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL,BLAS   |       2 |           pp512 |        860.37 ± 0.70 |
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL,BLAS   |       2 |           tg128 |         30.02 ± 0.05 |
+round=1 model=Qwen3-8B-Q4_K_M mode=vm start=10:58:14
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL        |  -1 |           pp512 |        864.44 ± 1.74 |
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL        |  -1 |           tg128 |         30.20 ± 0.05 |
+round=2 model=Qwen3-8B-Q4_K_M mode=vm (pp512 completed, then the guest hung):
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL        |  -1 |           pp512 |        858.08 ± 4.63 |

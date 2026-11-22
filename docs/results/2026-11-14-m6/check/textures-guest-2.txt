@@ -1,0 +1,15 @@
+BC formats supported: 1
+BC1             round trip identical 1, edge block identical 1, decoded b691d18b7d71f5c6 (status 4)
+BC3             round trip identical 1, edge block identical 1, decoded 650843b926110c92 (status 4)
+BC4             round trip identical 1, edge block identical 1, decoded a210cbfa31868b66 (status 4)
+BC7             round trip identical 1, edge block identical 1, decoded 179c4e0aa8a07298 (status 4)
+ETC2 RGB8       round trip identical 1, edge block identical 1, decoded 73482934dfc715d2 (status 4)
+EAC R11         round trip identical 1, edge block identical 1, decoded e3bac53d5139c7a5 (status 4)
+EAC RGBA8       round trip identical 1, edge block identical 1, decoded ccfae419351cd80b (status 4)
+ASTC 4x4        round trip identical 1, edge block identical 1, decoded 3b4451edceaea23d (status 4)
+ASTC 6x5        round trip identical 1, edge block identical 1, decoded 89b99c383feab38a (status 4)
+ASTC 8x8 sRGB   round trip identical 1, edge block identical 1, decoded 4ce2cf17af6c62e8 (status 4)
+ASTC 12x12 HDR  round trip identical 1, edge block identical 1, decoded 98ba3e1b82866303 (status 4)
+RGBA8 2048x1024      8 MiB: read back identical 1, 124496da31896252
+RGBA32F 1024x1024    16 MiB: read back identical 1, d10fd74bf0a78112
+R32F 256x256x64 (3D) 16 MiB: read back identical 1, 23fa6af883d864b1

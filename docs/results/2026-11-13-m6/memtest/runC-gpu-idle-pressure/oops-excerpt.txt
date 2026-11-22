@@ -1,0 +1,41 @@
+mvgpu login: [   47.716204] Internal error: Oops - Undefined instruction: 0000000002000000 [#1] SMP
+[   47.721224] Modules linked in: binfmt_misc nls_ascii nls_cp437 vfat fat cfg80211 rfkill isofs cdrom aes_ce_blk aes_ce_cipher crct10dif_ce polyval_ce polyval_generic ghash_ce virtio_gpu gf128mul sha3_ce virtio_dma_buf sha512_ce drm_shmem_helper sha512_arm64 sha2_ce drm_kms_helper sha256_arm64 sha1_ce evdev drm efi_pstore configfs nfnetlink vsock_loopback vmw_vsock_virtio_transport_common vsock efivarfs virtio_rng ip_tables x_tables autofs4 ext4 crc16 mbcache jbd2 crc32c_generic virtio_net net_failover failover virtio_blk
+[   47.724795] CPU: 7 UID: 0 PID: 259 Comm: jbd2/vda1-8 Not tainted 6.12.116+deb13-arm64 #1  Debian 6.12.116-1
+[   47.724846] Hardware name: Apple Inc. Apple Virtualization Generic Platform, BIOS 2167.0.0.0.0 10/03/2026
+[   47.724885] pstate: 434000c5 (nZcv daIF +PAN -UAO +TCO +DIT -SSBS BTYPE=--)
+[   47.724920] pc : virtblk_add_req+0x0/0x140 [virtio_blk]
+[   47.724949] lr : virtio_queue_rq+0x94/0x220 [virtio_blk]
+[   47.724969] sp : ffff8000811e3880
+[   47.724986] x29: ffff8000811e3880 x28: ffff65b684a4ca00 x27: 00000000ffffffff
+[   47.725024] x26: ffff65b684a4ca00 x25: ffff65b684a4d200 x24: ffff65b6870d6878
+[   47.725053] x23: 0000000000000000 x22: ffff65b6870d6780 x21: ffff8000811e3918
+[   47.725083] x20: 0000000000000000 x19: 0000000000000000 x18: 0000000000000008
+[   47.725113] x17: ffff65b680831700 x16: 0000000000002000 x15: ffff65b6837ad820
+[   47.725129] x14: ffffc1ffc0000000 x13: 0000000000000000 x12: 0000000000000000
+[   47.725144] x11: 0000000000000000 x10: ffff65b688d071e8 x9 : ffffc6e0d866f41c
+[   47.725180] x8 : 0000000000000000 x7 : 0000000000000020 x6 : 00000000ffff280c
+[   47.725211] x5 : ffff65b8ee57b3b0 x4 : 0000000000000000 x3 : 0000000000000000
+[   47.725229] x2 : ffff65b681223600 x1 : ffff65b6870d6878 x0 : ffff65b687167d00
+[   47.725249] Call trace:
+[   47.725257]  virtblk_add_req+0x0/0x140 [virtio_blk]
+[   47.725288]  blk_mq_dispatch_rq_list+0x118/0x818
+[   47.725324]  __blk_mq_sched_dispatch_requests+0x500/0x5e0
+[   47.725344]  blk_mq_sched_dispatch_requests+0x38/0xa0
+[   47.725368]  blk_mq_run_hw_queue+0x1b8/0x2e0
+[   47.725387]  blk_mq_flush_plug_list+0x178/0x678
+[   47.725415]  __blk_flush_plug+0x110/0x180
+[   47.725439]  blk_finish_plug+0x40/0x60
+[   47.725457]  jbd2_journal_commit_transaction+0x114c/0x1e80 [jbd2]
+[   47.725772]  kjournald2+0xdc/0x340 [jbd2]
+[   47.725792]  kthread+0xe8/0xf8
+[   47.725818]  ret_from_fork+0x10/0x20
+[   47.725840] Code: 00000000 00000000 00000000 00000000 (00000000) 
+[   47.725859] ---[ end trace 0000000000000000 ]---
+[   47.728344] note: jbd2/vda1-8[259] exited with irqs disabled
+[   47.728733] ------------[ cut here ]------------
+[   47.728827] WARNING: CPU: 7 PID: 259 at kernel/exit.c:892 do_exit+0x860/0xa38
+[   47.728866] Modules linked in: binfmt_misc nls_ascii nls_cp437 vfat fat cfg80211 rfkill isofs cdrom aes_ce_blk aes_ce_cipher crct10dif_ce polyval_ce polyval_generic ghash_ce virtio_gpu gf128mul sha3_ce virtio_dma_buf sha512_ce drm_shmem_helper sha512_arm64 sha2_ce drm_kms_helper sha256_arm64 sha1_ce evdev drm efi_pstore configfs nfnetlink vsock_loopback vmw_vsock_virtio_transport_common vsock efivarfs virtio_rng ip_tables x_tables autofs4 ext4 crc16 mbcache jbd2 crc32c_generic virtio_net net_failover failover virtio_blk
+[   47.729074] CPU: 7 UID: 0 PID: 259 Comm: jbd2/vda1-8 Tainted: G      D            6.12.116+deb13-arm64 #1  Debian 6.12.116-1
+[   47.729116] Tainted: [D]=DIE
+...
+fault lines in this console: 127
