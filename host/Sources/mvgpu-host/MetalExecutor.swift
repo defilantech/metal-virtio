@@ -6,6 +6,13 @@ import MsgExec
 /// Host side of the POC Metal context protocol v2 (see poc/mtlv/mtlv_proto.h).
 /// All state is touched on the device queue; shader compilation runs on `compileQueue` and hops
 /// back. THROWAWAY POC.
+/// Whether [off, off + len) lies inside a buffer of `size` bytes, without the addition that could
+/// overflow (Swift traps on overflow, which would end the device's process).
+@inline(__always) func fits(_ off: UInt64, _ len: UInt64, in size: Int) -> Bool {
+    let s = UInt64(size)
+    return off <= s && len <= s - off
+}
+
 final class MetalExecutor {
     final class Resource {
         let id: UInt32
@@ -250,6 +257,14 @@ final class MetalExecutor {
         return res
     }
 
+    /// The events blob's capacity as the executor takes it (a UInt32): the blob minus its 16-byte header,
+    /// clamped so a blob over 4 GiB cannot trap the device's process.
+    static func eventsCapacity(blobSize: Int) -> UInt32 { UInt32(clamping: max(0, blobSize - 16)) }
+
+    /// Threadgroup memory indices a compute encoder accepts (Metal's feature-set tables: 31 entries).
+    /// Release Metal writes at an index-scaled offset without checking it, so the device checks.
+    static let maxThreadgroupMemoryIndex = 31
+
     /// Where metal-cpp contexts run: in their own sandboxed process unless MVGPU_EXEC=inprocess.
     static let executorsInProcess = ProcessInfo.processInfo.environment["MVGPU_EXEC"] == "inprocess"
     private static let executorPath: String = {
@@ -404,7 +419,7 @@ final class MetalExecutor {
                 }
                 if !MetalExecutor.executorsInProcess {
                     guard let ex = executorProcess(ctx, deviceQueue: deviceQueue) else { return done() }
-                    ex.waitEvents(capacity: UInt32(blob.size - 16)) { count, records in
+                    ex.waitEvents(capacity: MetalExecutor.eventsCapacity(blobSize: blob.size)) { count, records in
                         let n = min(records.count, blob.size - 16)
                         if n > 0 { records.withUnsafeBytes { (blob.ptr + 16).copyMemory(from: $0.baseAddress!, byteCount: n) } }
                         blob.ptr.storeBytes(of: count.littleEndian, toByteOffset: 4, as: UInt32.self)
@@ -642,18 +657,20 @@ final class MetalExecutor {
                     case MV.opSetTGMem:
                         try need(8)
                         guard let c = compute else { throw ProtocolError("no compute encoder") }
-                        let l = Int(u32(b + 4))
-                        guard l <= device.maxThreadgroupMemoryLength else { throw ProtocolError("tg mem \(l)") }
-                        c.setThreadgroupMemoryLength(l, index: Int(u32(b)))
+                        let index = Int(u32(b)), l = Int(u32(b + 4))
+                        guard index < MetalExecutor.maxThreadgroupMemoryIndex, l % 16 == 0, l <= device.maxThreadgroupMemoryLength else {
+                            throw ProtocolError("tg mem index \(index) length \(l)")
+                        }
+                        c.setThreadgroupMemoryLength(l, index: index)
                     case MV.opDispatch:
                         try need(24)
                         guard let c = compute, let p = pipe else { throw ProtocolError("dispatch without pipeline") }
                         let tg = MTLSize(width: Int(u32(b)), height: Int(u32(b + 4)), depth: Int(u32(b + 8)))
                         let tp = MTLSize(width: Int(u32(b + 12)), height: Int(u32(b + 16)), depth: Int(u32(b + 20)))
-                        let threads = tp.width * tp.height * tp.depth
-                        guard threads > 0, threads <= p.maxTotalThreadsPerThreadgroup else {
-                            throw ProtocolError("threadgroup \(threads) > \(p.maxTotalThreadsPerThreadgroup)")
-                        }
+                        let maxT = p.maxTotalThreadsPerThreadgroup
+                        guard (1...maxT).contains(tp.width), (1...maxT).contains(tp.height), (1...maxT).contains(tp.depth),
+                              tp.width * tp.height * tp.depth <= maxT
+                        else { throw ProtocolError("threadgroup \(tp.width)x\(tp.height)x\(tp.depth) > \(maxT)") }
                         if tg.width > 0 && tg.height > 0 && tg.depth > 0 {
                             c.dispatchThreadgroups(tg, threadsPerThreadgroup: tp)
                         }
@@ -671,7 +688,7 @@ final class MetalExecutor {
                         guard let rs = ownedResource(src, by: ctx), let rd = ownedResource(dst, by: ctx) else {
                             throw ProtocolError("blit copy: resource \(src) or \(dst) is not this context's")
                         }
-                        guard so + sz <= UInt64(rs.size), dO + sz <= UInt64(rd.size) else { throw ProtocolError("blit copy out of range") }
+                        guard fits(so, sz, in: rs.size), fits(dO, sz, in: rd.size) else { throw ProtocolError("blit copy out of range") }
                         if sz > 0 {
                             bl.copy(from: rs.buffer, sourceOffset: Int(so), to: rd.buffer, destinationOffset: Int(dO), size: Int(sz))
                         }
@@ -681,7 +698,7 @@ final class MetalExecutor {
                         let res = u32(b), value = UInt8(truncatingIfNeeded: u32(b + 4))
                         let o = u64(b + 8), l = u64(b + 16)
                         guard let rr = ownedResource(res, by: ctx) else { throw ProtocolError("blit fill: resource \(res) is not this context's") }
-                        guard o + l <= UInt64(rr.size) else { throw ProtocolError("fill out of range") }
+                        guard fits(o, l, in: rr.size) else { throw ProtocolError("fill out of range") }
                         if l > 0 { bl.fill(buffer: rr.buffer, range: Int(o)..<Int(o + l), value: value) }
                     case MV.opEncEnd:
                         endEncoders()
