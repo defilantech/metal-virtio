@@ -593,7 +593,7 @@ final class MetalExecutor {
             @inline(__always) func u32(_ at: Int) -> UInt32 { UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: at, as: UInt32.self)) }
             @inline(__always) func u64(_ at: Int) -> UInt64 { UInt64(littleEndian: raw.loadUnaligned(fromByteOffset: at, as: UInt64.self)) }
             func buffer(_ res: UInt32, _ offset: UInt64) throws -> MTLBuffer {
-                guard let r = resources[res] else { throw ProtocolError("no resource \(res)") }
+                guard let r = ownedResource(res, by: ctx) else { throw ProtocolError("resource \(res) is not this context's") }
                 guard offset <= UInt64(r.size) else { throw ProtocolError("offset \(offset) > \(r.size)") }
                 return r.buffer
             }
@@ -668,9 +668,10 @@ final class MetalExecutor {
                         guard let bl = blit else { throw ProtocolError("no blit encoder") }
                         let src = u32(b), dst = u32(b + 4)
                         let so = u64(b + 8), dO = u64(b + 16), sz = u64(b + 24)
-                        guard let rs = resources[src], let rd = resources[dst],
-                              so + sz <= UInt64(rs.size), dO + sz <= UInt64(rd.size)
-                        else { throw ProtocolError("blit copy out of range") }
+                        guard let rs = ownedResource(src, by: ctx), let rd = ownedResource(dst, by: ctx) else {
+                            throw ProtocolError("blit copy: resource \(src) or \(dst) is not this context's")
+                        }
+                        guard so + sz <= UInt64(rs.size), dO + sz <= UInt64(rd.size) else { throw ProtocolError("blit copy out of range") }
                         if sz > 0 {
                             bl.copy(from: rs.buffer, sourceOffset: Int(so), to: rd.buffer, destinationOffset: Int(dO), size: Int(sz))
                         }
@@ -679,7 +680,8 @@ final class MetalExecutor {
                         guard let bl = blit else { throw ProtocolError("no blit encoder") }
                         let res = u32(b), value = UInt8(truncatingIfNeeded: u32(b + 4))
                         let o = u64(b + 8), l = u64(b + 16)
-                        guard let rr = resources[res], o + l <= UInt64(rr.size) else { throw ProtocolError("fill out of range") }
+                        guard let rr = ownedResource(res, by: ctx) else { throw ProtocolError("blit fill: resource \(res) is not this context's") }
+                        guard o + l <= UInt64(rr.size) else { throw ProtocolError("fill out of range") }
                         if l > 0 { bl.fill(buffer: rr.buffer, range: Int(o)..<Int(o + l), value: value) }
                     case MV.opEncEnd:
                         endEncoders()

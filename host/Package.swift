@@ -30,7 +30,9 @@ let package = Package(
                 .linkedFramework("Virtualization"),
                 .linkedFramework("Metal"),
             ]
-        )
+        ),
+        // Host-only tests of the device's rules, on this Mac's own Metal device (no VM).
+        .testTarget(name: "mvgpu-hostTests", dependencies: ["mvgpu-host"])
     ],
     swiftLanguageModes: [.v5]
 )
