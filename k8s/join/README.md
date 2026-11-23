@@ -25,8 +25,8 @@ So the cluster needs two changes, both reversible:
 
 1. **A route to the VM subnet via the Mac on every other node.** [10-mac-node-routes.yaml](10-mac-node-routes.yaml)
    is a DaemonSet that adds it (and again after a reboot), skips the Mac node and any node that
-   already routes that subnet, and removes the routes when deleted. Set `MAC_LAN_IP` and `VM_SUBNET`
-   in it first, and give the Mac a DHCP reservation.
+   already routes that address, and removes the routes when deleted. Set `MAC_LAN_IP` and `VM_ROUTE`
+   (the node VM's own address, as a /32) in it first, and give the Mac a DHCP reservation.
 2. **Calico has to accept VXLAN from the Mac's address.** Calico drops overlay packets from
    addresses that aren't nodes ("Drop IPv4 VXLAN packets from non-allowed hosts"), and the Mac
    node's arrive NATed to the Mac's address. Felix's `externalNodesList` is the setting for that:
@@ -37,6 +37,9 @@ So the cluster needs two changes, both reversible:
    ```
 
    It takes effect without a restart (the address appears in the `cali40all-vxlan-net` ipset).
+   What it trusts: every VM on the Mac leaves NATed to that same address, so Calico accepts VXLAN from
+   any of them, not only the node VM. Run nothing else on that Mac's container network that you
+   would not let join the overlay.
 
 The node registers with its VM address, and Calico's default autodetection (`can-reach=` a LAN
 node) picks the same one, so nothing else in the cluster changes.
@@ -45,26 +48,35 @@ node) picks the same one, so nothing else in the cluster changes.
 
 ```sh
 # On the Mac: the node machine (8 GB is plenty; weights live outside the guest)
-container machine create --gpus all --kernel /path/to/vmlinux-arm64-gpu-k8s \
+# --home-mount none: with the default (rw), anything privileged on this node (a DaemonSet that
+# tolerates every taint, the device plugin) could read ~/.ssh and ~/.kube or edit ~/.zshrc and
+# LaunchAgents. Files go in over `machine run -i` instead.
+container machine create --gpus all --home-mount none --kernel /path/to/vmlinux-arm64-gpu-k8s \
   --cpus 8 --memory 8G --name macnode llmkube-mac-node:dev
-container machine run -n macnode -- sudo /path/to/metal-virtio/k8s/node/setup-microk8s.sh
-container machine run -n macnode -- sudo /snap/bin/microk8s ctr image import /path/to/llmkube-llama-mtlv-dev.tar
+container machine run -i -n macnode -- sh -c 'cat > /tmp/setup-microk8s.sh' < k8s/node/setup-microk8s.sh
+container machine run -n macnode -- sudo sh /tmp/setup-microk8s.sh
+container machine run -i -n macnode -- sudo /snap/bin/microk8s ctr image import - < llmkube-llama-mtlv-dev.tar
+# Models: copy them into the machine (the PV path in 20-models-pv.yaml is inside the VM)
+container machine run -i -n macnode -- sudo sh -c 'mkdir -p /var/lib/mac-models && cat > /var/lib/mac-models/Qwen3-8B-Q4_K_M.gguf' \
+  < poc/models/Qwen3-8B-Q4_K_M.gguf
 
 # On the cluster
-kubectl apply -f k8s/join/10-mac-node-routes.yaml          # after setting MAC_LAN_IP and VM_SUBNET
+kubectl apply -f k8s/join/10-mac-node-routes.yaml          # after setting MAC_LAN_IP and VM_ROUTE (the node VM's /32)
 kubectl patch felixconfigurations.crd.projectcalico.org default ...   # above
 
-# The join token goes from a control-plane node straight into a private file the machine reads
+# The join token goes from a control-plane node straight into the machine, never through a file
+container machine run -i -n macnode -- sh -c 'cat > /tmp/join-worker.sh' < k8s/join/join-worker.sh
 ssh <control-plane node> 'sudo microk8s add-node --token-ttl 900 --format short' \
-  | grep -m1 '<control-plane IP>:25000' | (umask 077; cat > /path/to/metal-virtio/k8s/join/.join)
-container machine run -n macnode -- sudo /path/to/metal-virtio/k8s/join/join-worker.sh
+  | grep -m1 '<control-plane IP>:25000' \
+  | container machine run -i -n macnode -- sudo sh -c 'umask 077; cat > /root/.join && sh /tmp/join-worker.sh /root/.join'
 
 # Label and taint right away: DaemonSets schedule onto the node in the seconds before
 kubectl label node macnode accelerator=metal-vm
 kubectl taint node macnode devic.es/metal-gpu=present:NoSchedule
 kubectl get pods -A -o wide --field-selector spec.nodeName=macnode   # delete any that shouldn't be there
 
-# Workloads: the device plugin, the models PV (hostPath on the Mac node), a Model and InferenceService
+# Workloads: the device plugin, the models PV (hostPath on the Mac node), a Model and InferenceService.
+# The namespace enforces Pod Security "baseline" (no privileged pods, no hostPath but the PV's).
 kubectl apply -f k8s/manifests/00-namespace.yaml -f k8s/manifests/10-device-plugin.yaml \
   -f k8s/manifests/20-models-pv.yaml -f k8s/manifests/30-qwen3-8b.yaml   # with the models path set
 ```

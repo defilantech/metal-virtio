@@ -586,7 +586,88 @@ def block_rows(entries):
 # that reaches host files, processes, Mach ports or IOSurface stays off it.
 DENY_WORDS = ("url", "file", "path", "bundle", "iosurface", "drawable", "present", "sharedeventhandle",
               "newsharedeventwithhandle", "setowner", "serialize", "machport", "environment", "newio")
-DENY_CLASSES = ("NS::Bundle", "NS::ProcessInfo", "NS::NotificationCenter", "NS::URL", "NS::Condition", "NS::Notification")
+DENY_CLASSES = ("NS::Bundle", "NS::ProcessInfo", "NS::NotificationCenter", "NS::URL", "NS::Condition", "NS::Notification",
+                "NS::AutoreleasePool")
+# Lifetime belongs to the guest runtime's handle table (__mtlcpp_drop), so a guest never names these: a raw
+# release or autorelease is a use-after-free in the executor. hash and description print host addresses;
+# newDefaultLibrary reads the executor's bundle and newSharedTextureHandle hands out a Mach port.
+DENY_SELECTORS = {"retain", "release", "autorelease", "retainCount", "dealloc", "hash", "description",
+                  "debugDescription", "newDefaultLibrary", "newSharedTextureHandle",
+                  # A macro value reaches the compiler front end's command line (-include <file>).
+                  "setPreprocessorMacros:"}
+
+# Release Metal keeps CPU-side tables for these and writes or reads them at whatever index, offset or range a
+# guest passes (function tables, indirect command buffers, view pools, rate maps' parameter data, counter
+# sample buffers). MLX and this repo's tests use none of them, so they stay off the list.
+DENY_FAMILY_WORDS = ("functiontable", "indirectcommand", "rasterizationrate", "viewpool", "resourceview", "counter",
+                     # MTLResourceID is a number Metal dereferences (a sampler's reads ID x 32 as an address),
+                     # and the getters hand host addresses out.
+                     "resourceid")
+DENY_CLASS_PREFIXES = ("MTL::IndirectCommand", "MTL::IndirectCompute", "MTL::IndirectRender", "MTL::VisibleFunctionTable",
+                       "MTL::IntersectionFunctionTable", "MTL::TextureViewPool", "MTL::ResourceViewPool",
+                       "MTL::RasterizationRate", "MTL::CounterSampleBuffer", "MTL4::CounterHeap")
+
+# An NSArray argument is checked element by element, so only arrays whose element type is known are taken:
+# MLX links functions into its pipelines (MTLLinkedFunctions). Every other NSArray parameter is left off.
+TYPED_ARRAYS = {("MTLLinkedFunctions", "setFunctions:"): "MTLFunction",
+                ("MTLLinkedFunctions", "setPrivateFunctions:"): "MTLFunction",
+                ("MTLLinkedFunctions", "setBinaryFunctions:"): "MTLFunction"}
+
+# Fixed-size descriptor arrays and their sizes: Metal indexes them without checking, so the host refuses an
+# index at or past the size (written to the allowlist as kDescriptorArrays).
+DESCRIPTOR_ARRAYS = {
+    "MTLRenderPassColorAttachmentDescriptorArray": 8, "MTLRenderPipelineColorAttachmentDescriptorArray": 8,
+    "MTL4RenderPipelineColorAttachmentDescriptorArray": 8, "MTLTileRenderPipelineColorAttachmentDescriptorArray": 8,
+    "MTLRenderPassSampleBufferAttachmentDescriptorArray": 4, "MTLComputePassSampleBufferAttachmentDescriptorArray": 4,
+    "MTLBlitPassSampleBufferAttachmentDescriptorArray": 4, "MTLResourceStatePassSampleBufferAttachmentDescriptorArray": 4,
+    "MTLAccelerationStructurePassSampleBufferAttachmentDescriptorArray": 4,
+    "MTLVertexAttributeDescriptorArray": 31, "MTLVertexBufferLayoutDescriptorArray": 31,
+    "MTLAttributeDescriptorArray": 31, "MTLBufferLayoutDescriptorArray": 31, "MTLPipelineBufferDescriptorArray": 31,
+}
+
+# Index, offset and range arguments the host checks itself in MsgExec.m, beyond the argument-table rule
+# (encoders, argument tables, argument encoders: keywords ending in Index, and withRange:).
+HOST_CHECKED = {("MTLFunctionConstantValues", "setConstantValue:type:atIndex:", 2),
+                ("MTLFunctionConstantValues", "setConstantValues:type:withRange:", 2),
+                ("MTLFunction", "newArgumentEncoderWithBufferIndex:", 0),
+                ("MTLFunction", "newArgumentEncoderWithBufferIndex:reflection:", 0),
+                ("MTLArgumentEncoder", "setArgumentBuffer:offset:", 1),
+                ("MTLArgumentEncoder", "setArgumentBuffer:startOffset:arrayElement:", 1),
+                ("MTLArgumentEncoder", "setArgumentBuffer:startOffset:arrayElement:", 2)}
+for _o in DESCRIPTOR_ARRAYS:
+    HOST_CHECKED |= {(_o, "objectAtIndexedSubscript:", 0), (_o, "setObject:atIndexedSubscript:", 1)}
+
+# Reviewed: unchecked on purpose.
+#  - On an encoder or argument table, an offset or a byte range is a value the GPU uses (where a binding, copy
+#    or fill starts; an argument encoder writes it into the argument buffer as an address):
+#    out of range, the GPU faults inside the executor's own mappings, which the process boundary allows.
+#  - Foundation range-checks its own containers and raises, which MsgExec catches.
+FOUNDATION_CHECKED = {("NSArray", "objectAtIndex:"), ("NSString", "characterAtIndex:")}
+SLOT_WORDS = ("index", "range", "offset", "location", "element")
+INTEGER_KINDS = ("Q", "q", "I", "i", "L", "l", "S", "s", "C", "c")
+
+
+def unchecked_slot_args(owner, sel, args):
+    """The index, offset or range arguments of (owner, sel) that nothing checks: neither the host's
+    argument-table rule, nor a HOST_CHECKED rule, nor a reviewed exemption. The allowlist leaves out any
+    method that has one, so a new metal-cpp method of this shape is denied until someone reviews it."""
+    out = []
+    table = re.search(r"(CommandEncoder|^MTL4ArgumentTable|^MTLArgumentEncoder)$", owner)
+    for i, (kw, k) in enumerate(zip(sel.split(":")[:-1], args)):
+        if not any(w in kw.lower() for w in SLOT_WORDS):
+            continue
+        if k not in INTEGER_KINDS and not k.startswith("{"):
+            continue
+        if table and ((i > 0 and k in INTEGER_KINDS and kw.lower().endswith("index")) or kw == "withRange"):
+            continue
+        if (owner, sel, i) in HOST_CHECKED or (owner, sel) in FOUNDATION_CHECKED:
+            continue
+        # A binding's or a copy's offset on an encoder or argument table is a value the GPU uses. Not
+        # setArgumentBuffer's: that is where the argument encoder itself writes, on the CPU (HOST_CHECKED).
+        if table and not sel.startswith("setArgumentBuffer") and (kw.lower().endswith("offset") or kw == "range"):
+            continue
+        out.append(kw)
+    return out
 
 
 def objc_name(cxx):
@@ -595,20 +676,53 @@ def objc_name(cxx):
     return ns + rest if ns in ("MTL", "MTL4", "NS", "CA", "MTLFX") else cxx
 
 
+def expected_type(kind, cxx):
+    """The class or protocol a host must see for one object argument (kind @, or [@ for an object array's
+    elements), by its metal-cpp type: MTL::X and MTL4::X give the ObjC name, which the host resolves as a
+    protocol or a class; NS::Object (and id) accept any object. Non-object arguments give "". A type this
+    rule doesn't know stops the generator, so nothing is let through by accident."""
+    if kind not in ("@", "[@"):
+        return ""
+    base = re.sub(r"<.*>", "", re.sub(r"\bconst\b", "", cxx)).replace("*", "").strip()
+    if base in ("NS::Object", "id"):
+        return "*"
+    if re.match(r"^(MTL|MTL4|NS|CA|MTLFX)::\w+$", base):
+        return objc_name(base)
+    raise SystemExit(f"gen.py: object parameter type not mapped: {cxx!r}")
+
+
 def write_allowlist(entries, consts):
     host = os.path.join(os.path.dirname(os.path.dirname(ROOT)), "host", "Sources", "MsgExec", "mtlcpp_allowlist.inc")
-    rows, denied = set(), 0
+    rows, denied, unchecked = set(), 0, []
     for e in entries:
         cls = e["class"]
         if not re.match(r"^(MTL|MTL4|NS)::", cls) or cls.startswith("NS::Referencing") or cls.startswith("NS::Copying"):
             continue
+        sel_l = e["selector"].lower()
         if cls in DENY_CLASSES or cls.startswith("MTL::IO") or cls.startswith("MTL4::IO") or \
-                any(w in e["selector"].lower() for w in DENY_WORDS) or e["transport"] == "unsupported":
+                cls.startswith(DENY_CLASS_PREFIXES) or any(w in sel_l for w in DENY_WORDS + DENY_FAMILY_WORDS) or \
+                "MTL::ResourceID" in " ".join(e["arg_types"]) + " " + e.get("ret_type", "") or \
+                e["selector"] in DENY_SELECTORS or e["transport"] == "unsupported":
             denied += 1
             continue
-        rows.add((objc_name(cls), e["selector"], 1 if e["receiver"].startswith("class:") else 0))
+        owner = objc_name(cls)
+        expected = [expected_type(k, a) for k, a in zip(e["args"], e["arg_types"])]
+        if "NSArray" in expected:
+            if (owner, e["selector"]) not in TYPED_ARRAYS:
+                denied += 1
+                continue
+            expected = [f"NSArray<{TYPED_ARRAYS[(owner, e['selector'])]}>" if x == "NSArray" else x for x in expected]
+        slots = unchecked_slot_args(owner, e["selector"], e["args"])
+        if slots:
+            unchecked.append(f"{owner} {e['selector']} ({', '.join(slots)})")
+            denied += 1
+            continue
+        rows.add((owner, e["selector"], 1 if e["receiver"].startswith("class:") else 0, ",".join(expected)))
     lookup = sorted({v for v in classes.values()} - {objc_name(c) for c in DENY_CLASSES})
-    allowed_pairs = {(o, sel) for o, sel, _ in rows}
+    seen = {}
+    for o, sel, c, a in rows:  # one expectation per (owner, selector, receiver kind)
+        assert seen.setdefault((o, sel, c), a) == a, f"argument types differ for {o} {sel}: {seen[(o, sel, c)]!r} vs {a!r}"
+    allowed_pairs = {(o, sel) for o, sel, _, _ in rows}
     host_blocks = {}
     for b in block_rows(entries):
         if (objc_name(b["class"]), b["selector"]) not in allowed_pairs:
@@ -620,8 +734,12 @@ def write_allowlist(entries, consts):
     lines = ["// Generated by poc/mtlcpp/gen/gen.py from Apple's metal-cpp. Do not edit.",
              "// The (class or protocol, selector) pairs the host will run for a guest, and the classes a",
              f"// guest may name. {denied} metal-cpp entries are left off (host files, processes, Mach ports...).",
-             "static const struct { const char* owner; const char* selector; unsigned char is_class; } kAllow[] = {"]
-    lines += [f'    {{"{o}", "{sel}", {c}}},' for o, sel, c in sorted(rows)]
+             "// objargs: per argument, the class or protocol an object argument must be (\"*\" any object, empty",
+             "// for a non-object argument, NSArray<P> an array whose every element is a P), from metal-cpp's",
+             "// parameter types. A method with an index, offset or range argument nothing checks is left off",
+             f"// ({len(set(unchecked))} of them: poc/mtlcpp/gen/out/unchecked.txt).",
+             "static const struct { const char* owner; const char* selector; unsigned char is_class; const char* objargs; } kAllow[] = {"]
+    lines += [f'    {{"{o}", "{sel}", {c}, "{a}"}},' for o, sel, c, a in sorted(rows)]
     lines += ["};", "", "static const char* const kAllowClasses[] = {"]
     lines += [f'    "{c}",' for c in lookup]
     lines += ["};", "",
@@ -634,14 +752,22 @@ def write_allowlist(entries, consts):
               "// Arguments where the method writes back a single object (NSError**, reflection): the only",
               "// pointer-to-object parameters the host lets a guest name as an out-parameter, or pass NULL to.",
               "static const struct { const char* selector; unsigned arg; } kOutParams[] = {"]
-    lines += [f'    {{"{sel}", {i}}},' for sel, i in out_params(entries) if (sel in {s_ for _, s_, _ in rows})]
+    lines += [f'    {{"{sel}", {i}}},' for sel, i in out_params(entries) if (sel in {s_ for _, s_, _, _ in rows})]
+    lines += ["};", "",
+              "// Fixed-size descriptor arrays: an index at or past the size is refused (gen.py DESCRIPTOR_ARRAYS).",
+              "static const struct { const char* cls; unsigned size; } kDescriptorArrays[] = {"]
+    lines += [f'    {{"{c}", {n}}},' for c, n in sorted(DESCRIPTOR_ARRAYS.items())]
     lines += ["};", "",
               "// Exported constants a guest may ask for by name (metal-cpp's object constants).",
               "static const char* const kConstants[] = {"]
     lines += [f'    "{c}",' for c, info in sorted(consts.items()) if info["object"] and not info["weak"]]
     lines += ["};", ""]
     open(host, "w").write("\n".join(lines))
-    print(f"host allowlist: {len(rows)} entries, {len(lookup)} classes, {denied} denied")
+    open(os.path.join(OUT, "unchecked.txt"), "w").write(
+        "# Generated by gen.py. Methods left off the host allowlist because an index, offset or range argument\n"
+        "# (in parentheses) has no host check and no reviewed exemption (gen.py unchecked_slot_args).\n"
+        + "".join(f"{u}\n" for u in sorted(set(unchecked))))
+    print(f"host allowlist: {len(rows)} entries, {len(lookup)} classes, {denied} denied ({len(set(unchecked))} unchecked slots)")
 
 
 def write_report(entries, structs, conflicts, unresolved):

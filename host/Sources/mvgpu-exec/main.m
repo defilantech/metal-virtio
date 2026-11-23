@@ -4,13 +4,20 @@
 // guest memory only as the blobs mvgpu-host hands it (those the context created).
 //
 // It enters its sandbox before touching Metal: no network, no starting processes, no reading
-// under /Users or /Volumes, no writing outside the per-user temporary and cache directories (where
-// Metal keeps its shader cache). It checks that and reports the result to mvgpu-host.
+// under /Users or /Volumes, no information about other processes (it leads its own process group,
+// which the profile would otherwise leave readable), and only its own private directory to write
+// (mvgpu-host makes it, mode 0700, and passes it as TMPDIR; it is also HOME). No user-wide cache or temp
+// directory, so no other app's files and no shared Metal shader cache. It checks that and reports the
+// result to mvgpu-host, which sends it no guest work until every check reports denied.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
 #include <arpa/inet.h>
 #include <bootstrap.h>
+#include <dirent.h>
+#include <libproc.h>
+#include <pwd.h>
+#include <sys/sysctl.h>
 #include <mach/mach.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -36,10 +43,13 @@ void sandbox_free_error(char* errorbuf);
 // Deny by default, modeled on Apple's own profile for the paravirtualized GPU process that serves
 // macOS guests (com.apple.gpusw.ParavirtualizedGraphicsGPUTask.sb): the base system profile, the
 // two IOKit user clients Metal opens, the shader compiler service, and reading its own directory
-// (Metal's IOSurface setup reads the main bundle). Plus Metal's per-user shader cache and temp
-// directories, including handing the compiler service an extension to write its cache there. The
-// socket to mvgpu-host and the blob memory arrive as open descriptors.
-static NSString* profile(const char* self_dir, const char* cache_dir, const char* temp_dir) {
+// (Metal's IOSurface setup reads the main bundle). Plus its private directory, the only place it
+// writes. Not the user-wide cache and temp directories: every app of the user shares them (Metal's
+// shader cache, clang's module cache, other apps' files). Metal compiles and runs without its on-disk
+// cache, so the executor just recompiles. No other processes: system.sb lets a process list and inspect
+// its user's processes, and read their arguments. The socket to mvgpu-host and the blob memory arrive
+// as open descriptors.
+static NSString* profile(const char* self_dir, const char* private_dir) {
     return [NSString stringWithFormat:
                          @"(version 1)\n"
                           "(deny default)\n"
@@ -50,8 +60,11 @@ static NSString* profile(const char* self_dir, const char* cache_dir, const char
                           "                   (global-name \"com.apple.gpumemd.source\"))\n"
                           "(allow user-preference-read (preference-domain \"kCFPreferencesAnyApplication\"))\n"
                           "(allow file-read* (subpath \"%s\"))\n"
-                          "(allow file-read* file-write* file-issue-extension (subpath \"%s\") (subpath \"%s\"))\n",
-                         self_dir, cache_dir, temp_dir];
+                          "(allow file-read* file-write* (subpath \"%s\"))\n"
+                          "(deny process-info* (target others))\n"
+                          "(deny process-info-listpids)\n"
+                          "(deny sysctl-read (sysctl-name-prefix \"kern.proc\"))\n",
+                         self_dir, private_dir];
 }
 
 // A per-user directory from confstr, with symlinks resolved (/var is /private/var), for the profile.
@@ -178,15 +191,37 @@ static NSString* check(const char* what, BOOL denied) {
     return [NSString stringWithFormat:@"%s %s", what, denied ? "denied" : "ALLOWED"];
 }
 
+// Taken before the sandbox closes them off: the user's real home (HOME is the private directory) and the
+// user-wide cache directory, both of which the checks below must find closed.
+static char gRealHome[PATH_MAX], gUserCache[PATH_MAX];
+
 static NSString* self_check(void) {
     NSMutableArray* r = [NSMutableArray array];
-    const char*     home = getenv("HOME");
-    int             fd = home ? open(home, O_RDONLY) : -1;  // the user's home, under /Users
-    [r addObject:check("reading the home directory", home && fd < 0 && errno == EPERM)];
+    int             fd = gRealHome[0] ? open(gRealHome, O_RDONLY) : -1;  // the user's home, under /Users
+    [r addObject:check("reading the home directory", gRealHome[0] && fd < 0 && errno == EPERM)];
     if (fd >= 0) close(fd);
+    DIR* d = gUserCache[0] ? opendir(gUserCache) : NULL;  // other apps' caches, Metal's shared shader cache
+    [r addObject:check("reading other cache entries", gUserCache[0] && !d && errno == EPERM)];
+    if (d) closedir(d);
+    char outside[PATH_MAX];
+    snprintf(outside, sizeof outside, "%s/mvgpu-exec-sandbox-check", gUserCache);
+    fd = gUserCache[0] ? open(outside, O_CREAT | O_WRONLY | O_EXCL, 0600) : -1;
+    [r addObject:check("writing outside its own directory", gUserCache[0] && fd < 0 && errno == EPERM)];
+    if (fd >= 0) close(fd), unlink(outside);
+    int    mib_all[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+    size_t len = 0;
+    BOOL   list_denied = proc_listallpids(NULL, 0) <= 0 && sysctl(mib_all, 3, NULL, &len, NULL, 0) != 0;
+    [r addObject:check("listing processes", list_denied)];
+    // The device process (its parent, in another process group): the one whose arguments and path it would
+    // most want, and readable to any unsandboxed process of the user, so this check can fail.
+    int mib_args[3] = {CTL_KERN, KERN_PROCARGS2, getppid()};
+    len = 0;
+    [r addObject:check("reading the device process's arguments", sysctl(mib_args, 3, NULL, &len, NULL, 0) != 0)];
+    char ppath[PROC_PIDPATHINFO_MAXSIZE];
+    [r addObject:check("reading the device process's path", proc_pidpath(getppid(), ppath, sizeof ppath) <= 0)];
     const char* probe = "/private/tmp/mvgpu-exec-sandbox-check";
     fd = open(probe, O_CREAT | O_WRONLY | O_EXCL, 0600);
-    [r addObject:check("write outside the temp dirs", fd < 0 && errno == EPERM)];
+    [r addObject:check("writing to /private/tmp", fd < 0 && errno == EPERM)];
     if (fd >= 0) close(fd), unlink(probe);
     int s = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(9), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
@@ -212,10 +247,14 @@ int main(int argc, char** argv) {
         if (!realpath(argv[0], self_path)) strlcpy(self_path, argv[0], sizeof self_path);
         char* slash = strrchr(self_path, '/');
         if (slash) *slash = 0;  // its directory
-        char cache_dir[PATH_MAX], temp_dir[PATH_MAX];
-        user_dir(_CS_DARWIN_USER_CACHE_DIR, cache_dir, sizeof cache_dir);
-        user_dir(_CS_DARWIN_USER_TEMP_DIR, temp_dir, sizeof temp_dir);
-        if (strchr(self_path, '"') || strchr(cache_dir, '"') || strchr(temp_dir, '"')) return 1;  // would break the profile
+        // The private directory mvgpu-host made for this executor (TMPDIR). Fail closed without one.
+        char private_dir[PATH_MAX];
+        const char* tmp = getenv("TMPDIR");
+        if (!tmp || tmp[0] != '/' || !realpath(tmp, private_dir)) return 1;
+        if (strchr(self_path, '"') || strchr(private_dir, '"')) return 1;  // would break the profile
+        user_dir(_CS_DARWIN_USER_CACHE_DIR, gUserCache, sizeof gUserCache);
+        struct passwd* pw = getpwuid(getuid());
+        if (pw && pw->pw_dir) strlcpy(gRealHome, pw->pw_dir, sizeof gRealHome);
         // CoreFoundation creates the main bundle on first use, reading the executable's path and its
         // parents; IOSurface (under Metal) asks for it and crashes on NULL. Create it before the
         // sandbox closes those reads off; later calls get the cached one.
@@ -227,7 +266,7 @@ int main(int argc, char** argv) {
         char* err = NULL;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        if (sandbox_init(profile(self_path, cache_dir, temp_dir).UTF8String, 0, &err) != 0) {
+        if (sandbox_init(profile(self_path, private_dir).UTF8String, 0, &err) != 0) {
             NSString* msg = [NSString stringWithFormat:@"sandbox: could not apply the profile: %s", err ? err : "?"];
             send_msg(EXEC_MSG_HELLO, 0, msg.UTF8String, strlen(msg.UTF8String), -1);
             return 1;  // fail closed: never run guest messages unsandboxed

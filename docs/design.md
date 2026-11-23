@@ -348,14 +348,29 @@ Threat: a malicious or compromised guest.
 - **Parsing.** Copy each request out of guest memory once; parse only the copy; bounds-check
   everything; fail the command buffer, not the device.
 - **Shader compiler and GPU driver.** Guest-supplied MSL is compiled and run on the host GPU. This
-  is the same exposure a browser has with WebGPU/WebGL; it is contained by running it in a
-  sandboxed executor process per guest GPU context (7.2).
-- **Memory isolation.** Each guest GPU context has its own executor process, and Metal's
-  per-process GPU address spaces separate contexts, whether they are in different containers or in
-  different pods of one node VM. A guest process can only map blobs its own context created.
-- **Resource exhaustion.** Per-container GPU memory budget, object and command limits, bounded
-  in-flight work. GPU hangs surface as command-buffer errors (Metal's own watchdog); the container
-  sees an error, other containers continue.
+  is the same exposure a browser has with WebGPU/WebGL. On the metal-cpp path it is contained by
+  running it in a sandboxed executor process per guest GPU context (7.2). The `mtlv` path still
+  compiles and runs guest MSL in the device's own process.
+- **Memory isolation.** On the metal-cpp path, each guest GPU context has its own executor process,
+  and Metal's per-process GPU address spaces separate contexts, whether they are in different
+  containers or in different pods of one node VM. On the `mtlv` path every context of a VM shares
+  the device's process and one GPU address space, so a shader can forge a pointer into another mtlv
+  context's buffers; the device therefore takes one mtlv tenant at a time unless the operator opts
+  in (`--allow-shared-mtlv`, or `--gpu-allow-shared-mtlv` in apple/container), and shared tenants are
+  not isolated from each other. On both paths a guest names blobs by number and may use only those
+  its own context created (checked by id and by the context's generation, so ids reused after a
+  guest reboot don't match).
+- **The guest kernel is trusted.** It assigns context ids; a process with root in the VM (for
+  example a privileged pod on a node VM) can act as any context of that VM.
+- **Resource exhaustion.** Limits per VM: contexts (64), executor processes (32), blobs (16,384),
+  blob bytes (the device's recommended working set), 64 MiB per request, 32 outstanding command
+  buffers per context, and a command queue per context, so one context's waiting work never holds up
+  another's. A blob counts until its memory is freed (a running command buffer keeps it after the
+  guest's unref), and writes to an executor run on its own queue, capped at 128 MiB waiting. Not
+  yet: a per-container GPU memory budget beyond the blob limits (a metal-cpp executor's own
+  allocations are not counted). GPU hangs surface as
+  command-buffer errors (Metal's own watchdog); the container sees an error, other containers
+  continue.
 
 ## 9. Milestones
 

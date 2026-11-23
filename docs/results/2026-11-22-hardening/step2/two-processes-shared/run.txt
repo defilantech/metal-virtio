@@ -1,0 +1,2 @@
+second-exit=0
+first-exit=0

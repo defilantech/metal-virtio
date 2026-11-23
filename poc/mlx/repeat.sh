@@ -7,12 +7,13 @@
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 source poc/mtlcpp/check.sh --functions-only
-n=${1:-30} mlx=vm/mlx/run out=vm/mlx/repeat ok=0 bad=0
+n=${1:-30} ref=vm/mlx/ref out=vm/mlx/repeat ok=0 bad=0  # native reference: host-only, not in vm/work
+[ -f "$ref/native.txt" ] || { echo "record MLX's native output in $ref/native.txt first"; exit 1; }
 mkdir -p "$out"
 rm -f "$out"/*
 for i in $(seq 1 "$n"); do
-    guest_run "$out/run-$i" "cd /mnt/spike/$mlx && /mnt/spike/poc/mtlcpp/run-guarded.sh 120 ./mlx_check-guest"
-    if diff -q "$mlx/native.txt" "$out/run-$i.txt" >/dev/null; then
+    guest_run "$out/run-$i" "cd /mnt/work/mlx/run && /mnt/spike/poc/mtlcpp/run-guarded.sh 120 ./mlx_check-guest"
+    if diff -q "$ref/native.txt" "$out/run-$i.txt" >/dev/null; then
         ok=$((ok + 1))
         rm -f "$out/run-$i.txt" "$out/run-$i.err"
     else

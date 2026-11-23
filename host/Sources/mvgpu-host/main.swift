@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import Virtualization
 
 struct RunOptions {
@@ -6,6 +7,8 @@ struct RunOptions {
     var seed = "vm/seed.iso"
     var efiVars = "vm/efi-vars.fd"
     var share = "."
+    /// A read-write directory for the guest's output (--work); the repo itself is shared read-only.
+    var work: String?
     var console = "vm/console.log"
     var mac = "52:54:00:4d:56:47"
     var cpus = 6
@@ -13,6 +16,10 @@ struct RunOptions {
     var shmGB: UInt64 = 32
     var validateOnly = false
     var noGPU = false
+    var allowSharedMtlv = false
+    var maxContexts: Int?
+    var maxExecutors: Int?
+    var maxBlobGiB: UInt64?
 }
 
 func parseRun(_ args: ArraySlice<String>) -> RunOptions {
@@ -28,12 +35,17 @@ func parseRun(_ args: ArraySlice<String>) -> RunOptions {
         case "--seed": o.seed = v()
         case "--efi-vars": o.efiVars = v()
         case "--share": o.share = v()
+        case "--work": o.work = v()
         case "--console": o.console = v()
         case "--mac": o.mac = v()
         case "--cpus": o.cpus = Int(v())!
         case "--mem-gb": o.memGB = UInt64(v())!
         case "--shm-gb": o.shmGB = UInt64(v())!
         case "--validate-only": o.validateOnly = true
+        case "--allow-shared-mtlv": o.allowSharedMtlv = true  // mtlv tenants then share one GPU address space
+        case "--max-contexts": o.maxContexts = Int(v())!
+        case "--max-executors": o.maxExecutors = Int(v())!
+        case "--max-blob-gib": o.maxBlobGiB = UInt64(v())!
         case "--no-gpu": o.noGPU = true
         default: fatalError("unknown option \(a)")
         }
@@ -71,9 +83,11 @@ func makeVMConfiguration(_ o: RunOptions, gpu: MetalVirtioGPU) throws -> VZVirtu
 
     c.entropyDevices = [VZVirtioEntropyDeviceConfiguration()]
 
-    let fs = VZVirtioFileSystemDeviceConfiguration(tag: "spike")
-    fs.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: URL(fileURLWithPath: o.share), readOnly: false))
-    c.directorySharingDevices = [fs]
+    c.directorySharingDevices = shareSpecs(o).map { s in
+        let fs = VZVirtioFileSystemDeviceConfiguration(tag: s.tag)
+        fs.share = VZSingleDirectoryShare(directory: VZSharedDirectory(url: URL(fileURLWithPath: s.path), readOnly: s.readOnly))
+        return fs
+    }
 
     if !o.noGPU { c.customVirtioDevices = [gpu.makeConfiguration()] }
     log("vm: custom virtio max shm regions = \(VZCustomVirtioDeviceConfiguration.maximumAllowedSharedMemoryRegionCount), "
@@ -102,7 +116,20 @@ var keepAlive: [AnyObject] = []
 var signalSources: [DispatchSourceSignal] = []
 
 func runVM(_ o: RunOptions) throws {
-    let gpu = try MetalVirtioGPU(shmSize: o.shmGB << 30)
+    guard let metal = MTLCreateSystemDefaultDevice() else { fatalError("no Metal device") }
+    var limits = Limits.defaults(for: metal)
+    if let n = o.maxContexts { limits.maxContexts = n }
+    if let n = o.maxExecutors { limits.maxExecutors = n }
+    if let g = o.maxBlobGiB { limits.maxBlobBytes = g << 30 }
+    try raiseFileLimit(for: limits)
+    if !o.noGPU && !MetalExecutor.executorsInProcess {
+        let exe = MetalExecutor.resolvedExecutorPath
+        guard executorPathIsSafe(exe, shares: shareSpecs(o).map(\.path)) else {
+            fatalError("refusing to start: the executor \(exe) is inside a directory shared with the guest, or others can "
+                       + "replace it; build outside the repo (scripts/run.sh uses --scratch-path)")
+        }
+    }
+    let gpu = try MetalVirtioGPU(shmSize: o.shmGB << 30, limits: limits, allowSharedMtlv: o.allowSharedMtlv)
     let config = try makeVMConfiguration(o, gpu: gpu)
     log("vm: configuration valid (cpus=\(o.cpus) mem=\(o.memGB)GiB shm=\(o.shmGB)GiB)")
     if o.validateOnly { exit(0) }
@@ -113,9 +140,11 @@ func runVM(_ o: RunOptions) throws {
     vm.delegate = delegate
     keepAlive = [gpu, vm, delegate]
 
+    // Each ends in exit(), whose handler kills every executor (a compromised one ignores its closed socket).
     signal(SIGINT, SIG_IGN)
     signal(SIGTERM, SIG_IGN)
-    for sig in [SIGINT, SIGTERM] {
+    signal(SIGHUP, SIG_IGN)
+    for sig in [SIGINT, SIGTERM, SIGHUP] {
         let src = DispatchSource.makeSignalSource(signal: sig, queue: .main)
         src.setEventHandler {
             log("vm: signal \(sig), requesting guest shutdown (\(gpu.summary()))")

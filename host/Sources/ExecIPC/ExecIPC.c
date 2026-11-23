@@ -9,7 +9,9 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <signal.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 extern char** environ;
@@ -120,7 +122,7 @@ int exec_recv(int sock, uint32_t* type, uint64_t* id, void** payload, size_t* le
         int e = read_all(sock, (uint8_t*)&h + r, sizeof h - (size_t)r);
         if (e) return e;
     }
-    if (h.len > (1ull << 30)) return -EMSGSIZE;
+    if (h.len > EXEC_MAX_MESSAGE) return -EMSGSIZE;
     void* p = malloc(h.len ? h.len : 1);
     if (!p) return -ENOMEM;
     if (h.len) {
@@ -137,10 +139,49 @@ int exec_recv(int sock, uint32_t* type, uint64_t* id, void** payload, size_t* le
     return 0;
 }
 
-pid_t exec_spawn(const char* path, int* sock) {
-    int sv[2];
+// Executors started and not yet collected. Lock-free so exec_kill_all can run in a signal handler; a slot
+// is cleared only after waitpid has collected its pid, and exec_kill_all skips cleared slots.
+#define EXEC_TRACKED 512
+static _Atomic pid_t gTracked[EXEC_TRACKED];
+
+static void track(pid_t pid) {
+    for (int i = 0; i < EXEC_TRACKED; i++) {
+        pid_t zero = 0;
+        if (atomic_compare_exchange_strong(&gTracked[i], &zero, pid)) return;
+    }
+}
+
+pid_t exec_reap(pid_t pid, int* status) {
+    pid_t r = waitpid(pid, status, WNOHANG);
+    if (r == pid || (r < 0 && errno == ECHILD)) {
+        int e = errno;
+        for (int i = 0; i < EXEC_TRACKED; i++) {
+            pid_t want = pid;
+            atomic_compare_exchange_strong(&gTracked[i], &want, 0);
+        }
+        errno = e;
+    }
+    return r;
+}
+
+void exec_kill_all(void) {
+    for (int i = 0; i < EXEC_TRACKED; i++) {
+        pid_t p = atomic_load(&gTracked[i]);
+        if (p > 0) kill(p, SIGKILL);
+    }
+}
+
+pid_t exec_spawn(const char* path, char* const envp[], int* sock, int* logfd) {
+    int sv[2], lp[2];
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return -errno;
+    if (pipe(lp) != 0) {
+        int e = errno;
+        close(sv[0]);
+        close(sv[1]);
+        return -e;
+    }
     fcntl(sv[0], F_SETFD, FD_CLOEXEC);
+    fcntl(lp[0], F_SETFD, FD_CLOEXEC);
     // A write to a peer that is gone must be an error, not SIGPIPE: on the VM process's side a
     // signal would take down every guest because one executor died.
     int one = 1;
@@ -151,21 +192,27 @@ pid_t exec_spawn(const char* path, int* sock) {
     posix_spawn_file_actions_adddup2(&fa, sv[1], 3);
     posix_spawnattr_t at;
     posix_spawnattr_init(&at);
-    posix_spawnattr_setflags(&at, POSIX_SPAWN_CLOEXEC_DEFAULT);  // nothing else leaks into it
-    posix_spawn_file_actions_addinherit_np(&fa, 0);
-    posix_spawn_file_actions_addinherit_np(&fa, 1);
-    posix_spawn_file_actions_addinherit_np(&fa, 2);
+    // Nothing else leaks into it; its own process group: the sandbox lets a process read others of its group.
+    posix_spawnattr_setflags(&at, POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETPGROUP);
+    posix_spawnattr_setpgroup(&at, 0);
+    posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+    posix_spawn_file_actions_adddup2(&fa, lp[1], 1);
+    posix_spawn_file_actions_adddup2(&fa, lp[1], 2);
     posix_spawn_file_actions_addinherit_np(&fa, 3);
     char* argv[] = {(char*)path, NULL};
     pid_t pid = 0;
-    int   e = posix_spawn(&pid, path, &fa, &at, argv, environ);
+    int   e = posix_spawn(&pid, path, &fa, &at, argv, envp);
     posix_spawn_file_actions_destroy(&fa);
     posix_spawnattr_destroy(&at);
     close(sv[1]);
+    close(lp[1]);
     if (e) {
         close(sv[0]);
+        close(lp[0]);
         return -e;
     }
+    track(pid);
     *sock = sv[0];
+    *logfd = lp[0];
     return pid;
 }

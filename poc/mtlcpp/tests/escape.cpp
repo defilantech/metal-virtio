@@ -233,6 +233,184 @@ int main() {
         set_value(c.args[1], "Q", 4);
         ran += attempt("NULL where Metal writes (getDefaultSamplePositions:)", c);
     }
+    // Wrong-class objects: type encodings say only "@", and Metal reads its own classes at fixed offsets, so
+    // a string where a pipeline state goes makes it follow a pointer the guest wrote.
+    {
+        mtlcpp_sig  s = sig("@");  // ask for a reply so the refusal comes back now
+        mtlcpp_call c{};
+        c.sig = &s;
+        c.selector = "setComputePipelineState:";
+        c.receiver = mtlcpp_handle(enc);
+        c.receiver_obj = enc;
+        c.receiver_class = "MTL::ComputeCommandEncoder";
+        c.nargs = 1;
+        set_object(c.args[0], path);
+        ran += attempt("an NSString as a pipeline state", c);
+        c.selector = "useResource:usage:";
+        c.nargs = 2;
+        set_value(c.args[1], "Q", 1);
+        ran += attempt("an NSString as a resource (useResource:usage:)", c);
+        c.selector = "setBuffer:offset:atIndex:";
+        c.nargs = 3;
+        set_value(c.args[1], "Q", 0);
+        set_value(c.args[2], "Q", 0);
+        ran += attempt("an NSString as a buffer (setBuffer:offset:atIndex:)", c);
+    }
+    // Lifetime and introspection. retain, release, autorelease, retainCount and autorelease pools never
+    // leave this runtime (it counts them itself), so a raw one is tested on the host side instead
+    // (host/Tests, LifetimeTests); the ones below are forwarded like any message, and the host refuses them.
+    {  // init on an object that is already initialized: a use-after-free with manual reference counting
+        mtlcpp_call c{};
+        c.sig = &obj;
+        c.selector = "init";
+        c.receiver = mtlcpp_handle(path);
+        c.receiver_obj = path;
+        c.receiver_class = "NS::String";
+        c.ret_handle = mtlcpp_new_handle();
+        // The runtime pipelines init (it never waits for an alloc or init answer), so the refusal shows at
+        // the next call that waits: -[NSString length], which runs on its own (the control). An init the
+        // host ran instead consumes the receiver, so the string must also still be there, intact, after.
+        mtlcpp_sig  q = sig("Q");
+        mtlcpp_call l{};
+        l.sig = &q;
+        l.selector = "length";
+        l.receiver = mtlcpp_handle(path);
+        l.receiver_obj = path;
+        l.receiver_class = "NS::String";
+        mtlcpp_val r{};
+        uint64_t   len = 0;
+        const int  control = mtlcpp_virtio_backend(&l, &r, nullptr);
+        memcpy(&len, r.data, 8);
+        printf("%-58s %s (%llu)\n", "-[NSString length] alone (control)", control ? "refused" : "ran", (unsigned long long)len);
+        mtlcpp_virtio_backend(&c, &r, nullptr);
+        const bool failed_at_wait = mtlcpp_virtio_backend(&l, &r, nullptr) != 0;
+        r = mtlcpp_val{};
+        uint64_t after = 0;
+        const bool intact = mtlcpp_virtio_backend(&l, &r, nullptr) == 0 && (memcpy(&after, r.data, 8), after == len);
+        const bool refused = control == 0 && failed_at_wait && intact;
+        printf("%-58s %s\n", "-[NSString init] on a live string", refused ? "refused" : "RAN");
+        if (!refused) ran++;
+    }
+    {  // hash and description print host heap addresses
+        mtlcpp_sig  s = sig("Q");
+        mtlcpp_call c{};
+        c.sig = &s;
+        c.selector = "hash";
+        c.receiver = mtlcpp_handle(path);
+        c.receiver_obj = path;
+        c.receiver_class = "NS::String";
+        ran += attempt("-[NSString hash]", c);
+        mtlcpp_call d{};
+        d.sig = &obj;
+        d.selector = "description";
+        d.receiver = mtlcpp_handle(dev);
+        d.receiver_obj = dev;
+        d.receiver_class = "MTL::Device";
+        d.ret_handle = mtlcpp_new_handle();
+        ran += attempt("-[MTLDevice description]", d);
+    }
+    {  // reads the executor's own bundle
+        mtlcpp_call c{};
+        c.sig = &obj;
+        c.selector = "newDefaultLibrary";
+        c.receiver = mtlcpp_handle(dev);
+        c.receiver_obj = dev;
+        c.receiver_class = "MTL::Device";
+        c.ret_handle = mtlcpp_new_handle();
+        ran += attempt("-[MTLDevice newDefaultLibrary]", c);
+    }
+    // Re-review findings: Metal takes raw resource IDs it dereferences, writes CPU-side tables at any index
+    // or offset, and takes NSArrays without looking at their elements; a compile macro reaches the
+    // compiler's command line. Set up with metal-cpp, then the attack is sent by hand.
+    auto* mdev = (MTL::Device*)dev;
+    {  // a sampler's gpuResourceID is a host address (Metal reads the ID x 32 back as one)
+        MTL::SamplerDescriptor* sd = MTL::SamplerDescriptor::alloc()->init();
+        sd->setSupportArgumentBuffers(true);
+        MTL::SamplerState* smp = mdev->newSamplerState(sd);
+        mtlcpp_sig  s = sig("Q");
+        mtlcpp_call c{};
+        c.sig = &s;
+        c.selector = "gpuResourceID";
+        c.receiver = mtlcpp_handle(smp);
+        c.receiver_obj = smp;
+        c.receiver_class = "MTL::SamplerState";
+        ran += attempt("-[MTLSamplerState gpuResourceID]", c);
+    }
+    {  // indirect command buffers keep a CPU-side command table indexed without checks
+        mtlcpp_call c{};
+        c.sig = &obj;
+        c.selector = "newIndirectCommandBufferWithDescriptor:maxCommandCount:options:";
+        c.receiver = mtlcpp_handle(dev);
+        c.receiver_obj = dev;
+        c.receiver_class = "MTL::Device";
+        c.ret_handle = mtlcpp_new_handle();
+        c.nargs = 3;
+        set_object(c.args[0], nullptr);
+        set_value(c.args[1], "Q", 1);
+        set_value(c.args[2], "Q", 0);
+        ran += attempt("-[MTLDevice newIndirectCommandBufferWithDescriptor:...]", c);
+    }
+    {  // an argument encoder writes on the CPU at the offset it is given
+        NS::Error*   err = nullptr;
+        MTL::Library* lib = mdev->newLibrary(
+            NS::String::string("struct A { device float* p [[id(0)]]; };\n"
+                               "kernel void k(constant A& a [[buffer(0)]], device float* o [[buffer(1)]]) { o[0] = a.p[0]; }",
+                               NS::UTF8StringEncoding),
+            nullptr, &err);
+        MTL::Function*        fn = lib ? lib->newFunction(NS::String::string("k", NS::UTF8StringEncoding)) : nullptr;
+        MTL::ArgumentEncoder* ae = fn ? fn->newArgumentEncoder(0) : nullptr;
+        MTL::Buffer*          ab = mdev->newBuffer(16384, MTL::ResourceStorageModeShared);
+        mtlcpp_call           c{};
+        c.sig = &none;
+        c.selector = "setArgumentBuffer:offset:";
+        c.receiver = mtlcpp_handle(ae);
+        c.receiver_obj = ae;
+        c.receiver_class = "MTL::ArgumentEncoder";
+        c.nargs = 2;
+        set_object(c.args[0], ab);
+        set_value(c.args[1], "Q", 16384);
+        ran += attempt("-[MTLArgumentEncoder setArgumentBuffer:offset:] past the end", c);
+    }
+    {  // descriptor arrays are fixed-size and indexed without checks
+        MTL::RenderPassDescriptor* rp = MTL::RenderPassDescriptor::renderPassDescriptor();
+        void*                      colors = rp->colorAttachments();
+        mtlcpp_call                c{};
+        c.sig = &obj;
+        c.selector = "objectAtIndexedSubscript:";
+        c.receiver = mtlcpp_handle(colors);
+        c.receiver_obj = colors;
+        c.receiver_class = "MTL::RenderPassColorAttachmentDescriptorArray";
+        c.ret_handle = mtlcpp_new_handle();
+        c.nargs = 1;
+        set_value(c.args[0], "Q", 8);
+        ran += attempt("color attachment 8 (of 8)", c);
+    }
+    {  // an NSArray's elements must be what the method takes: linked functions are functions
+        MTL::LinkedFunctions* lf = MTL::LinkedFunctions::linkedFunctions();
+        const NS::Object*     elems[1] = {(const NS::Object*)path};
+        NS::Array*            arr = NS::Array::array(elems, 1);
+        mtlcpp_call           c{};
+        c.sig = &none;
+        c.selector = "setPrivateFunctions:";
+        c.receiver = mtlcpp_handle(lf);
+        c.receiver_obj = lf;
+        c.receiver_class = "MTL::LinkedFunctions";
+        c.nargs = 1;
+        set_object(c.args[0], arr);
+        ran += attempt("an NSString as a linked function (setPrivateFunctions:)", c);
+    }
+    {  // a macro value becomes compiler arguments (-include <file>)
+        MTL::CompileOptions* co = MTL::CompileOptions::alloc()->init();
+        mtlcpp_call          c{};
+        c.sig = &none;
+        c.selector = "setPreprocessorMacros:";
+        c.receiver = mtlcpp_handle(co);
+        c.receiver_obj = co;
+        c.receiver_class = "MTL::CompileOptions";
+        c.nargs = 1;
+        set_object(c.args[0], nullptr);
+        ran += attempt("-[MTLCompileOptions setPreprocessorMacros:]", c);
+    }
     {  // still works afterwards
         mtlcpp_sig  s = sig("Q");
         mtlcpp_call c{};

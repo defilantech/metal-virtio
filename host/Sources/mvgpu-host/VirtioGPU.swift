@@ -12,9 +12,9 @@ final class MetalVirtioGPU: NSObject, VZCustomVirtioDeviceConfigurationDelegate,
     private var device: VZCustomVirtioDevice?
     private var commands = 0
 
-    init(shmSize: UInt64) throws {
+    init(shmSize: UInt64, limits: Limits? = nil, allowSharedMtlv: Bool = false) throws {
         self.shmSize = shmSize
-        self.exec = try MetalExecutor()
+        self.exec = try MetalExecutor(limits: limits, allowSharedMtlv: allowSharedMtlv)
         super.init()
     }
 
@@ -70,7 +70,6 @@ final class MetalVirtioGPU: NSObject, VZCustomVirtioDeviceConfigurationDelegate,
         } else {
             log("gpu: DRIVER_OK")
         }
-        if ProcessInfo.processInfo.environment["MVGPU_UNMAP_EXPERIMENT"] == "1" { unmapExperiment() }
     }
 
     func customVirtioDeviceWillReset(_ device: VZCustomVirtioDevice) {
@@ -87,6 +86,7 @@ final class MetalVirtioGPU: NSObject, VZCustomVirtioDeviceConfigurationDelegate,
 
     func customVirtioDeviceWillStop(_ device: VZCustomVirtioDevice) {
         log("gpu: stop (\(summary()))")
+        exec.deviceStopped()  // no executor outlives the device
     }
 
     func customVirtioDevice(_ device: VZCustomVirtioDevice, didReceiveNotificationFor queue: VZVirtioQueue) {
@@ -101,9 +101,24 @@ final class MetalVirtioGPU: NSObject, VZCustomVirtioDeviceConfigurationDelegate,
 
     // MARK: control queue
 
+    /// Whether [offset, offset + size) lies in the shared region, without an addition that could overflow.
+    static func mapFits(offset: UInt64, size: UInt64, regionSize: UInt64) -> Bool {
+        offset <= regionSize && size <= regionSize - offset
+    }
+
+    /// Whether a control request of `byteCount` bytes is copied and served at all.
+    static func acceptRequest(byteCount: Int, limits: Limits) -> Bool { byteCount <= limits.maxRequestBytes }
+
     private func handleControl(_ el: VZVirtioQueueElement) {
         commands += 1
         let req: Data
+        guard MetalVirtioGPU.acceptRequest(byteCount: el.readBuffersAvailableByteCount, limits: exec.limits) else {
+            // Read only the header, to answer with an error; the rest is never copied.
+            log("gpu: request of \(el.readBuffersAvailableByteCount) bytes over the \(exec.limits.maxRequestBytes >> 20) MiB limit")
+            var hr = Reader((try? el.readBytes(withExactLength: 24)) ?? Data())
+            if let hdr = try? CtrlHeader(&hr) { respond(el, hdr, VGPU.respErrInvalidParameter) } else { el.returnToQueue() }
+            return
+        }
         do {
             // Copy the request exactly once (TOCTOU guidance); all parsing uses this copy.
             req = try el.readBytes(withExactLength: el.readBuffersAvailableByteCount)
@@ -250,7 +265,7 @@ final class MetalVirtioGPU: NSObject, VZCustomVirtioDeviceConfigurationDelegate,
             log("gpu: map res \(resID) rejected: already mapped or transitioning")
             return respond(el, hdr, VGPU.respErrInvalidParameter)
         }
-        guard offset % page == 0, offset + UInt64(res.size) <= region.size else {
+        guard offset % page == 0, MetalVirtioGPU.mapFits(offset: offset, size: UInt64(res.size), regionSize: region.size) else {
             log("gpu: map res \(resID) at 0x\(String(offset, radix: 16)) rejected (alignment \(page) / region)")
             return respond(el, hdr, VGPU.respErrInvalidParameter)
         }
@@ -313,38 +328,6 @@ final class MetalVirtioGPU: NSObject, VZCustomVirtioDeviceConfigurationDelegate,
             }
             then(error == nil)
             self.runTransitionWaiters(res)
-        }
-    }
-
-    /// Spike experiment (MVGPU_UNMAP_EXPERIMENT=1): probe what the shared-memory API allows,
-    /// using scratch pages at the top of the region that the guest allocator reaches last.
-    private func unmapExperiment() {
-        guard let region else { return }
-        let page = exec.pageSize
-        func scratch() -> UnsafeMutableRawPointer {
-            mmap(nil, page * 4, PROT_READ | PROT_WRITE, MAP_ANON | MAP_SHARED, -1, 0)!
-        }
-        let a = scratch(), b = scratch()
-        let off = region.size - UInt64(page * 4)
-        let size = UInt64(page * 4)
-        func code(_ e: Error?) -> String { e.map { "err \(($0 as NSError).code)" } ?? "ok" }
-        region.mapMemory(a, atOffset: off, size: size) { e1 in
-            log("exp: map A @top              -> \(code(e1))")
-            region.unmapMemory(atOffset: off, size: size) { e2 in
-                log("exp: unmap A same range      -> \(code(e2))")
-                region.mapMemory(b, atOffset: off, size: size) { e3 in
-                    log("exp: map B over A (same off) -> \(code(e3))")
-                    region.unmapMemory(atOffset: off, size: UInt64(page)) { e4 in
-                        log("exp: unmap first page only   -> \(code(e4))")
-                        region.unmapMemory(atOffset: 0, size: region.size) { e5 in
-                            log("exp: unmap whole region      -> \(code(e5))")
-                            region.mapMemory(a, atOffset: off, size: size) { e6 in
-                                log("exp: map A again @top        -> \(code(e6))")
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 

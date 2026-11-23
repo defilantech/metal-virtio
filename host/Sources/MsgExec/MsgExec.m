@@ -49,7 +49,7 @@ typedef struct {
     uint32_t           nargs;
     char               ret;  // first character of the bare return type
     NSUInteger         retLen;
-    BOOL               owned, isInit;
+    BOOL               owned, isInit, isAlloc;
     BOOL               isEndEncoding;
     int                blocking;  // 1: waitUntilCompleted/Scheduled, 2: waitUntilSignaledValue:timeoutMS:
     int8_t             returnsEncoder;  // -1 unknown, 0 no, 1 yes (seen once a result comes back)
@@ -63,11 +63,25 @@ typedef struct {
     BOOL               blobData[kMaxArgs];  // newLibraryWithData:'s data: the guest sends a blob
     const char*        blockKinds[kMaxArgs];  // a block's parameter kinds (kBlocks), or NULL
     BOOL               blockOnce[kMaxArgs];
+    // What an object argument (or each element of an object array) must be: a protocol, else a class;
+    // neither for a non-object argument or one metal-cpp types as NS::Object. expectBad: the allowlist
+    // names a type this Mac doesn't have, so the argument is refused (fail closed).
+    Protocol*          expectProto[kMaxArgs];
+    Class              expectClass[kMaxArgs];
+    BOOL               expectBad[kMaxArgs];
+    // For an NSArray<P> argument (objargs): what every element must conform to.
+    Protocol*          elemProto[kMaxArgs];
+    // Argument-table indexes and ranges (index_rules): release Metal writes at an index-scaled offset
+    // without checking it, so a value argument with a rule must fall below argLimit.
+    uint8_t            argRule[kMaxArgs];
+    uint32_t           argLimit[kMaxArgs];
     BOOL               useFFI;
     ffi_cif            cif;
     ffi_type*          atypes[kMaxArgs + 2];
     void*              arena;  // ffi_type structs built for this method (a linked list)
 } MXMethod;
+
+static void index_rules(MXMethod* m, id target, NSString* selName);
 
 // Getters whose answer is fixed for an object's lifetime, so the guest may keep it
 // (MTLCPP_RET_CONSTANT): MLX asks the device's maxBufferLength on every allocation and a
@@ -103,7 +117,8 @@ static BOOL constant_getter(id target, BOOL isClassMsg, NSString* sel) {
 typedef struct {
     uint64_t key;
     id       obj;    // retained by the table
-    BOOL     isNil;  // the call that produced this handle returned nil
+    BOOL     isNil;   // the call that produced this handle returned nil
+    BOOL     uninit;  // made by +alloc and not yet initialized: only an init* message may reach it
 } HSlot;
 
 // One call of a host block, waiting for the guest. Object arguments are retained until bound.
@@ -259,7 +274,7 @@ static void load_allowlist(void) {
                 owners = [NSMutableArray array];
                 d[sel] = owners;
             }
-            [owners addObject:@(kAllow[i].owner)];
+            [owners addObject:@[@(kAllow[i].owner), @(kAllow[i].objargs)]];
         }
         NSMutableSet* classes = [[NSMutableSet alloc] init];
         for (size_t i = 0; i < sizeof kAllowClasses / sizeof kAllowClasses[0]; i++) [classes addObject:@(kAllowClasses[i])];
@@ -273,23 +288,42 @@ static void load_allowlist(void) {
     });
 }
 
-static BOOL allowed(id target, BOOL isClassMsg, NSString* clsName, NSString* selName) {
+// Never run for a guest, whatever the generated table says (gen.py leaves them off it too): lifetime
+// belongs to the handle table, and these leak host addresses or reach host files and Mach ports.
+static BOOL denied_selector(NSString* selName) {
+    static NSSet*         deny;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        deny = [[NSSet alloc] initWithArray:@[@"retain", @"release", @"autorelease", @"retainCount", @"dealloc", @"hash",
+                                                @"description", @"debugDescription", @"newDefaultLibrary",
+                                                @"newSharedTextureHandle"]];
+    });
+    return [deny containsObject:selName];
+}
+
+// The allowlist row that lets the guest send selName to target, as its expected object-argument types
+// (kAllow's objargs), or nil if no row does.
+static NSString* allowed_args(id target, BOOL isClassMsg, NSString* clsName, NSString* selName) {
+    if (denied_selector(selName)) return nil;
+    if (isClassMsg && [clsName isEqualToString:@"NSAutoreleasePool"]) return nil;
     if (isClassMsg) {
-        if (![gClasses containsObject:clsName]) return NO;
-        if ([selName isEqualToString:@"alloc"]) return YES;
-        for (NSString* o in gClassOwners[selName]) {
-            Class c = NSClassFromString(o);
-            if ([o isEqualToString:clsName] || (c && [(Class)target isSubclassOfClass:c])) return YES;
+        if (![gClasses containsObject:clsName]) return nil;
+        if ([selName isEqualToString:@"alloc"]) return @"";
+        for (NSArray* row in gClassOwners[selName]) {
+            NSString* o = row[0];
+            Class     c = NSClassFromString(o);
+            if ([o isEqualToString:clsName] || (c && [(Class)target isSubclassOfClass:c])) return row[1];
         }
-        return NO;
+        return nil;
     }
-    for (NSString* o in gInstanceOwners[selName]) {
+    for (NSArray* row in gInstanceOwners[selName]) {
+        NSString* o = row[0];
         Protocol* p = NSProtocolFromString(o);
-        if (p && [target conformsToProtocol:p]) return YES;
+        if (p && [target conformsToProtocol:p]) return row[1];
         Class c = NSClassFromString(o);
-        if (c && [target isKindOfClass:c]) return YES;
+        if (c && [target isKindOfClass:c]) return row[1];
     }
-    return NO;
+    return nil;
 }
 
 // ---- argument types ---------------------------------------------------------------------------------
@@ -368,12 +402,13 @@ static void h_put(MXContext* ctx, uint64_t k, id obj, BOOL isNil) {
         [e->obj release];
         e->obj = obj;
         e->isNil = isNil;
+        e->uninit = NO;
         return;
     }
     if ((ctx->slotCount + 1) * 10 > ctx->slotCap * 7) h_grow(ctx);
     size_t j = h_slot(k, ctx->slotCap);
     while (ctx->slots[j].key) j = (j + 1) & (ctx->slotCap - 1);
-    ctx->slots[j] = (HSlot){k, [obj retain], isNil};
+    ctx->slots[j] = (HSlot){k, [obj retain], isNil, NO};
     ctx->slotCount++;
 }
 
@@ -535,9 +570,27 @@ static MXMethod* method_for(MXContext* ctx, id target, BOOL isClassMsg, MXName* 
     MXMethod* m = calloc(1, sizeof *m);
     m->key_cls = k;
     m->key_sel = sn->sel;
-    m->allowed = allowed(target, isClassMsg, cn ? cn->name : nil, sn->name);
+    NSString* expect = allowed_args(target, isClassMsg, cn ? cn->name : nil, sn->name);
+    m->allowed = expect != nil;
+    if (expect.length) {
+        NSArray<NSString*>* names = [expect componentsSeparatedByString:@","];
+        for (NSUInteger i = 0; i < names.count && i < kMaxArgs; i++) {
+            NSString* n = names[i];
+            if (!n.length || [n isEqualToString:@"*"]) continue;
+            if ([n hasPrefix:@"NSArray<"] && [n hasSuffix:@">"]) {
+                m->expectClass[i] = [NSArray class];
+                m->elemProto[i] = NSProtocolFromString([n substringWithRange:NSMakeRange(8, n.length - 9)]);
+                if (!m->elemProto[i]) m->expectBad[i] = YES;
+                continue;
+            }
+            if ((m->expectProto[i] = NSProtocolFromString(n))) continue;
+            if ((m->expectClass[i] = NSClassFromString(n))) continue;
+            m->expectBad[i] = YES;
+        }
+    }
     m->owned = returns_owned(sn->name);
     m->isInit = !isClassMsg && [sn->name hasPrefix:@"init"];
+    m->isAlloc = isClassMsg && [sn->name isEqualToString:@"alloc"];
     m->isEndEncoding = !isClassMsg && [sn->name isEqualToString:@"endEncoding"];
     m->returnsEncoder = -1;
     m->constant = m->allowed && constant_getter(target, isClassMsg, sn->name);
@@ -573,6 +626,7 @@ static MXMethod* method_for(MXContext* ctx, id target, BOOL isClassMsg, MXName* 
                 m->atypes[i + 2] = ffi_for(&tp, &m->arena);
                 if (!m->atypes[i + 2] || m->size[i] > kMaxValue) m->useFFI = NO;
             }
+            index_rules(m, target, sn->name);
             const char* rp = ms.methodReturnType;
             ffi_type*   rt = ffi_for(&rp, &m->arena);
             if (!rt) m->useFFI = NO;
@@ -735,6 +789,149 @@ static void bind(MXContext* ctx, uint64_t handle, id obj, BOOL owned) {
     if (owned) [obj release];  // the table's reference replaces the caller's
 }
 
+enum { RULE_NONE, RULE_INDEX, RULE_RANGE, RULE_TG_LENGTH, RULE_ARGBUF_OFFSET, RULE_ARGBUF_ELEMENT };
+
+// Which value arguments are argument-table slots, and their bounds: on Metal encoders, argument tables and
+// indirect commands, an argument whose selector keyword ends in "Index" (atIndex:, atBufferIndex:) is a
+// slot, and a withRange: NSRange covers slots. Metal's per-function limits: 31 buffers (and bytes,
+// threadgroup memory, function tables, addresses), 128 textures, 16 samplers, 8 color attachments.
+// Argument encoders name [[id(n)]] slots of an argument buffer, which can go higher (65,536 here).
+// setThreadgroupMemoryLength's length must be a multiple of 16 within the device's maximum.
+static void index_rules(MXMethod* m, id target, NSString* selName) {
+    static NSArray<Protocol*>* tables;
+    static Protocol*           argEncoder;
+    static dispatch_once_t     once;
+    dispatch_once(&once, ^{
+        NSMutableArray* a = [NSMutableArray array];
+        for (NSString* n in @[@"MTLCommandEncoder", @"MTL4CommandEncoder", @"MTL4ArgumentTable", @"MTLIndirectRenderCommand",
+                              @"MTLIndirectComputeCommand"]) {
+            Protocol* p = NSProtocolFromString(n);
+            if (p) [a addObject:p];
+        }
+        tables = [a copy];
+        argEncoder = NSProtocolFromString(@"MTLArgumentEncoder");
+    });
+    // Fixed-size descriptor arrays (kDescriptorArrays): Metal indexes them without checking.
+    for (size_t d = 0; d < sizeof kDescriptorArrays / sizeof kDescriptorArrays[0]; d++) {
+        Class c = NSClassFromString(@(kDescriptorArrays[d].cls));
+        if (!c || ![target isKindOfClass:c]) continue;
+        uint32_t at = [selName isEqualToString:@"objectAtIndexedSubscript:"] ? 0 : [selName isEqualToString:@"setObject:atIndexedSubscript:"] ? 1 : ~0u;
+        if (at < m->nargs) {
+            m->argRule[at] = RULE_INDEX;
+            m->argLimit[at] = kDescriptorArrays[d].size;
+        }
+        return;
+    }
+    // Function constants: MTLFunctionConstantValues asserts (in release builds too) at index 65,536.
+    Class constants = NSClassFromString(@"MTLFunctionConstantValues");
+    if (constants && [target isKindOfClass:constants]) {
+        if ([selName isEqualToString:@"setConstantValue:type:atIndex:"] && m->nargs == 3) m->argRule[2] = RULE_INDEX;
+        if ([selName isEqualToString:@"setConstantValues:type:withRange:"] && m->nargs == 3) m->argRule[2] = RULE_RANGE;
+        m->argLimit[2] = 65536;
+        return;
+    }
+    // An argument encoder for one of a function's buffer arguments (31 at most): Metal aborts past them.
+    Protocol* function = NSProtocolFromString(@"MTLFunction");
+    if (function && [target conformsToProtocol:function] && [selName hasPrefix:@"newArgumentEncoderWithBufferIndex:"] && m->nargs >= 1) {
+        m->argRule[0] = RULE_INDEX;
+        m->argLimit[0] = 31;
+        return;
+    }
+    BOOL isTable = NO;
+    for (Protocol* p in tables) isTable = isTable || [target conformsToProtocol:p];
+    BOOL isArgEncoder = argEncoder && [target conformsToProtocol:argEncoder];
+    if (!isTable && !isArgEncoder) return;
+    NSArray<NSString*>* kw = [selName componentsSeparatedByString:@":"];
+    NSString*           family = kw[0].lowercaseString;
+    uint32_t            limit = 31;
+    if ([family containsString:@"texture"]) limit = 128;
+    else if ([family containsString:@"sampler"]) limit = 16;
+    else if ([family containsString:@"color"]) limit = 8;
+    if (isArgEncoder) limit = 65536;
+    for (uint32_t i = 0; i < m->nargs && i < kw.count; i++) {
+        const char* t = m->type[i];
+        BOOL integer = t[0] && strchr("cCsSiIlLqQ", t[0]) && t[1] == 0;
+        if (integer && i > 0 && [kw[i].lowercaseString hasSuffix:@"index"]) {
+            m->argRule[i] = RULE_INDEX;
+            m->argLimit[i] = limit;
+        } else if ([kw[i] isEqualToString:@"withRange"] && !strncmp(t, "{_NSRange", 9)) {
+            m->argRule[i] = RULE_RANGE;
+            m->argLimit[i] = limit;
+        }
+    }
+    // Where an argument encoder writes (setArgumentBuffer:): its encoded length, or the arrayElement'th
+    // stride of it, must fit in the buffer, checked once the buffer argument is known (argbuf_error).
+    if (isArgEncoder && [selName isEqualToString:@"setArgumentBuffer:offset:"] && m->nargs == 2) m->argRule[1] = RULE_ARGBUF_OFFSET;
+    if (isArgEncoder && [selName isEqualToString:@"setArgumentBuffer:startOffset:arrayElement:"] && m->nargs == 3) m->argRule[2] = RULE_ARGBUF_ELEMENT;
+    if ([kw[0] isEqualToString:@"setThreadgroupMemoryLength"] && m->nargs > 0 && m->type[0][0] && strchr("iIlLqQ", m->type[0][0])) {
+        m->argRule[0] = RULE_TG_LENGTH;
+        m->argLimit[0] = (uint32_t)MTLCreateSystemDefaultDevice().maxThreadgroupMemoryLength;
+    }
+}
+
+// The refusal for value argument i (the guest's bytes, m->size[i] of them), or nil if it is in bounds.
+static NSString* index_error(const MXMethod* m, uint32_t i, const void* v, NSString* selName) {
+    uint64_t a = 0, b = 0;
+    switch (m->argRule[i]) {
+    case RULE_INDEX:
+        memcpy(&a, v, m->size[i] < 8 ? m->size[i] : 8);
+        if (a >= m->argLimit[i])
+            return [NSString stringWithFormat:@"-%@ argument %u: index %llu is not below %u", selName, i, a, m->argLimit[i]];
+        return nil;
+    case RULE_RANGE:
+        if (m->size[i] < 16) return @"bad range";
+        memcpy(&a, v, 8);
+        memcpy(&b, (const uint8_t*)v + 8, 8);
+        if (a > m->argLimit[i] || b > m->argLimit[i] - a)
+            return [NSString stringWithFormat:@"-%@ argument %u: range {%llu, %llu} goes past %u", selName, i, a, b, m->argLimit[i]];
+        return nil;
+    case RULE_TG_LENGTH:
+        memcpy(&a, v, m->size[i] < 8 ? m->size[i] : 8);
+        if (a % 16 || a > m->argLimit[i])
+            return [NSString stringWithFormat:@"-%@ argument %u: threadgroup memory length %llu is not a multiple of 16 up to %u",
+                                              selName, i, a, m->argLimit[i]];
+        return nil;
+    default:
+        return nil;
+    }
+}
+
+// Whether an argument encoder may write at start (plus element strides) of buf: Metal writes there on the CPU
+// without checking, so the whole encoded struct must lie inside the buffer.
+static NSString* argbuf_error(id target, id buf, uint64_t start, uint64_t element, BOOL hasElement, NSString* selName) {
+    if (!buf || ![buf conformsToProtocol:@protocol(MTLBuffer)])
+        return [NSString stringWithFormat:@"-%@: needs a buffer", selName];
+    id<MTLArgumentEncoder> ae = target;
+    uint64_t length = [(id<MTLBuffer>)buf length], enc = ae.encodedLength, align = ae.alignment ? ae.alignment : 1;
+    uint64_t stride = enc % align ? enc + (align - enc % align) : enc, need = enc;
+    if (hasElement) {
+        if (stride && element >= UINT64_MAX / stride) return [NSString stringWithFormat:@"-%@: element %llu is too far", selName, element];
+        need = (element + 1) * stride;
+    }
+    if (start > length || need > length - start)
+        return [NSString stringWithFormat:@"-%@: %llu bytes at %llu do not fit a %llu-byte buffer", selName, need, start, length];
+    return nil;
+}
+
+// Whether o may be passed where m's argument i is declared (nil always may: Metal takes nil there).
+static BOOL arg_type_ok(const MXMethod* m, uint32_t i, id o) {
+    if (!o) return YES;
+    if (m->expectBad[i]) return NO;
+    if (m->expectProto[i]) return [o conformsToProtocol:m->expectProto[i]];
+    if (m->expectClass[i] && ![o isKindOfClass:m->expectClass[i]]) return NO;
+    if (m->elemProto[i])  // Metal sends its own messages to each element, so each must be what it expects
+        for (id x in (NSArray*)o)
+            if (![x conformsToProtocol:m->elemProto[i]]) return NO;
+    return YES;
+}
+
+static NSString* expected_name(const MXMethod* m, uint32_t i) {
+    if (m->elemProto[i]) return [NSString stringWithFormat:@"an NSArray of %@", NSStringFromProtocol(m->elemProto[i])];
+    if (m->expectProto[i]) return NSStringFromProtocol(m->expectProto[i]);
+    if (m->expectClass[i]) return NSStringFromClass(m->expectClass[i]);
+    return @"(a type this Mac does not have)";
+}
+
 static int32_t fail(NSMutableData* out, NSString* msg) {
     [out setLength:0];
     const char* s = msg.UTF8String;
@@ -852,6 +1049,7 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
     const BOOL isClassMsg = (flags & MTLCPP_MSG_CLASS) != 0;
     MXName*    cn = isClassMsg ? name_at(ctx, clsId) : NULL;
     id         target = nil;
+    BOOL       recvUninit = NO;
     if (isClassMsg) {
         if (!cn || !cn->cls) return fail(reply, [NSString stringWithFormat:@"no class %@", cn ? cn->name : @"(undefined)"]);
         target = (id)cn->cls;
@@ -864,6 +1062,7 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
             return 0;
         }
         target = e->obj;
+        recvUninit = e->uninit;
     }
     if (!sn->sel)
         return fail(reply, [NSString stringWithFormat:@"%c[%@ %@] is not allowed", isClassMsg ? '+' : '-',
@@ -872,6 +1071,11 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
     if (!m->allowed)
         return fail(reply, [NSString stringWithFormat:@"%c[%@ %@] is not allowed", isClassMsg ? '+' : '-',
                                                       isClassMsg ? cn->name : NSStringFromClass([target class]), sn->name]);
+    // +alloc gives an object that only an init* message may touch, once; init on anything else is undefined
+    // behaviour in Cocoa and, with manual reference counting, a use-after-free.
+    if (!isClassMsg && recvUninit != m->isInit)
+        return fail(reply, [NSString stringWithFormat:@"-%@ on an %@ object is not allowed", sn->name,
+                                                      recvUninit ? @"uninitialized" : @"initialized"]);
     if (!m->ms) return fail(reply, [NSString stringWithFormat:@"%@ does not respond to %@", [target class], sn->name]);
     if (m->nargs != nargs)
         return fail(reply, [NSString stringWithFormat:@"-%@ takes %u arguments, guest sent %u", sn->name, m->nargs, nargs]);
@@ -939,13 +1143,20 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
             memcpy(&h, args[i].bytes, 8);
             HSlot* e = h ? h_find(ctx, h) : NULL;
             if (h && !e) FAIL_ARG([NSString stringWithFormat:@"-%@ argument %u: no object for handle %llu", sn->name, i, h]);
+            if (e && e->uninit) FAIL_ARG([NSString stringWithFormat:@"-%@ argument %u: the object is not initialized", sn->name, i]);
             id o = e ? e->obj : nil;  // nil for a handle whose object came back nil
+            if (!arg_type_ok(m, i, o))
+                FAIL_ARG([NSString stringWithFormat:@"-%@ argument %u: argument type %@ is not %@", sn->name, i,
+                                                    NSStringFromClass([o class]), expected_name(m, i)]);
             memcpy(store[i], &o, sizeof o);
             break;
         }
         case MTLCPP_ARG_SELECTOR: {
             NSString* s = [[[NSString alloc] initWithBytes:args[i].bytes length:args[i].len encoding:NSUTF8StringEncoding] autorelease];
-            SEL       v = s ? NSSelectorFromString(s) : NULL;
+            // Naming a selector registers it with the runtime: only ones metal-cpp sends are accepted.
+            if (!s || ![gSelectors containsObject:s] || denied_selector(s))
+                FAIL_ARG([NSString stringWithFormat:@"-%@ argument %u: selector %@ is not one metal-cpp sends", sn->name, i, s ?: @"(bad UTF-8)"]);
+            SEL       v = NSSelectorFromString(s);
             memcpy(store[i], &v, sizeof v);
             break;
         }
@@ -960,6 +1171,20 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
                                                               (unsigned long)m->size[i], args[i].len]);
             if (m->size[i] <= kMaxValue) memcpy(store[i], args[i].bytes, m->size[i]);
             else argp[i] = (void*)args[i].bytes;  // NSInvocation path only
+            if (m->argRule[i] == RULE_ARGBUF_OFFSET || m->argRule[i] == RULE_ARGBUF_ELEMENT) {
+                id       buf = nil;  // argument 0, decoded already (NULL leaves it nil)
+                uint64_t start = 0, element = 0;
+                memcpy(&buf, store[0], sizeof buf);
+                BOOL hasElement = m->argRule[i] == RULE_ARGBUF_ELEMENT;
+                if (hasElement && (args[1].kind != MTLCPP_ARG_VALUE || args[1].len != 8)) FAIL_ARG(@"bad startOffset");
+                memcpy(&start, hasElement ? args[1].bytes : args[i].bytes, 8);
+                if (hasElement) memcpy(&element, args[i].bytes, 8);
+                NSString* e = argbuf_error(target, buf, start, element, hasElement, sn->name);
+                if (e) FAIL_ARG(e);
+            } else if (m->argRule[i]) {
+                NSString* e = index_error(m, i, args[i].bytes, sn->name);
+                if (e) FAIL_ARG(e);
+            }
             break;
         case MTLCPP_ARG_OUTOBJ: {
             id* p = &outObjs[i];
@@ -990,6 +1215,10 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
                 memcpy(&h, args[i].bytes + 8 * j, 8);
                 HSlot* e = h ? h_find(ctx, h) : NULL;
                 if (h && !e) FAIL_ARG([NSString stringWithFormat:@"-%@ argument %u: no object for handle %llu", sn->name, i, h]);
+                if (e && e->uninit) FAIL_ARG([NSString stringWithFormat:@"-%@ argument %u: an object is not initialized", sn->name, i]);
+                if (e && !arg_type_ok(m, i, e->obj))
+                    FAIL_ARG([NSString stringWithFormat:@"-%@ argument %u element %u: argument type %@ is not %@", sn->name, i, j,
+                                                        NSStringFromClass([e->obj class]), expected_name(m, i)]);
                 objArrays[i][j] = e ? e->obj : nil;
             }
             memcpy(store[i], &objArrays[i], sizeof(void*));
@@ -1095,6 +1324,10 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
         if (result && m->returnsEncoder < 0) m->returnsEncoder = [result conformsToProtocol:@protocol(MTLCommandEncoder)] ? 1 : 0;
         if (result && m->returnsEncoder == 1) [ctx->openEncoders addObject:result];
         bind(ctx, retHandle, result, m->owned);
+        if (m->isAlloc && result && retHandle) {
+            HSlot* s = h_find(ctx, retHandle);
+            if (s) s->uninit = YES;
+        }
         kind = MTLCPP_RET_OBJECT | (m->constant && !result ? MTLCPP_RET_CONSTANT : 0);
         uint32_t present = result ? 1 : 0;
         if (want) put_bytes(reply, &present, 4);

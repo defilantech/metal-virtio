@@ -25,13 +25,14 @@ spec:
         - operator: Exists
       containers:
         - name: generic-device-plugin
-          image: docker.io/squat/generic-device-plugin:latest
+          # Pinned by digest (":latest" on 2026-10-26): this pod is privileged and sees /dev.
+          image: docker.io/squat/generic-device-plugin@sha256:8dc84958301f054bf72d9753a7a2c9af3d6642a9844b34d1171b3f2cdb4a15f6
           args:
             - --device
             - |
               name: metal-gpu
               groups:
-                - count: 1
+                - count: 1  # one mtlv tenant per device; 2 needs --gpu-allow-shared-mtlv, without isolation
                   paths:
                     - path: /dev/dri/renderD128
           securityContext:

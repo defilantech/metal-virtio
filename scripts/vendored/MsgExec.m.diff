@@ -1,0 +1,4 @@
+24c24
+< #include "../../../poc/mtlcpp/runtime/mtlcpp_wire.h"
+---
+> #include "mtlcpp_wire.h"  // vendored from metal-virtio poc/mtlcpp/runtime

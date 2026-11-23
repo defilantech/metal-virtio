@@ -32,7 +32,7 @@ let package = Package(
             ]
         ),
         // Host-only tests of the device's rules, on this Mac's own Metal device (no VM).
-        .testTarget(name: "mvgpu-hostTests", dependencies: ["mvgpu-host"])
+        .testTarget(name: "mvgpu-hostTests", dependencies: ["mvgpu-host", "MsgExec"])
     ],
     swiftLanguageModes: [.v5]
 )

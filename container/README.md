@@ -1,7 +1,7 @@
 # apple/container with `--gpus`
 
 The metal-virtio device running inside apple/container instead of the standalone VZ host in
-`host/`. Two patches against apple/container **1.7.1** (`a15b4609`, which pins containerization
+`host/`. Three patches against apple/container **1.7.1** (`a15b4609`, which pins containerization
 **0.54.0**). Prototype.
 
 ## What the patches do
@@ -29,6 +29,20 @@ The metal-virtio device running inside apple/container instead of the standalone
   sandbox. The Makefile stages, signs and archives it next to `container-runtime-linux`, where the
   device looks for it. The `mtlv` path still runs in the runtime helper.
 
+`0003` brings in the 2026-11-22 security hardening of `host/` (see [../SECURITY.md](../SECURITY.md)):
+
+- The device and executor files as in `host/`, plus `Limits.swift`: ownership by id and generation,
+  every guest value checked before Metal and before arithmetic, limits per VM, a command queue per
+  context, executors ended on destroy and reset, the executor's private directory and narrower
+  sandbox, and the allowlist without lifetime or introspection selectors, with object arguments
+  checked against their declared class or protocol. `scripts/check-vendored.sh <fork>` checks the
+  copies file for file (the only accepted differences are in `scripts/vendored/`).
+- One mtlv tenant per VM by default. `--gpu-allow-shared-mtlv` (`container run/create`, `container
+  machine create`) or `container machine set gpu-shared-mtlv=true` shares it; shared mtlv tenants
+  are not isolated from each other. Stored as `ContainerConfiguration.gpuSharedMtlv` and
+  `MachineConfig.gpuSharedMtlv` (both decode to `false` when absent).
+- The runtime helper raises its open-file limit for the blob and executor caps.
+
 The guest needs a kernel with `CONFIG_DRM_VIRTIO_GPU`; container's default kernel (Kata's) doesn't
 have it. See [../kernel](../kernel).
 
@@ -52,7 +66,11 @@ and the runtime helper logs no `gpu:` lines. Check with
 stop the stock one (`launchctl bootout gui/$(id -u)/<label>` for each `com.apple.container.*`
 label in `launchctl list`) and start again.
 
-Use a release build: the Metal executor runs in the runtime helper. Device log lines appear in
+Use a release build: the `mtlv` path runs in the runtime helper (the metal-cpp path runs in one
+sandboxed `mvgpu-exec` per guest context). The device takes one mtlv tenant per VM; add
+`--gpu-allow-shared-mtlv` to share it, knowing shared mtlv tenants are not isolated from each other.
+For any GPU machine whose guest you do not trust, and always for one that joins a cluster, use
+`--home-mount none` (see [../k8s/README.md](../k8s/README.md)). Device log lines appear in
 `bin/container system logs` as `gpu: ...` (device created, `DRIVER_OK`, per-VM stats on stop).
 
 llama.cpp in a container, with the image from [../k8s/image](../k8s/image):

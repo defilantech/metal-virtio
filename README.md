@@ -51,13 +51,19 @@ headers (2,566 class and selector pairs). On the M6:
   argument tables and residency sets, libraries from files) are identical to native.
 - A llama.cpp-shaped loop of 100 dispatches per command buffer: 298 µs vs 234 µs for `mtlv` and
   170 µs native.
-- The host runs only what metal-cpp declares, with every argument checked against the method's
-  real type; nothing that reaches host files, processes or Mach ports. `tests/escape.cpp` covers
-  the attacks found so far.
-- Each guest context's Metal work runs in its own process (`mvgpu-exec`) under a deny-by-default
-  sandbox. A guest that trips a fatal Metal assertion takes down only its own executor, and a
-  forged GPU address cannot reach another guest's memory (it can when executors share a process:
-  `tests/forge.cpp`). It costs about 15 µs per round trip and 38 ms when a guest process starts.
+- The host runs only what metal-cpp declares, each argument checked against the method's real type,
+  and every index, offset or range either checked (against Metal's limits or the table's real size) or left to the GPU;
+  methods with ones nobody checks, raw resource IDs, and anything that reaches host files, processes
+  or Mach ports are off the list. `tests/escape.cpp` and the host tests try the attacks found so far.
+- On the metal-cpp path, each guest context's Metal work runs in its own process (`mvgpu-exec`)
+  under a deny-by-default sandbox with a private directory. A guest that trips a fatal Metal
+  assertion takes down only its own executor, and a forged GPU address cannot reach another guest's
+  memory (it can when executors share a process: `tests/forge.cpp`). It costs about 15 µs per round
+  trip and 38 ms when a guest process starts.
+- The `mtlv` path, which llama.cpp uses, still runs in the device's own process, where every mtlv
+  context shares one GPU address space. So the device takes one mtlv tenant at a time unless the
+  operator opts in to sharing, and shared mtlv tenants are not isolated from each other. See
+  [SECURITY.md](SECURITY.md).
 
 Details: [docs/poc-results.md](docs/poc-results.md). Earlier device-level spike (driver binding,
 zero-copy, window size, round-trip cost): [docs/spike-results.md](docs/spike-results.md).

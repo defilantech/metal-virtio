@@ -5,25 +5,26 @@
 #   - the MLX source with poc/mlx/mlx-linux.patch applied
 #   - deps: the fmt, json and gguflib sources MLX fetches (build-mac/_deps/*-src)
 #   - jit: the generated JIT kernel sources (build-mac/mlx/backend/metal/jit)
-#   - mlx.metallib, which goes next to the binary at run time (/mnt/spike/vm/mlx/run)
+#   - mlx.metallib, which goes next to the binary at run time (/mnt/work/mlx/run; vm/work/mlx/run on the Mac)
 #   build-guest.sh <mlx source> <deps dir> <jit dir> <build dir>
 #   build-guest.sh link        relinks the check program against the current runtime (the runtime
 #                              is linked in statically, so a runtime or wire change needs this)
 set -euo pipefail
 
-MTLCPP=/mnt/spike/poc/mtlcpp
-RUN=/mnt/spike/vm/mlx/run
+MTLCPP=/mnt/spike/poc/mtlcpp     # sources, read-only
+LIBCXX=/mnt/work/mtlcpp-libcxx    # the runtime built for libc++ (the guest's output share)
+RUN=/mnt/work/mlx/run
 
 link_check() {
     local src=$1 out=$2 here
     here=$(cd "$(dirname "$0")" && pwd)
     # libc++, as MLX is built on macOS (it relies on libc++ behaviour libstdc++ lacks).
-    make -s -C "$MTLCPP" OUT=out-libcxx STDLIB=-stdlib=libc++ out-libcxx/libmtlcpp.a
+    make -s -C "$MTLCPP" OUT=$LIBCXX STDLIB=-stdlib=libc++ $LIBCXX/libmtlcpp.a
     clang++ -std=c++20 -stdlib=libc++ -O2 -fblocks -DMLX_METAL_CPP_27 -I"$MTLCPP/include" -I"$src" -I"$out" -I"$MTLCPP/metal-cpp" \
-        "$here/mlx_check.cpp" "$out/libmlx.a" "$MTLCPP/out-libcxx/libmtlcpp.a" \
+        "$here/mlx_check.cpp" "$out/libmlx.a" "$LIBCXX/libmtlcpp.a" \
         -lBlocksRuntime -lopenblas -llapacke -llapack -ldl -lpthread -o "$out/mlx_check"
     clang++ -std=c++20 -stdlib=libc++ -O2 -fblocks -DMLX_METAL_CPP_27 -I"$MTLCPP/include" -I"$src" -I"$out" -I"$MTLCPP/metal-cpp" \
-        "$here/mlx_llm.cpp" "$out/libmlx.a" "$MTLCPP/out-libcxx/libmtlcpp.a" \
+        "$here/mlx_llm.cpp" "$out/libmlx.a" "$LIBCXX/libmtlcpp.a" \
         -lBlocksRuntime -lopenblas -llapacke -llapack -ldl -lpthread -o "$out/mlx_llm"
     mkdir -p "$RUN"
     cp "$out/mlx_check" "$RUN/mlx_check-guest"
@@ -40,13 +41,13 @@ main() {
         return
     fi
     local src=${1:?mlx source} deps=${2:?deps dir} jit=${3:?jit dir} out=${4:?build dir}
-    make -s -C "$MTLCPP" OUT=out-libcxx STDLIB=-stdlib=libc++ out-libcxx/libmtlcpp.a
+    make -s -C "$MTLCPP" OUT=$LIBCXX STDLIB=-stdlib=libc++ $LIBCXX/libmtlcpp.a
     cmake -S "$src" -B "$out" -G "Unix Makefiles" -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
         -DMLX_METAL_LINUX=ON -DMLX_BUILD_METAL=ON -DMLX_METAL_JIT=ON -DMLX_BUILD_TESTS=OFF -DMLX_BUILD_EXAMPLES=OFF \
         -DMLX_BUILD_BENCHMARKS=OFF -DMLX_BUILD_PYTHON_BINDINGS=OFF -DBUILD_SHARED_LIBS=OFF \
         -DMLX_METAL_VERSION=410 -DMACOS_SDK_VERSION=27.0 -DCMAKE_OSX_DEPLOYMENT_TARGET=27.0 \
-        -DMETAL_LIB="$MTLCPP/out-libcxx/libmtlcpp.a" -DFOUNDATION_LIB=BlocksRuntime -DQUARTZ_LIB=dl \
+        -DMETAL_LIB="$LIBCXX/libmtlcpp.a" -DFOUNDATION_LIB=BlocksRuntime -DQUARTZ_LIB=dl \
         -DFETCHCONTENT_SOURCE_DIR_METAL_CPP="$MTLCPP/metal-cpp" -DFETCHCONTENT_SOURCE_DIR_FMT="$deps/fmt-src" \
         -DFETCHCONTENT_SOURCE_DIR_JSON="$deps/json-src" -DFETCHCONTENT_SOURCE_DIR_GGUFLIB="$deps/gguflib-src" \
         -DMLX_JIT_SOURCE_DIR="$jit" -DCMAKE_CXX_FLAGS="-stdlib=libc++ -fblocks -DMLX_METAL_CPP_27 -I$MTLCPP/include" \

@@ -1,0 +1,13 @@
+1795415647 old system stop exit=0
+1795415649 hardened system start exit=0
+1795415649 apiserver: ~/container-metal-gpu/container-hardened/bin/container-apiserver
+1795415650 dev/dri exit=0 [0/6] [0s] [1/6] Fetching image [0s] [2/6] Unpacking image [0s] [2/6] Unpacking image for platform linux/arm64 [0s] [3/6] Fetching kernel [0s] [4/6] Fetching init image [0s] [5/6] Unpacking init image
+1795415963 tbo container exit=0
+1795415963 tbo container: passed=   19267 failed=0 native_passed=   19267 name_diff=0 summary=  19266/19266 tests passed
+1795415980 greedy container Qwen3-0.6B-Q8_0 64 tokens vs native: identical (     417 bytes)
+1795416002 greedy container Qwen3-8B-Q4_K_M 64 tokens vs native: identical (     380 bytes)
+1795416047 two mtlv processes, default: [0/6] [0s] [1/6] Fetching image [0s] [2/6] Unpacking image [0s] [3/6] Fetching kernel [0s] [4/6] Fetching init image [0s] [5/6] Unpacking init image [0s] [6/6] Starting container [0s] [6/6] Starting container [0s] second-exit=1 first-exit=0  second: ggml_metal_library_init_from_source: error compiling source ggml_metal_library_compile_all: failed to build 'fa_aux' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it) ggml_metal_library_compile_all: failed to build 'fa_f1
+1795416078 two mtlv processes, --gpu-allow-shared-mtlv: [0/6] [0s] [1/6] Fetching image [0s] [2/6] Unpacking image [0s] [3/6] Fetching kernel [0s] [4/6] Fetching init image [0s] [5/6] Unpacking init image [0s] [6/6] Starting container [0s] [6/6] Starting container [0s] second-exit=0 first-exit=0  second: | qwen3 0.6B Q8_0                | 604.15 MiB |   596.05 M | MTL        |  -1 |            pp64 |       1830.38 ± 0.00 | | qwen3 0.6B Q8_0                | 604.15 MiB |   596.05 M | MTL        |  -1 |            tg16 |         57.37 ± 0.00 | 
+1795416079 gpu log lines: 49 mtlv refusals: 83
+1795416079 hardened system stop exit=0
+1795416079 step2 done

@@ -209,7 +209,9 @@ residency sets, shared events, counter sampling and the ANE, none of which mtlv 
   contention; the host log shows a second context in the same VM). Alone, the 8B pod generates at
   90 t/s even when limited to 1 CPU and 3Gi: weights live in host memory outside the guest, so an
   inference pod needs little guest CPU or RAM. The first attempt failed on CPU/memory requests, not
-  the GPU.
+  the GPU. Since the 2026-11-22 hardening this needs the opt-in (`--gpu-allow-shared-mtlv`): both
+  pods use the `mtlv` path, whose contexts in one VM share one GPU address space and are not
+  isolated from each other, so by default the device refuses a second mtlv tenant.
 
 ### Context limits (Qwen3.8-27B, `llama-server --parallel 1` in a container, 8 GiB window)
 
@@ -402,12 +404,34 @@ Raw data: [results/2026-11-13-m6/memtest/](results/2026-11-13-m6/memtest/), one 
 (`meta.txt`, checker logs, host monitor, host log, first oops). Earlier narrative:
 [guest-memory-corruption.txt](results/2026-11-13-m6/guest-memory-corruption.txt).
 
+## After the security hardening (M6, 2026-11-22)
+
+Every workload above, rerun on the M6 with the hardened host (default limits, one mtlv tenant per
+device) and with apple/container built from the three patches. llama.cpp 1.0.0, Debian 13 guest with
+4 KiB pages, 8 GiB window. Native references regenerated on the M6 and kept out of the guest's
+writable share. Raw outputs and the scripts that ran:
+[results/2026-11-22-hardening](results/2026-11-22-hardening).
+
+- **Standalone VM.** `check.sh 2` passes: ABI 236 of 236, the escape test all refused, a forged GPU
+  address out of reach, every conformance program identical to native twice, crash isolation, MLX
+  and SmolLM2-360M identical. `test-backend-ops -b MTL0` 19,266 of 19,266 with the same passing names
+  as native; `llama-simple` byte-identical for Qwen3-0.6B and Qwen3-8B; `poc/mlx/repeat.sh 100` 100 of
+  100, twice.
+- **Throughput** (`scripts/bench-interleaved.sh`, VM as a share of native): Qwen3-8B pp512 100.3%,
+  tg128 98.7%; Gemma 3 12B pp512 98.8%, tg128 100.9%. Within noise of the 2026-11-14 run.
+- **In a `--gpus` container.** `test-backend-ops` and `llama-simple` identical to native. A second
+  mtlv process in the same VM is refused by default; with `--gpu-allow-shared-mtlv` both run.
+- **Found on the way:** the escape test reported a refused `init` as run. The guest runtime pipelines
+  `init`, so its refusal showed on the next call. The test now reads it there and checks the receiver
+  is unchanged afterwards, and a host built without the `init` check makes it fail.
+
 ## Not done yet
 
 - An executor process for the `mtlv` path (the metal-cpp path has one per guest context, with blobs
-  granted only to the context that made them); pause/resume. On the `mtlv` path the host still
-  acknowledges `CTX_ATTACH_RESOURCE`/`CTX_DETACH_RESOURCE` without enforcing them, so a process can
-  name another context's resource ID in the same VM (two pods sharing a node VM's device).
+  granted only to the context that made them); pause/resume. Since 2026-11-22 the `mtlv` path checks
+  that a command buffer names only its own context's buffers, but its contexts still share the
+  device's GPU address space, so the device takes one mtlv tenant at a time unless the operator opts
+  in.
 - Report the guest memory corruption under host swap to Apple (it also happens with no custom device; above).
 - TensorFold in a container (needs ICBs, residency sets, events, counters forwarded, or a TensorFold
   backend over mtlv).

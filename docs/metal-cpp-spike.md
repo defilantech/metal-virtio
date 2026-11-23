@@ -353,11 +353,14 @@ What changed, for the metal-cpp path (the `mtlv` path stays in-process for now):
    `newBufferWithBytesNoCopy`. The reply, event and setup blobs `mvgpu-host` writes into are now
    checked the same way. Before, a guest could name another context's blob for any of them.
 4. **Sandboxed.** Before touching Metal the executor enters a sandbox profile: no network, no
-   starting processes, no reading under `/Users` or `/Volumes` (except its own directory), no
-   writing outside the per-user temporary and cache directories, where Metal keeps its shader
-   cache. It checks itself and reports to `mvgpu-host`: in the `check.sh` run, all 16 executors
-   reported reading the home directory, writing outside the temp dirs, network, and starting
-   processes denied. One finding: CoreFoundation builds the main bundle on first use by reading
+   starting processes, no reading under `/Users` or `/Volumes` (except its own directory), no view
+   of other processes, and only a private directory to write (`mvgpu-host` makes one per executor,
+   mode 0700, and passes it as `TMPDIR` and `HOME`; the user-wide cache and temp directories are
+   closed, so the executor runs without Metal's on-disk shader cache). It leads its own process group.
+   It checks itself and reports to `mvgpu-host`, which sends it no guest work until that report
+   arrives with every check denied, and ends it otherwise. (The first `check.sh`
+   run, before the private directory, had all 16 executors report reading the home directory,
+   writing outside the temp dirs, network, and starting processes denied.) One finding: CoreFoundation builds the main bundle on first use by reading
    the executable's path and its parents, and IOSurface (under Metal) crashes on the NULL it gets
    in the sandbox, so the executor creates the main bundle before entering it.
 5. **Crash isolation.** `tests/crash.cpp` commits a command buffer with an encoder still open,
@@ -402,9 +405,15 @@ macOS ships for the paravirtualized GPU process that serves macOS guests
 - looking up the shader compiler service and `gpumemd` (`com.apple.MTLCompilerService`,
   `com.apple.gpumemd.source`), and reading global preferences;
 - reading the executable's own directory (Metal's IOSurface setup reads the main bundle);
-- reading and writing the per-user cache and temporary directories, and issuing the compiler
-  service a sandbox extension for them, so it can write the shader cache there (without that,
-  Metal logs `sandbox_extension_issue_file failed` and compiles without the cache).
+- reading and writing its private directory, and nothing else (2026-11-22: the profile used to allow
+  the per-user cache and temporary directories, which every app of the user shares, including
+  Metal's own shader cache; Metal compiles and runs without that cache, logging
+  `sandbox_extension_issue_file failed` once);
+- no information about other processes: `process-info` on other processes, process listing and the
+  `kern.proc` sysctls are denied (`system.sb` allows them). The profile still lets a process read
+  others of its own process group, so each executor leads a group of its own (2026-11-22: they used
+  to share the device's, which left the device's arguments and every sibling executor readable). The
+  self-check reads the device process's arguments and path, which it would otherwise reach.
 
 Everything else is denied. The self-check has a fifth probe that only deny-by-default stops,
 looking up an unrelated Mach service (the pasteboard); all 22 executors in the check reported all
@@ -588,9 +597,10 @@ What this does not cover yet:
 - The Metal API itself (shader compiler, driver) remains the attack surface, as for WebGPU. The
   executor that faces it runs in its own process per guest context, under a deny-by-default
   sandbox that leaves it Metal's two IOKit user clients, the shader compiler service and `gpumemd`,
-  its own directory, and the per-user cache and temporary directories. A guest still reaches the
-  compiler service and the GPU driver through Metal.
-- The `mtlv` path's executor still runs in `mvgpu-host`.
+  its own directory and its private directory. A guest still reaches the compiler service and the
+  GPU driver through Metal.
+- The `mtlv` path's executor still runs in `mvgpu-host`, so the device takes one mtlv tenant at a
+  time unless the operator opts in (see [../SECURITY.md](../SECURITY.md)).
 
 ## Next
 

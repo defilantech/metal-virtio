@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 REPO=https://github.com/apple/metal-cpp.git
-COMMIT=8cdde68  # metal-cpp for macOS 27.0.1 / iOS 27.0.1
+COMMIT=8cdde68ae36a636c84cbb48ebcbc8f3b60251ea0  # metal-cpp for macOS 27.0.1 / iOS 27.0.1
 if [ ! -d metal-cpp/.git ]; then git clone -q "$REPO" metal-cpp; fi
 git -C metal-cpp fetch -q origin
 git -C metal-cpp checkout -q "$COMMIT"

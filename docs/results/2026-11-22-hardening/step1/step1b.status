@@ -1,0 +1,5 @@
+1795414628 start: System-wide memory free percentage: 83% swap: total = 2048.00M  used = 918.50M  free = 1129.50M  (encrypted)
+1795414650 booted: 6.12.117+deb13-arm64 4096 
+1795414708 check-exit=0 FAIL
+1795415421 repeat: 100 of 100 identical to native, 0 not
+1795415423 step1b done: System-wide memory free percentage: 84% swap: total = 2048.00M  used = 918.50M  free = 1129.50M  (encrypted)

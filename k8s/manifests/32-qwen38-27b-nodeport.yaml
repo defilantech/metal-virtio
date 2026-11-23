@@ -1,4 +1,6 @@
 # Reach the 27B service from the Mac (the node VM's address on container's vmnet) for load tests.
+# A NodePort opens llama-server, which has no authentication, on every node of the cluster: apply it
+# for a test and delete it after (kubectl delete -f this file).
 apiVersion: v1
 kind: Service
 metadata:

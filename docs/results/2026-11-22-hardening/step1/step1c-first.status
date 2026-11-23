@@ -1,0 +1,6 @@
+1795415435 booted (hardened host)
+1795415490 check-exit=0 PASS
+1795415495 hardened VM down
+1795415503 booted (mutated host)
+1795415504 mutation escape: -[NSString init] on a live string (seen at the next wait) refused / FAIL: the host ran a message it should have refused
+1795415506 step1c done

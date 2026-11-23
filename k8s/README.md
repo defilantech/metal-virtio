@@ -24,16 +24,19 @@ resource (and becomes the toleration key), and `spec.image` swaps in the mtlv bu
 ```sh
 # kernel with GPU + Kubernetes netfilter options: see ../kernel
 container build -t llmkube-mac-node:dev k8s/node
-container machine create --gpus all --kernel /path/to/vmlinux-arm64-gpu-k8s \
+# --home-mount none: the default (rw) mounts your whole home into the VM, where anything privileged
+# on the node could read ~/.ssh or edit ~/.zshrc. Files go in over `machine run -i` instead.
+container machine create --gpus all --home-mount none --kernel /path/to/vmlinux-arm64-gpu-k8s \
   --cpus 8 --memory 16G --name macnode llmkube-mac-node:dev
-container machine run -n macnode -- sudo /path/to/metal-virtio/k8s/node/setup-microk8s.sh
+container machine run -i -n macnode -- sh -c 'cat > /tmp/setup-microk8s.sh' < k8s/node/setup-microk8s.sh
+container machine run -n macnode -- sudo sh /tmp/setup-microk8s.sh
 
 k8s/image/build.sh llmkube-llama-mtlv:dev
 container image save --platform linux/arm64 -o k8s/out/llmkube-llama-mtlv-dev.tar llmkube-llama-mtlv:dev
 
 # hostpath-storage gives the chart the default StorageClass it requires
 container machine run -n macnode -- sudo /snap/bin/microk8s enable hostpath-storage
-container machine run -n macnode -- sudo /snap/bin/microk8s ctr image import /path/to/k8s/out/llmkube-llama-mtlv-dev.tar
+container machine run -i -n macnode -- sudo /snap/bin/microk8s ctr image import - < k8s/out/llmkube-llama-mtlv-dev.tar
 container machine run -n macnode -- sudo /snap/bin/microk8s helm3 install llmkube /path/to/llmkube/charts/llmkube \
   -n llmkube-system --create-namespace --wait
 container machine run -n macnode -- sudo /snap/bin/microk8s kubectl apply -f /path/to/k8s/manifests
@@ -68,8 +71,11 @@ Full tables in [docs/poc-results.md](../docs/poc-results.md#overnight-run-2026-1
   `llama-server` are indistinguishable (44.4 vs 44.1 aggregate t/s at 4 concurrent) and return the
   same greedy output.
 - `test-backend-ops` in a `--gpus` container: identical to native (19,206 OK, 0 failed).
-- Two pods can share one node's device (device plugin `count: 2`); an inference pod needs little guest
-  CPU or RAM because weights live in host memory outside the guest.
+- Two pods can share one node's device (device plugin `count: 2`), but only with
+  `--gpu-allow-shared-mtlv` on the machine, and they are then not isolated from each other: both use
+  the `mtlv` path, whose contexts share one GPU address space. The default is one mtlv tenant per
+  device (`count: 1`). An inference pod needs little guest CPU or RAM because weights live in host
+  memory outside the guest.
 - Context up to 98304 fits the 8 GiB window for the 27B; 131072 fails cleanly at startup.
 
 Operational notes:

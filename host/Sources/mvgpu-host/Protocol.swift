@@ -154,7 +154,78 @@ struct CtrlHeader {
     }
 }
 
-func log(_ s: String) {
+/// A log line as it may be written: control characters (terminal escapes, newlines) escaped, and cut at
+/// 1,000 characters. Guest-controlled text reaches the log (context names, compiler output that echoes
+/// guest source, executor messages).
+func safeLogText(_ s: String) -> String {
+    var out = ""
+    var n = 0
+    for u in s.unicodeScalars {
+        if n == 1000 {
+            return out + "... (\(s.unicodeScalars.count - n) more)"
+        }
+        switch u {
+        case "\n": out += "\\n"
+        case "\r": out += "\\r"
+        case "\t": out += "\\t"
+        default:
+            if u.value < 0x20 || (0x7f...0x9f).contains(u.value) {
+                out += "\\u{" + String(u.value, radix: 16) + "}"
+            } else {
+                out.unicodeScalars.append(u)
+            }
+        }
+        n += 1
+    }
+    return out
+}
+
+/// At most `perSecond` lines a second; a line in a new second reports how many the last one dropped.
+final class LogLimiter {
+    let perSecond: Int
+    private let lock = NSLock()
+    private var second: Int = .min
+    private var count = 0
+    private var dropped = 0
+
+    init(perSecond: Int) { self.perSecond = perSecond }
+
+    func admit(at now: TimeInterval) -> (admit: Bool, suppressedBefore: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        let s = Int(now.rounded(.down))
+        var before = 0
+        if s != second {
+            second = s
+            count = 0
+            before = dropped
+            dropped = 0
+        }
+        guard count < perSecond else {
+            dropped += 1
+            return (false, 0)
+        }
+        count += 1
+        return (true, before)
+    }
+}
+
+let logLimiter = LogLimiter(perSecond: 200)
+
+/// The line to write for `s`, or nil if the log is over its rate.
+func admitLogLine(_ s: String) -> String? {
+    let (ok, dropped) = logLimiter.admit(at: Date().timeIntervalSince1970)
+    guard ok else { return nil }
     let ts = String(format: "%.3f", Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 1000))
-    FileHandle.standardError.write(Data("[\(ts)] \(s)\n".utf8))
+    let note = dropped > 0 ? " [\(dropped) earlier lines dropped: over 200 a second]" : ""
+    return "[\(ts)] \(safeLogText(s))\(note)"
+}
+
+/// Where log lines go instead of standard error (tests).
+nonisolated(unsafe) var logSink: ((String) -> Void)?
+
+func log(_ s: String) {
+    guard let line = admitLogLine(s) else { return }
+    if let sink = logSink { return sink(line) }
+    FileHandle.standardError.write(Data((line + "\n").utf8))
 }

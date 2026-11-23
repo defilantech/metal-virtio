@@ -1,0 +1,5 @@
+test-backend-ops -b MTL0, llama.cpp 1.0.0 (b1b770d). ANSI colour stripped before matching ": OK$".
+
+native (M6 host): OK 19267, FAIL 0, not supported 8143; 19266/19266 tests passed; 3/3 backends passed; passing names differing from native: 0
+guest (standalone VM): OK 19267, FAIL 0, not supported 8143; 19266/19266 tests passed; 2/2 backends passed; passing names differing from native: 0
+container (--gpus, apple/container + 0001-0003): OK 19267, FAIL 0, not supported 8143; 19266/19266 tests passed; 2/2 backends passed; passing names differing from native: 0

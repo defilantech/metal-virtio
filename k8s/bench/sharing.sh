@@ -18,6 +18,8 @@ for n in 1 2; do
 done
 wait
 echo "== B: two pods (8B + 27B) sharing the node VM's GPU"
+# Two mtlv tenants on one device: the machine needs --gpu-allow-shared-mtlv (the device refuses a
+# second mtlv context otherwise), and the two are not isolated from each other.
 sed 's/count: 1/count: 2/' "$REPO/k8s/manifests/10-device-plugin.yaml" > "$O/device-plugin-count2.yaml"
 mk apply -f "$O/device-plugin-count2.yaml" | tail -1
 mk -n kube-system rollout status ds/metal-gpu-device-plugin --timeout=120s | tail -1

@@ -1,6 +1,6 @@
-# The Mac's model directory, seen by the node VM through container machine's home mount (same
-# path as on the Mac). Pre-staged, so LLMKube uses it as a pvc:// source and downloads nothing.
-# Set path to your checkout's poc/models before applying.
+# Models copied into the node VM (k8s/join/README.md: the machine has no home mount, so nothing of
+# the Mac's home is visible to the node). Pre-staged, so LLMKube uses it as a pvc:// source and
+# downloads nothing. ReadOnlyMany is not enforced for hostPath; pods should mount it readOnly.
 apiVersion: v1
 kind: PersistentVolume
 metadata:
@@ -12,7 +12,7 @@ spec:
   persistentVolumeReclaimPolicy: Retain
   storageClassName: ""
   hostPath:
-    path: /path/to/metal-virtio/poc/models
+    path: /var/lib/mac-models
     type: Directory
   nodeAffinity:
     required:

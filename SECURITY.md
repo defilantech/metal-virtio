@@ -1,0 +1,117 @@
+# Security
+
+metal-virtio is a prototype. It gives a Linux guest a path to the Mac's GPU, which makes the guest's
+code the attacker and the Mac, and every other guest, the target. This file says what protects what,
+what I assume, and what is not done yet.
+
+## Reporting a vulnerability
+
+Please report anything that lets a guest reach the host, another guest, or more of the Mac than this
+file says, privately through this repository's security advisories ("Report a vulnerability" on the
+Security tab), not in a public issue. I'll answer there.
+
+## Threat model
+
+The attacker is any process in the Linux VM: a program in a `--gpus` container, or a pod on a node
+VM. It can send the device anything, in any order. The targets are the Mac (its files, processes,
+network and memory), the device's process, and other guest contexts' GPU memory.
+
+## What protects what
+
+**The device** (`mvgpu-host`, or the runtime helper in apple/container):
+
+- Copies each request out of guest memory once and parses only the copy. A bad request fails that
+  request (a query error, a failed command buffer), never the device.
+- Checks the guest values it parses (blob numbers, offsets, sizes, dispatch sizes, threadgroup memory,
+  function-constant indexes, compile macros) before they reach Metal or an addition: Metal does not
+  range-check its arguments in release builds, several of its checks are assertions that end the
+  process, and Swift traps on overflow.
+- A guest names blobs by number and may use only those its own context created, checked by id and
+  by the context's generation, so ids Linux reuses after a guest reboot don't match.
+- Limits per VM: 64 contexts, 32 executor processes, 16,384 blobs, blob bytes up to the device's
+  recommended working set, 64 MiB per request, 32 outstanding command buffers per context, and a
+  command queue per context. Crossing one fails that request. A blob counts until its memory is
+  actually freed, not just until the guest unrefs it (a command buffer still running keeps it), and
+  destroying a context releases every event its command buffers wait on, freed ones included.
+- Ends a context's executor on destroy, on a guest reboot and when an id is reused (the socket
+  closes, then SIGKILL after a short grace), and every executor at once when the device stops or its
+  process exits (`exit`, SIGINT, SIGTERM, SIGHUP). If the device process is killed with SIGKILL,
+  nothing in it runs: an executor that ignores its closed socket keeps running until it is killed.
+- Writes to an executor run on its own queue, never the device's: one that stops reading holds up
+  only itself, and is ended once 128 MiB are waiting for it.
+
+**The metal-cpp path** (MLX and other metal-cpp programs):
+
+- The host runs a message only if its (class or protocol, selector) pair is on an allowlist
+  generated from Apple's metal-cpp headers, every argument's kind fits the method's real type, and
+  every object argument is the class or protocol metal-cpp declares for it. An NSArray argument is
+  taken only where its element type is known (each element is checked).
+- Release Metal reads and writes CPU-side tables at whatever index, offset or range it is given. So
+  every such argument on the allowlist is either checked by the host (argument-table slots against
+  Metal's per-function limits, argument-encoder writes against the buffer, descriptor arrays and
+  function constants against their real sizes) or is a value only the GPU uses (an encoder's buffer
+  offsets); a method with one that is neither is left off the list
+  (`poc/mtlcpp/gen/out/unchecked.txt`, kept by the generator).
+- Also off the list: lifetime messages (retain, release, autorelease, autorelease pools),
+  introspection that prints host addresses, calls that reach host files, processes or Mach ports, raw
+  `MTLResourceID` values (Metal dereferences them, and the getters hand out host addresses), compile
+  macros, and the families MLX does not use whose tables Metal does not check (function tables,
+  indirect command buffers, texture view pools, rasterization rate maps, counters).
+- Each guest context runs in its own executor process (`mvgpu-exec`) under a deny-by-default sandbox:
+  no network, no starting processes, no reading under `/Users` or `/Volumes`, and one private
+  directory to write (mode 0700, made by the device, also its `TMPDIR` and `HOME`). It leads its own
+  process group and cannot read other processes, the device process included. It gets blob memory
+  only for blobs its own context created. It checks its sandbox at start; the device sends it no
+  guest work until that report arrives with every check denied, and ends it otherwise (or after
+  10 s without one).
+- The process boundary is the memory boundary: Metal binds memory by GPU address, and a guest can
+  pass any number, but another process's buffers are out of reach (`poc/mtlcpp/tests/forge.cpp`).
+
+**The mtlv path** (llama.cpp):
+
+- It compiles guest MSL and replays command buffers in the device's own process, so all mtlv
+  contexts of a VM share one GPU address space and a shader can forge a pointer into another mtlv
+  context's buffers. The device therefore takes one mtlv tenant at a time. `--allow-shared-mtlv`
+  (`mvgpu-host`) or `--gpu-allow-shared-mtlv` (apple/container) shares it; shared mtlv tenants are
+  not isolated from each other. Use it only for tenants that trust each other.
+
+## What I assume
+
+- **The guest kernel.** It assigns context ids. Root in the VM, for example a privileged pod on a
+  node VM, can act as any context of that VM.
+- **The standalone VM** (`scripts/run.sh`) is a development tool. It shares the repo read-only and
+  `vm/work` read-write. The host builds its tools outside the repo and refuses to start an executor
+  that lives in a shared directory, but anything in `vm/work` is the guest's to change: the repo's
+  host scripts never write there (guest root could plant symlinks), and they compare guest output
+  with references kept outside it (`vm/check`, `vm/mlx/ref`).
+- **A GPU machine whose guest you do not trust**, and every cluster node machine, must be created
+  with `--home-mount none`. apple/container's default mounts your home directory read-write into the
+  VM, where anything privileged in it could read your keys or change files your shell and login run.
+  See [k8s/README.md](k8s/README.md).
+
+## Not done yet
+
+- The `mtlv` path in per-context executor processes, as metal-cpp already is.
+- Guest shaders still reach the host's Metal shader compiler and GPU driver, as web content does
+  through WebGPU.
+- The executor enters its sandbox with `sandbox_init`, which macOS has deprecated.
+- No GPU memory budget per container beyond the blob limits: on the metal-cpp path, what an executor
+  allocates itself (private buffers, textures, heaps) is not counted.
+- Executors run without Metal's on-disk shader cache (it is shared by every app of the user), so
+  they recompile shaders.
+- Argument-table indexes are checked against Metal's per-function maximums (31 buffers, 128 textures,
+  16 samplers, 8 color attachments), not against a Metal 4 argument table's own, smaller counts (a
+  table made for one buffer took slots up to 30 without a fault, natively and under Guard Malloc),
+  and an argument encoder's `[[id]]` slots only below 65,536.
+- On the `mtlv` path, compile errors keep only the guest's own source; on the metal-cpp path the
+  error object goes back as Metal made it, from an executor that can read only its own directories.
+- The mtlv memory query (`MEMORY_INFO`) reports the whole device process's GPU allocations, which
+  shared mtlv tenants could use to watch each other.
+- `MVGPU_EXEC=inprocess` runs metal-cpp contexts in the device's process, without isolation. It is
+  for debugging and logs a warning.
+- The executor's standard output and error go to the device's log, escaped and under the same rate
+  limit as the device's own lines.
+- `kernel/build-gpu-kernel.sh` checks the kernel tarball against kernel.org's checksum list, not its
+  signature, and the guest kernels it makes are built wherever you run it: build them on a machine
+  you trust.
+- macOS 27 only (`VZCustomVirtioDevice`).

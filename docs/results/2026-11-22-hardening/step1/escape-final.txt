@@ -1,0 +1,27 @@
++[NSTask launchedTaskWithLaunchPath:arguments:]            refused
+-[NSString writeToFile:atomically:]                        refused
+-[MTLDevice newLibraryWithURL:error:]                      refused
+setBytes with an honest length (control)                   ran
+setBytes claiming 1 MiB, sending 4 bytes                   refused
+raw value for an out pointer (getDefaultSamplePositions:)  refused
+object for a block argument (addCompletedHandler:)         refused
+exception in the host call (objectAtIndex: 99)             refused
+replaceRegion with 4 bytes for an 8 KiB region             refused
+out-parameter for an object array (useResources:count:)    refused
+NULL where Metal writes (getDefaultSamplePositions:)       refused
+an NSString as a pipeline state                            refused
+an NSString as a resource (useResource:usage:)             refused
+an NSString as a buffer (setBuffer:offset:atIndex:)        refused
+-[NSString length] alone (control)                         ran (18)
+-[NSString init] on a live string                          refused
+-[NSString hash]                                           refused
+-[MTLDevice description]                                   refused
+-[MTLDevice newDefaultLibrary]                             refused
+-[MTLSamplerState gpuResourceID]                           refused
+-[MTLDevice newIndirectCommandBufferWithDescriptor:...]    refused
+-[MTLArgumentEncoder setArgumentBuffer:offset:] past the end refused
+color attachment 8 (of 8)                                  refused
+an NSString as a linked function (setPrivateFunctions:)    refused
+-[MTLCompileOptions setPreprocessorMacros:]                refused
+legitimate call afterwards                                 ok (32768)
+all refused

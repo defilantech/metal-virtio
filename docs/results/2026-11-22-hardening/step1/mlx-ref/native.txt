@@ -1,0 +1,14 @@
+x                      [64,64] first 0.000000 last 4.095000 sum 8386.5604 hash 8de8d40b1eb47e47
+exp(sin(x))            [64,64] first 1.000000 last 0.442465 sum 6840.4579 hash c62e7fb654d4c82d
+sum over rows          [64] first 2.016000 last 260.064026 sum 8386.5604 hash 177c56f53dc9c068
+max                    [] first 4.095000 last 4.095000 sum 4.0950 hash a5c130842da839d4
+softmax                [64,64] first 0.015138 last 0.016122 sum 64.0000 hash 1b3e1f931925f215
+matmul 64              [64,64] first 0.085293 last 1055.795898 sum 1098339.8023 hash 9fbb4cd4806573e2
+matmul 512             [512,512] first 0.000045 last 35.082329 sum 2304265.2082 hash a1cba84cde7a6c66
+matmul fp16            [64,64] first 0.085327 last 1057.000000 sum 1099065.4340 hash 58db481292c6557e
+sort                   [64,64] first 0.000000 last 0.658307 sum 7.0107 hash 25adb7a8b19e9aac
+layer_norm             [64,64] first -0.840374 last 1.773235 sum 487.7592 hash beebf5a29c5907d3
+rms_norm               [64,64] first 0.000000 last 1.138748 sum 3348.8598 hash 99bb5f2e798b3b68
+rope                   [1,1,64,64] first 0.000000 last 4.128989 sum 4449.1127 hash 4de02cb0766890d8
+attention              [1,4,32,64] first 0.099239 last 0.741525 sum 3445.0629 hash e89d5ed2bc9fcf2d
+random normal          [32,32] first -0.028621 last -0.195757 sum -13.5480 hash 77d889b6649c8858

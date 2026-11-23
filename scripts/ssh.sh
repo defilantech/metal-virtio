@@ -13,5 +13,7 @@ if [ -z "$IP" ]; then
   IP=$(arp -an | awk '/52:54:0:4d:56:47/ {gsub(/[()]/, "", $2); print $2; exit}')
 fi
 if [ -z "$IP" ]; then echo "no address for spike VM yet" >&2; exit 1; fi
-exec ssh -q -i vm/id_spike -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+# The guest picks its hostname and another VM on the network could answer at the address, so the VM's
+# host key is pinned on first use (vm/known_hosts; scripts/setup.sh clears it for a new disk).
+exec ssh -q -i vm/id_spike -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=vm/known_hosts \
   -o IdentitiesOnly=yes -o ConnectTimeout=5 -o LogLevel=ERROR "spike@$IP" "$@"

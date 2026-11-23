@@ -4,7 +4,7 @@ import Metal
 import MsgExec
 
 /// Host side of the POC Metal context protocol v2 (see poc/mtlv/mtlv_proto.h).
-/// All state is touched on the device queue; shader compilation runs on `compileQueue` and hops
+/// All state is touched on the device queue; shader compilation runs on each context's own `compileQueue` and hops
 /// back. THROWAWAY POC.
 /// Whether [off, off + len) lies inside a buffer of `size` bytes, without the addition that could
 /// overflow (Swift traps on overflow, which would end the device's process).
@@ -21,6 +21,9 @@ final class MetalExecutor {
         let buffer: MTLBuffer
         /// The context that created it: only that context's executor may have it.
         let owner: UInt32
+        /// The owning context's generation: Linux reuses context and resource ids after a reset, so ownership
+        /// is the id and the generation together.
+        let ownerGen: UInt64
         /// Its shared memory, for handing to that executor (closed when the buffer goes).
         let fd: Int32
         /// Offset of the live guest mapping (exactly `size` bytes), if any. While this is set the
@@ -31,12 +34,13 @@ final class MetalExecutor {
         /// Run once the in-flight map or unmap completes.
         var transitionWaiters: [() -> Void] = []
 
-        init(id: UInt32, ptr: UnsafeMutableRawPointer, size: Int, buffer: MTLBuffer, owner: UInt32, fd: Int32) {
+        init(id: UInt32, ptr: UnsafeMutableRawPointer, size: Int, buffer: MTLBuffer, owner: UInt32, ownerGen: UInt64, fd: Int32) {
             self.id = id
             self.ptr = ptr
             self.size = size
             self.buffer = buffer
             self.owner = owner
+            self.ownerGen = ownerGen
             self.fd = fd
         }
     }
@@ -57,10 +61,31 @@ final class MetalExecutor {
         var exec: ExecutorProcess?
         /// What the in-process executor's blob lookups resolve against: this context's blobs only.
         var blobScope: BlobScope?
+        /// The guest path this context uses, latched on its first path-specific op.
+        var path: Path?
+        /// This context's own command queue: one context's waiting command buffers never hold up another's.
+        var queue: MTLCommandQueue?
+        /// Command buffers committed and not yet completed (device queue only).
+        var inFlight = 0
+        /// The events each in-flight command buffer waits on, by submission number (device queue only). They
+        /// outlive an OBJECT_FREE of the event, so destroy can still release the wait.
+        var waits: [UInt64: [MTLSharedEvent]] = [:]
+        var submissions: UInt64 = 0
+        /// This context's own compile queue: one context's slow (or deliberately huge) compile never
+        /// holds up another's.
+        lazy var compileQueue = DispatchQueue(label: "mvgpu.compile.\(id)", qos: .userInitiated)
+        /// Compiles started and not yet answered (device queue only).
+        var pendingCompiles = 0
+        /// Libraries, pipelines and events held, plus compiles in flight: against the per-context cap.
+        var objectCount: Int { libraries.count + pipelines.count + events.count + pendingCompiles }
 
-        init(id: UInt32, name: String) {
+        /// Unique for this device's lifetime: a context recreated with the same id gets a new one.
+        let gen: UInt64
+
+        init(id: UInt32, name: String, gen: UInt64) {
             self.id = id
             self.name = name
+            self.gen = gen
         }
     }
 
@@ -74,19 +99,43 @@ final class MetalExecutor {
         var hostEncodeNS: UInt64 = 0
     }
 
+    /// The two guest paths. mtlv replays command buffers and compiles guest MSL in this process, in one GPU
+    /// address space; metal-cpp runs each context in its own executor process.
+    enum Path: CustomStringConvertible {
+        case mtlv, metalCpp
+        var description: String { self == .mtlv ? "mtlv" : "metal-cpp" }
+    }
+
+    /// Whether more than one context may use the mtlv path at once (--allow-shared-mtlv). Off by default: a
+    /// shader can forge a GPU pointer into any buffer of this process, so mtlv tenants are not isolated.
+    let allowSharedMtlv: Bool
+    let limits: Limits
+    /// Blob bytes and count, against limits.maxBlobBytes and limits.maxBlobs: held until each blob's buffer
+    /// is freed, not just until the guest unrefs it.
+    let budget = BlobBudget()
+    var blobBytes: UInt64 { budget.bytes }
+    /// The context holding the mtlv path while sharing is off.
+    private var mtlvOwner: UInt32?
+
     let device: MTLDevice
     let queue: MTLCommandQueue
     let pageSize = Int(getpagesize())
-    let compileQueue = DispatchQueue(label: "mvgpu.compile", qos: .userInitiated)
     private(set) var resources: [UInt32: Resource] = [:]
     private(set) var contexts: [UInt32: Context] = [:]
+    private var lastGen: UInt64 = 0
     var stats = Stats()
 
-    init() throws {
+    init(limits: Limits? = nil, allowSharedMtlv: Bool = false) throws {
+        self.allowSharedMtlv = allowSharedMtlv
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(maxCommandBufferCount: 256)
         else { throw ProtocolError("no Metal device") }
         self.device = device
         self.queue = queue
+        self.limits = limits ?? Limits.defaults(for: device)
+        if MetalExecutor.executorsInProcess {
+            log("WARNING: MVGPU_EXEC=inprocess: metal-cpp contexts run in this process, not isolated from each other "
+                + "or from the device; for debugging only, never with untrusted guests")
+        }
     }
 
     // MARK: caps
@@ -123,14 +172,21 @@ final class MetalExecutor {
 
     func createResource(id: UInt32, size: Int, owner: UInt32) throws {
         guard resources[id] == nil else { throw ProtocolError("resource \(id) exists") }
+        guard contexts[owner] != nil else { throw ProtocolError("blob \(id) for context \(owner), which does not exist") }
         guard size > 0, size % pageSize == 0 else { throw ProtocolError("size \(size) not a multiple of \(pageSize)") }
+        if let refused = budget.reserve(UInt64(size), within: limits) { throw ProtocolError(refused) }
+        let budget = self.budget
         // Shared memory rather than anonymous: the owning context's executor process maps the same
         // pages (handed over by descriptor) while this process maps them into the guest window.
         let fd = exec_shm_create(size)
-        guard fd >= 0 else { throw ProtocolError("shared memory of \(size) bytes failed: errno \(errno)") }
+        guard fd >= 0 else {
+            budget.release(UInt64(size))
+            throw ProtocolError("shared memory of \(size) bytes failed: errno \(errno)")
+        }
         let p = mmap(nil, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
         guard let p, p != MAP_FAILED else {
             close(fd)
+            budget.release(UInt64(size))
             throw ProtocolError("mmap \(size) failed: errno \(errno)")
         }
         guard let buffer = device.makeBuffer(
@@ -138,13 +194,17 @@ final class MetalExecutor {
             deallocator: { ptr, len in
                 munmap(ptr, len)
                 close(fd)
+                budget.release(UInt64(len))
             })
         else {
             munmap(p, size)
             close(fd)
+            budget.release(UInt64(size))
             throw ProtocolError("makeBuffer(bytesNoCopy:) failed for \(size) bytes")
         }
-        resources[id] = Resource(id: id, ptr: p, size: size, buffer: buffer, owner: owner, fd: fd)
+        // The owner is live (checked above), so the blob takes its current generation: ids Linux reuses
+        // after a guest reboot don't match.
+        resources[id] = Resource(id: id, ptr: p, size: size, buffer: buffer, owner: owner, ownerGen: contexts[owner]?.gen ?? 0, fd: fd)
         stats.resourcesCreated += 1
         stats.bytesAllocated += size
     }
@@ -223,9 +283,11 @@ final class MetalExecutor {
     final class BlobScope {
         unowned let exec: MetalExecutor
         let ctxID: UInt32
-        init(exec: MetalExecutor, ctxID: UInt32) {
+        let ctxGen: UInt64
+        init(exec: MetalExecutor, ctxID: UInt32, ctxGen: UInt64) {
             self.exec = exec
             self.ctxID = ctxID
+            self.ctxGen = ctxGen
         }
     }
 
@@ -237,7 +299,7 @@ final class MetalExecutor {
         let exec = scope.exec
         var buffer: MTLBuffer?
         exec.lookupQueue?.sync {
-            if let r = exec.resources[res], r.owner == scope.ctxID { buffer = r.buffer }
+            if let r = exec.resources[res], r.owner == scope.ctxID, r.ownerGen == scope.ctxGen { buffer = r.buffer }
         }
         guard let buffer else { return nil }
         return Unmanaged.passUnretained(buffer as AnyObject).toOpaque()
@@ -253,7 +315,7 @@ final class MetalExecutor {
 
     /// A blob owned by `ctx`, or nil: a guest names blobs by number, and may only use its own.
     func ownedResource(_ id: UInt32, by ctx: Context) -> Resource? {
-        guard let res = resources[id], res.owner == ctx.id else { return nil }
+        guard let res = resources[id], res.owner == ctx.id, res.ownerGen == ctx.gen else { return nil }
         return res
     }
 
@@ -264,17 +326,42 @@ final class MetalExecutor {
     /// Threadgroup memory indices a compute encoder accepts (Metal's feature-set tables: 31 entries).
     /// Release Metal writes at an index-scaled offset without checking it, so the device checks.
     static let maxThreadgroupMemoryIndex = 31
+    /// MTLFunctionConstantValues asserts on an index of 65,536 or more, in release builds too.
+    static let maxFunctionConstantIndex: UInt32 = 65_536
+
+    /// A preprocessor macro a guest may define: Metal passes each one to the compiler front end, which splits
+    /// a value on whitespace into further arguments (`-include <file>`), so names are identifiers and values
+    /// are short, printable and free of spaces, quotes and backslashes.
+    static func macroIsSafe(_ name: String, _ value: String) -> Bool {
+        let n = Array(name.utf8), v = Array(value.utf8)
+        guard (1...256).contains(n.count), v.count <= 256 else { return false }
+        func ident(_ c: UInt8, first: Bool) -> Bool {
+            (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x5F || (!first && c >= 0x30 && c <= 0x39)
+        }
+        guard n.enumerated().allSatisfy({ ident($0.element, first: $0.offset == 0) }) else { return false }
+        return v.allSatisfy { $0 > 0x20 && $0 < 0x7F && $0 != 0x22 && $0 != 0x27 && $0 != 0x5C }
+    }
 
     /// Where metal-cpp contexts run: in their own sandboxed process unless MVGPU_EXEC=inprocess.
     static let executorsInProcess = ProcessInfo.processInfo.environment["MVGPU_EXEC"] == "inprocess"
-    private static let executorPath: String = {
+    private static let defaultExecutorPath: String = {
         let dir = Bundle.main.executableURL?.deletingLastPathComponent() ?? URL(fileURLWithPath: ".")
         return dir.appendingPathComponent("mvgpu-exec").path
     }()
+    /// Tests point this at the mvgpu-exec they built (their own executable is xctest).
+    static var executorPathOverride: String?
+    private static var executorPath: String { executorPathOverride ?? defaultExecutorPath }
+    /// The executor binary mvgpu-host would start (checked against the shares at start-up).
+    static var resolvedExecutorPath: String { executorPath }
 
     /// The context's executor process, started on first use.
-    private func executorProcess(_ ctx: Context, deviceQueue: DispatchQueue) -> ExecutorProcess? {
+    func executorProcess(_ ctx: Context, deviceQueue: DispatchQueue) -> ExecutorProcess? {
         if let ex = ctx.exec { return ex }
+        let running = contexts.values.filter { $0.exec != nil }.count
+        guard running < limits.maxExecutors else {
+            log("ctx \(ctx.id): executor limit (\(limits.maxExecutors)) reached")
+            return nil
+        }
         let t0 = DispatchTime.now().uptimeNanoseconds
         do {
             let ex = try ExecutorProcess(path: MetalExecutor.executorPath, ctxID: ctx.id, deviceQueue: deviceQueue, owner: self)
@@ -290,7 +377,7 @@ final class MetalExecutor {
 
     /// An executor asks for a blob: granted only if its own context created it.
     func grantBlob(to ex: ExecutorProcess, request: UInt64, res: UInt32) {
-        if let r = resources[res], r.owner == ex.ctxID {
+        if let ctx = contexts[ex.ctxID], ctx.exec === ex, let r = resources[res], r.owner == ctx.id, r.ownerGen == ctx.gen {
             ex.answerBlob(request: request, res: res, fd: r.fd, size: r.size)
         } else {
             log("ctx \(ex.ctxID) executor asked for blob \(res), which it does not own: refused")
@@ -309,13 +396,45 @@ final class MetalExecutor {
 
     func createContext(id: UInt32, capset: UInt32, name: String) throws {
         guard capset == MV.capsetID else { throw ProtocolError("unsupported capset \(capset)") }
-        contexts[id] = Context(id: id, name: name)
+        if contexts[id] != nil {
+            destroyContext(id)  // a reused live id: end the old context first
+        } else if contexts.count >= limits.maxContexts {
+            throw ProtocolError("context limit (\(limits.maxContexts)) reached")
+        }
+        lastGen += 1
+        let ctx = Context(id: id, name: name, gen: lastGen)
+        // Room for the cap plus a few: makeCommandBuffer blocks when the queue is full, which would stall
+        // the device queue; the cap is checked first, so it never fills.
+        ctx.queue = device.makeCommandQueue(maxCommandBufferCount: limits.maxInFlightPerContext + 8)
+        contexts[id] = ctx
     }
 
     func context(_ id: UInt32) -> Context? { contexts[id] }
+
+    /// Latches `ctx` to path `p` on its first path-specific op; refuses a context that already uses the other
+    /// path, and a second mtlv context while another holds it (unless sharing is allowed).
+    func claim(_ ctx: Context, _ p: Path) throws {
+        if let have = ctx.path {
+            guard have == p else { throw ProtocolError("context \(ctx.id) uses the \(have) path, not \(p)") }
+            return
+        }
+        if p == .mtlv && !allowSharedMtlv {
+            if let owner = mtlvOwner, owner != ctx.id, contexts[owner] != nil {
+                throw ProtocolError("another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)")
+            }
+            mtlvOwner = ctx.id
+        }
+        ctx.path = p
+    }
+
     func destroyContext(_ id: UInt32) {
+        if mtlvOwner == id { mtlvOwner = nil }
         guard let ctx = contexts.removeValue(forKey: id) else { return }
-        ctx.exec?.shutdown()
+        ctx.exec?.terminate()
+        // Release whatever its command buffers wait on, so they drain instead of staying on the GPU: the
+        // events it holds, and any its in-flight command buffers wait on that the guest already freed.
+        for ev in ctx.events.values { ev.signaledValue = .max }
+        for evs in ctx.waits.values { for ev in evs { ev.signaledValue = .max } }
         guard let m = ctx.msg else { return }
         // A guest event wait still registered will never be answered; the device drops its fence.
         if let user = msgexec_events_cancel(m) { Unmanaged<EventWait>.fromOpaque(user).release() }
@@ -323,15 +442,24 @@ final class MetalExecutor {
         ctx.msgQueue.async { msgexec_free(m) }  // after anything still queued for it
     }
 
+    /// The device is stopping (VM stop, process exit): every context ends, and every executor is killed now
+    /// rather than after a grace period, since the process may exit next.
+    func deviceStopped() {
+        reset()
+        ExecutorProcess.killAll()
+    }
+
     /// Drops contexts. Resources are taken separately (takeAllResources) so the device can keep
     /// any still-mapped memory alive until it is unmapped.
     func reset() {
-        contexts.removeAll()
+        mtlvOwner = nil
+        for id in Array(contexts.keys) { destroyContext(id) }  // executors, event waits and MsgExec contexts end too
     }
 
     // MARK: replies and status
 
     private func writeReply(_ ctx: Context, res resID: UInt32? = nil, seq: UInt32, err: Int32, data: Data) {
+        guard contexts[ctx.id] === ctx else { return }  // the context ended; its work's answers go nowhere
         guard let res = ownedResource(resID ?? ctx.replyRes, by: ctx), res.size >= 16 else { return }
         let n = min(data.count, res.size - 16)
         let p = res.ptr
@@ -342,6 +470,7 @@ final class MetalExecutor {
     }
 
     private func writeStatus(_ ctx: Context, seq: UInt32, slot: UInt32, failure: String?) {
+        guard contexts[ctx.id] === ctx else { return }
         guard let res = ownedResource(ctx.statusRes, by: ctx) else { return }
         let off = Int(slot % MV.statusSlots) * MV.statusSlotSize
         guard off + MV.statusSlotSize <= res.size else { return }
@@ -358,7 +487,7 @@ final class MetalExecutor {
     private func messageExecutor(_ ctx: Context, deviceQueue: DispatchQueue) -> UnsafeMutableRawPointer {
         if let m = ctx.msg { return m }
         lookupQueue = deviceQueue
-        let scope = BlobScope(exec: self, ctxID: ctx.id)
+        let scope = BlobScope(exec: self, ctxID: ctx.id, ctxGen: ctx.gen)
         ctx.blobScope = scope  // kept as long as the context, which frees its MsgExec first
         let m = msgexec_new(MetalExecutor.blobLookup, Unmanaged.passUnretained(scope).toOpaque(), ctx.msgQueue)!
         ctx.msg = m
@@ -384,6 +513,7 @@ final class MetalExecutor {
             seq = try r.u32()
             switch op {
             case MV.opMsgBatch:
+                try claim(ctx, .metalCpp)
                 // Each guest thread names its own reply blob, so threads waiting at once do not
                 // overwrite each other's replies (0: the context's default).
                 let replyRes = try r.u32()
@@ -410,6 +540,7 @@ final class MetalExecutor {
                 }
 
             case MV.opMsgEvents:
+                try claim(ctx, .metalCpp)
                 // Ring 0: completes only through `done`, never through the ring-1 reply blob. On a
                 // bad request the fence completes with the blob untouched, which the guest sees.
                 let res = try r.u32()
@@ -451,6 +582,7 @@ final class MetalExecutor {
                 reply(0)
 
             case MV.opLibraryNew:
+                try claim(ctx, .mtlv)
                 let libID = try r.u32()
                 let lang = try r.u32()
                 let nMacros = try r.u32()
@@ -458,27 +590,32 @@ final class MetalExecutor {
                 for _ in 0..<nMacros {
                     let k = try r.str()
                     let v = try r.str()
+                    guard MetalExecutor.macroIsSafe(k, v) else { return fail("preprocessor macro refused (identifier names; values without spaces, quotes or control characters)") }
                     macros[k] = v as NSString
                 }
                 let src = try r.str()
+                guard ctx.objectCount < limits.maxObjectsPerContext else { return fail("object limit (\(limits.maxObjectsPerContext)) reached") }
                 let device = self.device
-                compileQueue.async {
+                ctx.pendingCompiles += 1
+                ctx.compileQueue.async {
                     let opts = MTLCompileOptions()
                     opts.preprocessorMacros = macros
                     if lang != 0, let lv = MTLLanguageVersion(rawValue: UInt(lang)) { opts.languageVersion = lv }
                     let result: Result<MTLLibrary, Error> = Result { try device.makeLibrary(source: src, options: opts) }
                     deviceQueue.async {
+                        ctx.pendingCompiles -= 1
                         switch result {
                         case .success(let lib):
                             ctx.libraries[libID] = lib
                             reply(0)
                         case .failure(let e):
-                            fail("library \(libID): \(e)")
+                            fail("library \(libID): \(MetalExecutor.guestSafeDiagnostics("\(e)"))")
                         }
                     }
                 }
 
             case MV.opLibraryNames:
+                try claim(ctx, .mtlv)
                 let libID = try r.u32()
                 guard let lib = ctx.libraries[libID] else { return fail("no library \(libID)") }
                 var d = Data()
@@ -489,6 +626,7 @@ final class MetalExecutor {
                 reply(0, d)
 
             case MV.opPipelineNew:
+                try claim(ctx, .mtlv)
                 let pipeID = try r.u32()
                 let libID = try r.u32()
                 let nConsts = try r.u32()
@@ -496,8 +634,10 @@ final class MetalExecutor {
                 var consts: [(UInt32, UInt32, UInt32)] = []
                 for _ in 0..<nConsts { consts.append((try r.u32(), try r.u32(), try r.u32())) }
                 guard let lib = ctx.libraries[libID] else { return fail("no library \(libID)") }
+                guard ctx.objectCount < limits.maxObjectsPerContext else { return fail("object limit (\(limits.maxObjectsPerContext)) reached") }
                 let device = self.device
-                compileQueue.async {
+                ctx.pendingCompiles += 1
+                ctx.compileQueue.async {
                     let result: Result<MTLComputePipelineState, Error> = Result {
                         let fn: MTLFunction
                         if consts.isEmpty {
@@ -506,6 +646,10 @@ final class MetalExecutor {
                         } else {
                             let cv = MTLFunctionConstantValues()
                             for (idx, type, value) in consts {
+                                // Metal asserts (in release builds too, ending this process) at 65,536.
+                                guard idx < MetalExecutor.maxFunctionConstantIndex else {
+                                    throw ProtocolError("function constant index \(idx) out of range")
+                                }
                                 switch type {
                                 case MV.constShort:
                                     var v = Int16(truncatingIfNeeded: Int32(bitPattern: value))
@@ -513,9 +657,11 @@ final class MetalExecutor {
                                 case MV.constInt:
                                     var v = Int32(bitPattern: value)
                                     cv.setConstantValue(&v, type: .int, index: Int(idx))
-                                default:
+                                case MV.constBool:
                                     var v: Bool = value != 0
                                     cv.setConstantValue(&v, type: .bool, index: Int(idx))
+                                default:
+                                    throw ProtocolError("function constant type \(type) unknown")
                                 }
                             }
                             fn = try lib.makeFunction(name: name, constantValues: cv)
@@ -523,6 +669,7 @@ final class MetalExecutor {
                         return try device.makeComputePipelineState(function: fn)
                     }
                     deviceQueue.async {
+                        ctx.pendingCompiles -= 1
                         switch result {
                         case .success(let ps):
                             ctx.pipelines[pipeID] = ps
@@ -533,18 +680,21 @@ final class MetalExecutor {
                             w.u32(0)
                             reply(0, w.data)
                         case .failure(let e):
-                            fail("pipeline \(name): \(e)")
+                            fail("pipeline \(name): \(MetalExecutor.guestSafeDiagnostics("\(e)"))")
                         }
                     }
                 }
 
             case MV.opEventNew:
+                try claim(ctx, .mtlv)
                 let evID = try r.u32()
+                guard ctx.objectCount < limits.maxObjectsPerContext else { return fail("object limit (\(limits.maxObjectsPerContext)) reached") }
                 guard let ev = device.makeSharedEvent() else { return fail("makeSharedEvent failed") }
                 ctx.events[evID] = ev
                 reply(0)
 
             case MV.opEventQuery:
+                try claim(ctx, .mtlv)
                 let evID = try r.u32()
                 guard let ev = ctx.events[evID] else { return fail("no event \(evID)") }
                 var w = Writer()
@@ -552,6 +702,7 @@ final class MetalExecutor {
                 reply(0, w.data)
 
             case MV.opObjectFree:
+                try claim(ctx, .mtlv)
                 let type = try r.u32()
                 let id = try r.u32()
                 switch type {
@@ -580,11 +731,44 @@ final class MetalExecutor {
 
     /// Replays one command buffer. `done` runs on `deviceQueue` after GPU completion and the
     /// status slot is written (or immediately on a validation failure).
+    /// Compiler diagnostics as the guest may see them: only blocks about the guest's own source
+    /// (program_source). Metal quotes every file a source #includes, so the rest (and the "In file included
+    /// from" lines) could show the guest host files the compiler service can read.
+    static func guestSafeDiagnostics(_ text: String) -> String {
+        let header = try! NSRegularExpression(pattern: #"^(.+?):\d+:\d+: (fatal error|error|warning|note|remark):"#)
+        var keep = true
+        var out: [String] = []
+        for line in text.components(separatedBy: "\n") {
+            if line.hasPrefix("In file included from") { continue }
+            let ns = line as NSString
+            if let m = header.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) {
+                keep = ns.substring(with: m.range(at: 1)) == "program_source"
+            }
+            if keep { out.append(line) }
+        }
+        return out.joined(separator: "\n")
+    }
+
+    /// The sequence number and status slot a command buffer's CB_BEGIN names (0, 0 if it has none).
+    static func header(of payload: Data) -> (UInt32, UInt32) {
+        guard payload.count >= 16 else { return (0, 0) }
+        return payload.withUnsafeBytes { raw in
+            guard UInt32(littleEndian: raw.loadUnaligned(as: UInt32.self)) == MV.opCBBegin else { return (0, 0) }
+            return (UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: 8, as: UInt32.self)),
+                    UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: 12, as: UInt32.self)))
+        }
+    }
+
     func submitCommandBuffer(_ ctx: Context, payload: Data, deviceQueue: DispatchQueue, done: @escaping () -> Void) {
         let t0 = DispatchTime.now().uptimeNanoseconds
         stats.submits += 1
         stats.commandBytes += payload.count
-        guard let cb = queue.makeCommandBuffer() else {
+        guard ctx.inFlight < limits.maxInFlightPerContext else {
+            let (s, sl) = MetalExecutor.header(of: payload)
+            writeStatus(ctx, seq: s, slot: sl, failure: "too many outstanding command buffers (\(limits.maxInFlightPerContext))")
+            return done()
+        }
+        guard let cb = (ctx.queue ?? queue).makeCommandBuffer() else {
             log("ctx \(ctx.id): makeCommandBuffer failed")
             return done()
         }
@@ -602,6 +786,7 @@ final class MetalExecutor {
             blit = nil
         }
 
+        var waited: [MTLSharedEvent] = []
         let failure: String? = payload.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> String? in
             let n = raw.count
             var off = 0
@@ -613,8 +798,13 @@ final class MetalExecutor {
                 return r.buffer
             }
             do {
+                var claimed = false
                 while off + 8 <= n {
                     let op = u32(off)
+                    if !claimed && op != MV.opCBBegin {
+                        try claim(ctx, .mtlv)
+                        claimed = true
+                    }
                     let len = Int(u32(off + 4))
                     guard len >= 8, len % 4 == 0, off + len <= n else { throw ProtocolError("bad record len \(len) op \(op)") }
                     let b = off + 8
@@ -625,6 +815,10 @@ final class MetalExecutor {
                         try need(8)
                         seq = u32(b)
                         slot = u32(b + 4)
+                        if !claimed {  // after the header, so a refusal reaches the guest's own status slot
+                            try claim(ctx, .mtlv)
+                            claimed = true
+                        }
                     case MV.opEncCompute:
                         try need(4)
                         endEncoders()
@@ -710,6 +904,7 @@ final class MetalExecutor {
                             cb.encodeSignalEvent(ev, value: u64(b + 8))
                         } else {
                             cb.encodeWaitForEvent(ev, value: u64(b + 8))
+                            waited.append(ev)
                         }
                     default:
                         throw ProtocolError("unknown op \(op)")
@@ -730,9 +925,15 @@ final class MetalExecutor {
             writeStatus(ctx, seq: seq, slot: slot, failure: failure)
             return done()
         }
+        ctx.inFlight += 1
+        ctx.submissions += 1
+        let n = ctx.submissions
+        if !waited.isEmpty { ctx.waits[n] = waited }
         cb.addCompletedHandler { [weak self] cb in
             let err = cb.error.map { "\($0.localizedDescription)" }
             deviceQueue.async {
+                ctx.inFlight -= 1
+                ctx.waits[n] = nil
                 if let err { log("ctx \(ctx.id) cb \(seq) GPU error: \(err)") }
                 self?.writeStatus(ctx, seq: seq, slot: slot, failure: err)
                 done()

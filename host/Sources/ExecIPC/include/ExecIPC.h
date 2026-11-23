@@ -26,6 +26,10 @@ enum {
     EXEC_MSG_HELLO = 13,      // payload: text (the sandbox self-check), logged by the VM process
 };
 
+// The largest message either side accepts. A batch is at most one control request (64 MiB, the device's
+// limit); a reply fits the reply blob. A peer that announces more is treated as broken.
+#define EXEC_MAX_MESSAGE (64ull << 20)
+
 // Shared memory of `size` bytes, already unlinked: the descriptor is the only way to it.
 // Returns the descriptor, or -1 with errno set.
 int exec_shm_create(size_t size);
@@ -37,9 +41,20 @@ int exec_send(int sock, uint32_t type, uint64_t id, const void* payload, size_t 
 // Returns 0, 1 at end of stream, or -errno.
 int exec_recv(int sock, uint32_t* type, uint64_t* id, void** payload, size_t* len, int* fd);
 
-// Starts `path` with one end of a new socket pair as its descriptor 3; *sock gets the other end.
-// Returns the child's pid, or -errno.
-pid_t exec_spawn(const char* path, int* sock);
+// Starts `path` with one end of a new socket pair as its descriptor 3 and exactly the environment `envp`
+// (NULL-terminated; nothing of the caller's); *sock gets the other end. Standard input is /dev/null;
+// standard output and error go to a pipe whose read end is *logfd (the caller escapes and rate-limits what
+// comes out). The child leads a process group of its own, so it cannot see this process or its siblings.
+// It is tracked until exec_reap collects it, for exec_kill_all. Returns the child's pid, or -errno.
+pid_t exec_spawn(const char* path, char* const envp[], int* sock, int* logfd);
+
+// waitpid(pid, status, WNOHANG) that stops tracking pid once it is collected, so exec_kill_all never
+// signals a recycled pid. Returns waitpid's result.
+pid_t exec_reap(pid_t pid, int* status);
+
+// SIGKILLs every executor started and not yet collected: the device is stopping or this process is
+// exiting, and a compromised executor would ignore its closed socket. Safe in a signal handler.
+void exec_kill_all(void);
 
 #ifdef __cplusplus
 }

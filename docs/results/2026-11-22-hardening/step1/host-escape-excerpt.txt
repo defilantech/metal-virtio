@@ -1,0 +1,27 @@
+[571.773] gpu: ctx 1 created capset=24 name=escape
+[571.951] ctx 1 metal-cpp: no class NSTask
+[571.951] ctx 1 metal-cpp: -[__NSCFString writeToFile:atomically:] is not allowed
+[571.952] ctx 1 metal-cpp: -[AGXG18GDevice newLibraryWithURL:error:] is not allowed
+[571.954] ctx 1 metal-cpp: -setBytes:length:atIndex: argument 0: kind Z does not fit type r^v
+[571.954] ctx 1 metal-cpp: -getDefaultSamplePositions:count: argument 0: kind V does not fit type ^{?=ff}
+[571.954] ctx 1 metal-cpp: -addCompletedHandler: argument 0: kind O does not fit type @?
+[571.954] ctx 1 metal-cpp: -[__NSSingleObjectArrayI objectAtIndex:] raised NSRangeException: *** -[__NSSingleObjectArrayI objectAtIndex:]: index 99 beyond bounds [0 .. 0]
+[571.956] ctx 1 metal-cpp: -replaceRegion:mipmapLevel:withBytes:bytesPerRow: argument 2: kind Z does not fit type r^v
+[571.956] ctx 1 metal-cpp: -useResources:count:usage: argument 0: kind P does not fit type r^@
+[571.957] ctx 1 metal-cpp: -getDefaultSamplePositions:count: argument 0: kind N does not fit type ^{?=ff}
+[571.957] ctx 1 metal-cpp: -setComputePipelineState: argument 0: argument type __NSCFString is not MTLComputePipelineState
+[571.957] ctx 1 metal-cpp: -useResource:usage: argument 0: argument type __NSCFString is not MTLResource
+[571.957] ctx 1 metal-cpp: -setBuffer:offset:atIndex: argument 0: argument type __NSCFString is not MTLBuffer
+[571.957] ctx 1 metal-cpp: -init on an initialized object is not allowed
+[571.958] ctx 1 metal-cpp: -[__NSCFString hash] is not allowed
+[571.958] ctx 1 metal-cpp: -[AGXG18GDevice description] is not allowed
+[571.958] ctx 1 metal-cpp: -[AGXG18GDevice newDefaultLibrary] is not allowed
+[571.958] ctx 1 metal-cpp: -[AGXG18GFamilySampler gpuResourceID] is not allowed
+[571.959] ctx 1 metal-cpp: -[AGXG18GDevice newIndirectCommandBufferWithDescriptor:maxCommandCount:options:] is not allowed
+[572.242] ctx 1 metal-cpp: -setArgumentBuffer:offset:: 8 bytes at 16384 do not fit a 16384-byte buffer
+[572.243] ctx 1 metal-cpp: -objectAtIndexedSubscript: argument 0: index 8 is not below 8
+[572.243] ctx 1 metal-cpp: -setPrivateFunctions: argument 0: argument type __NSSingleObjectArrayI is not an NSArray of MTLFunction
+[572.243] ctx 1 metal-cpp: -[MTLCompileOptionsInternal setPreprocessorMacros:] is not allowed
+[592.365] ctx 2 metal-cpp: executor stopped: killed by signal 6
+[592.365] ctx 2 metal-cpp: executor stopped: killed by signal 6
+[592.365] ctx 2 metal-cpp: executor stopped: killed by signal 6

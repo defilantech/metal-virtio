@@ -1,0 +1,104 @@
+ggml_metal_device_init: testing tensor API for f16 support
+ggml_metal_library_init_from_source: error compiling source
+ggml_metal_device_init: - the tensor API is not supported in this environment - disabling
+ggml_metal_library_init: using embedded metal library
+ggml_metal_library_compile_all: failed to build 'fa_aux' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_f16' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_f32' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_q4_0' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_q4_1' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_q5_0' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_q5_1' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_q8_0' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_tensor' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_vec_f16' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_vec_f32' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_vec_q4_0' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_vec_q4_1' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_vec_q5_0' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_vec_q5_1' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_vec_q8_0' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'mul_mv' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'mul_mv_mma' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'mul_mm' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'quantize' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'softmax' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'norm' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'unary' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'binbcast' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'reduce' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'tri' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'ssm' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'wkv' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'gated_delta_net' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'solve_tri' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'rope' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'conv' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'upscale' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'argsort' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'pool' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'misc' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_device_init: error: failed to create library
+ggml_metal_device_init: GPU name:   MTL0 (Apple M6)
+ggml_metal_device_init: GPU family: MTLGPUFamilyApple11  (1011)
+ggml_metal_device_init: GPU family: MTLGPUFamilyMetal4  (5002)
+ggml_metal_device_init: simdgroup reduction   = true
+ggml_metal_device_init: simdgroup matrix mul. = true
+ggml_metal_device_init: has unified memory    = true
+ggml_metal_device_init: has bfloat            = true
+ggml_metal_device_init: has tensor            = false
+ggml_metal_device_init: use residency sets    = false
+ggml_metal_device_init: use shared buffers    = true
+ggml_metal_device_init: recommendedMaxWorkingSetSize  = 26800.60 MB
+ggml_metal_mtlv_blit_sync: error: blit command buffer failed: another context already uses the mtlv path (one mtlv te
+ggml_metal_mtlv_blit_sync: error: blit command buffer failed: another context already uses the mtlv path (one mtlv te
+ggml_metal_mtlv_blit_sync: error: blit command buffer failed: another context already uses the mtlv path (one mtlv te
+ggml_metal_mtlv_blit_sync: error: blit command buffer failed: another context already uses the mtlv path (one mtlv te
+ggml_metal_mtlv_blit_sync: error: blit command buffer failed: another context already uses the mtlv path (one mtlv te
+ggml_metal_mtlv_blit_sync: error: blit command buffer failed: another context already uses the mtlv path (one mtlv te
+ggml_metal_mtlv_blit_sync: error: blit command buffer failed: another context already uses the mtlv path (one mtlv te
+ggml_metal_mtlv_blit_sync: error: blit command buffer failed: another context already uses the mtlv path (one mtlv te
+ggml_metal_mtlv_blit_sync: error: blit command buffer failed: another context already uses the mtlv path (one mtlv te
+ggml_metal_mtlv_blit_sync: error: blit command buffer failed: another context already uses the mtlv path (one mtlv te
+ggml_metal_library_compile_all: failed to build 'fa_aux' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_f16' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_f32' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_q4_0' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_q4_1' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_q5_0' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_q5_1' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_q8_0' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_tensor' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_vec_f16' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_vec_f32' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_vec_q4_0' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_vec_q4_1' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_vec_q5_0' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_vec_q5_1' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'fa_vec_q8_0' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'mul_mv' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'mul_mv_mma' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'mul_mm' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'quantize' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'softmax' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'norm' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'unary' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'binbcast' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'reduce' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'tri' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'ssm' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'wkv' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'gated_delta_net' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'solve_tri' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'rope' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'conv' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'upscale' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'argsort' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'pool' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_library_compile_all: failed to build 'misc' library: malformed query: another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)
+ggml_metal_init: error: failed to initialize the Metal library
+ggml_backend_metal_device_init_backend: error: failed to allocate context
+llama_init_from_model: failed to initialize the context: failed to initialize MTL0 backend
+llama_bench: error: failed to create context with model '/models/Qwen3-0.6B-Q8_0.gguf'
+| model                          |       size |     params | backend    | ngl |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | --------------: | -------------------: |

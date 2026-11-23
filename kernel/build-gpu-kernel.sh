@@ -14,7 +14,14 @@ WORK=${WORK:-$HOME/kbuild-gpu}
 mkdir -p "$WORK" "$OUT"
 FRAGS=(); for f in "$@"; do FRAGS+=("$(realpath "$f")"); done
 cd "$WORK"
-[ -f "linux-$KVER.tar.xz" ] || curl -fsSLO "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$KVER.tar.xz"
+if [ ! -f "linux-$KVER.tar.xz" ]; then
+  # Checked against kernel.org's sha256sums.asc (the list, not its signature).
+  curl -fsSLo "linux-$KVER.tar.xz.part" "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$KVER.tar.xz"
+  want=$(curl -fsSL https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc | awk -v f="linux-$KVER.tar.xz" '$2 == f {print $1}')
+  got=$(sha256sum "linux-$KVER.tar.xz.part" | awk '{print $1}')
+  if [ -z "$want" ] || [ "$want" != "$got" ]; then echo "linux-$KVER.tar.xz does not match sha256sums.asc" >&2; exit 1; fi
+  mv "linux-$KVER.tar.xz.part" "linux-$KVER.tar.xz"
+fi
 [ -d "linux-$KVER" ] || tar -xf "linux-$KVER.tar.xz"
 cd "linux-$KVER"
 cp "$CONFIG" .config

@@ -1,0 +1,11 @@
+1795413237 start: System-wide memory free percentage: 86% swap: total = 2048.00M  used = 926.50M  free = 1121.50M  (encrypted)
+1795413247 booted: 6.12.117+deb13-arm64 4096 
+1795413247 mount-work exit=0
+1795413247 check-exit=1 1 error generated.
+1795413265 greedy Qwen3-0.6B-Q8_0 64 tokens vs native: identical (     417 bytes)
+1795413285 greedy Qwen3-8B-Q4_K_M 64 tokens vs native: identical (     380 bytes)
+1795413586 tbo: tbo-exit=0 passed=   19267 failed=0 native_passed=   19267 name_diff=0 summary=  19266/19266 tests passed
+1795414323 repeat: 100 of 100 identical to native, 0 not
+1795414614 bench: bench done
+1795414614 llama-bin copied for step 2: exit=0 files=      23
+1795414619 step1 done: System-wide memory free percentage: 82% swap: total = 2048.00M  used = 918.50M  free = 1129.50M  (encrypted)

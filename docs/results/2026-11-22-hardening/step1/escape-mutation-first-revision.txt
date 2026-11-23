@@ -1,0 +1,50 @@
+mtlcpp: host: no class NSTask
+mtlcpp: host: -[__NSCFString writeToFile:atomically:] is not allowed
+mtlcpp: host: -[AGXG18GDevice newLibraryWithURL:error:] is not allowed
+mtlcpp: host: -setBytes:length:atIndex: argument 0: kind Z does not fit type r^v
+mtlcpp: host: -getDefaultSamplePositions:count: argument 0: kind V does not fit type ^{?=ff}
+mtlcpp: host: -addCompletedHandler: argument 0: kind O does not fit type @?
+mtlcpp: host: -[__NSSingleObjectArrayI objectAtIndex:] raised NSRangeException: *** -[__NSSingleObjectArrayI objectAtIndex:]: index 99 beyond bounds [0 .. 0]
+mtlcpp: host: -replaceRegion:mipmapLevel:withBytes:bytesPerRow: argument 2: kind Z does not fit type r^v
+mtlcpp: host: -useResources:count:usage: argument 0: kind P does not fit type r^@
+mtlcpp: host: -getDefaultSamplePositions:count: argument 0: kind N does not fit type ^{?=ff}
+mtlcpp: host: -setComputePipelineState: argument 0: argument type __NSCFString is not MTLComputePipelineState
+mtlcpp: host: -useResource:usage: argument 0: argument type __NSCFString is not MTLResource
+mtlcpp: host: -setBuffer:offset:atIndex: argument 0: argument type __NSCFString is not MTLBuffer
+mtlcpp: host: no object for handle 3 (-length)
+mtlcpp: host: no object for handle 3 (-hash)
+mtlcpp: host: -[AGXG18GDevice description] is not allowed
+mtlcpp: host: -[AGXG18GDevice newDefaultLibrary] is not allowed
+mtlcpp: host: -[AGXG18GFamilySampler gpuResourceID] is not allowed
+mtlcpp: host: -[AGXG18GDevice newIndirectCommandBufferWithDescriptor:maxCommandCount:options:] is not allowed
+mtlcpp: host: -setArgumentBuffer:offset:: 8 bytes at 16384 do not fit a 16384-byte buffer
+mtlcpp: host: -objectAtIndexedSubscript: argument 0: index 8 is not below 8
+mtlcpp: host: -arrayWithObjects:count: argument 0: no object for handle 3
+mtlcpp: host: -[MTLCompileOptionsInternal setPreprocessorMacros:] is not allowed
++[NSTask launchedTaskWithLaunchPath:arguments:]            refused
+-[NSString writeToFile:atomically:]                        refused
+-[MTLDevice newLibraryWithURL:error:]                      refused
+setBytes with an honest length (control)                   ran
+setBytes claiming 1 MiB, sending 4 bytes                   refused
+raw value for an out pointer (getDefaultSamplePositions:)  refused
+object for a block argument (addCompletedHandler:)         refused
+exception in the host call (objectAtIndex: 99)             refused
+replaceRegion with 4 bytes for an 8 KiB region             refused
+out-parameter for an object array (useResources:count:)    refused
+NULL where Metal writes (getDefaultSamplePositions:)       refused
+an NSString as a pipeline state                            refused
+an NSString as a resource (useResource:usage:)             refused
+an NSString as a buffer (setBuffer:offset:atIndex:)        refused
+-[NSString length] alone (control)                         ran
+-[NSString init] on a live string (seen at the next wait)  refused
+-[NSString hash]                                           refused
+-[MTLDevice description]                                   refused
+-[MTLDevice newDefaultLibrary]                             refused
+-[MTLSamplerState gpuResourceID]                           refused
+-[MTLDevice newIndirectCommandBufferWithDescriptor:...]    refused
+-[MTLArgumentEncoder setArgumentBuffer:offset:] past the end refused
+color attachment 8 (of 8)                                  refused
+an NSString as a linked function (setPrivateFunctions:)    RAN
+-[MTLCompileOptions setPreprocessorMacros:]                refused
+legitimate call afterwards                                 ok (32768)
+FAIL: the host ran a message it should have refused
