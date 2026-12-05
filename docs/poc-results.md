@@ -472,17 +472,26 @@ machine's memory back in; see "Memory pressure" below). An earlier three-round r
 `ggml` formula (1.2.0), not the pinned commit, and gave 520-680 t/s prefill.
 
 **Memory pressure.** The same bench in a separate `--gpus` container, started beside the node VM on
-the same Mac, was bimodal: pp512 at 96% of native in 2 of 5 rounds and 54% in the other 3
-(`results/2026-12-05-qwen4/ab-container/`). Each of those runs swapped about 620,000 to 680,000 pages
-(about 10 GiB) back in (`diag/`). The Mac had 15 of its 16 GB of swap in use, and the node VM's process
-held 30 GB resident plus 58 GB compressed, so a second 28 GB VM and another 24 GB of weights pushed
-memory out and pulled it back during every run. It is host memory, not the boundary: Qwen3-8B in the
-same container was steady at 2,780-2,787 t/s, as native is; the host saw the same work in every Qwen4
-run (798 commands, 488 command buffers); and the guest was 6 to 10% busy in fast and slow runs alike.
-The guest's weights live in anonymous host memory, which macOS can compress or swap, where native
-llama.cpp's weights are file-backed. Native stayed steady throughout, and turning its residency sets
-off (`GGML_METAL_NO_RESIDENCY=1`) cost it 0.5%. Keeping the weight blobs wired on the host is the next
-thing to try.
+the same Mac, was bimodal (`results/2026-12-05-qwen4/ab-container/`): pp512 at 94 and 97% of native in 2
+of 5 rounds, and 51, 57 and 54% in the other 3. Three further measurements, each in its own file under
+`results/2026-12-05-qwen4/diag/`:
+
+- **The Mac was deep in swap** (`host-memory.txt`): 14.8 of its 16 GiB of swap in use, and the node VM's
+  process at 30 GB resident plus 58 GB compressed.
+- **Each container run swapped about 10 GiB back in** (`swap-correlation.txt`, five more runs of the
+  same container bench, which landed at 834 to 1,130 t/s pp512): 617,297 to 679,585 swap-ins of 16 KiB
+  pages per run. A pod on the node, with no second VM, paid about 144,000 in its first round and a few
+  thousand after (`ab-pod/summary.txt`).
+- **The boundary did the same work every time** (`summary.txt`, eight more container runs, 1,242 to
+  1,922 t/s pp512): 798 commands and 488 command buffers per Qwen4 run, with the guest 6.3 to 9.8%
+  busy. Qwen3-8B, small enough not to press on memory, ran 2,780 to 2,787 t/s in the same container,
+  as it does natively.
+
+Native stayed steady throughout (2,497 to 2,540 t/s), and turning its residency sets off
+(`GGML_METAL_NO_RESIDENCY=1`) cost it 0.55% (`native-residency.txt`). My working explanation, not
+measured directly: the guest's model weights are host memory the device allocates, which macOS can
+compress or swap, while native llama.cpp's weights are pages of the mapped model file. Keeping the
+weight blobs wired on the host is the next thing to try.
 
 **Served.** The InferenceService from `k8s/manifests/33-qwen4-35b-a3b.yaml` (524,288-token context,
 q8_0 K/V, MTP drafting, vision projector loaded), 2026-12-05; server-side timings,
@@ -516,22 +525,23 @@ OK), and the README quickstart, with the image loaded locally under its ghcr.io 
 the script: `results/2026-12-05-m6/`. The native side is the same from-source llama.cpp build at
 e339c7d31, built on the M5 Max and copied over.
 
-- **Quickstart**: Qwen3-0.6B answered at 157 t/s; the first request got a 503 while the model loaded
-  and curl retried. The very first run after the services started printed nothing: an early
-  connection failure that curl doesn't retry. The quickstart now waits for `/health` first.
+- **Quickstart**: in `m6-test.sh`, the first run after the services started printed nothing (an
+  early connection failure that curl doesn't retry). Rerun on the same Mac (`quickstart-rerun.txt`),
+  the first request got a 503 while the model loaded, curl retried, and Qwen3-0.6B answered at 157
+  t/s. The quickstart now waits for `/health` first; that loop, run there, answered at 157 t/s.
 - **`test-backend-ops -b MTL0`**: 21,647 of 21,647 in a `--gpus` container, the same passing names as
   native.
 - **Five interleaved rounds**, `llama-bench -p 512 -n 128 -fa 1 -r 3`, mean of the round means, t/s:
 
 | | native | `--gpus` container |
 |---|---|---|
-| Qwen3-8B Q4_K_M, pp512 | 857.8 | 859.1 |
+| Qwen3-8B Q4_K_M, pp512 | 857.8 | 859.0 |
 | Qwen3-8B Q4_K_M, tg128 | 28.8 | 29.0 |
-| Gemma 3 12B Q5_K_M, pp512 | 545.7 | 553.2 |
+| Gemma 3 12B Q5_K_M, pp512 | 545.6 | 553.2 |
 | Gemma 3 12B Q5_K_M, tg128 | 17.17 | 16.99 |
 
-Qwen4-35B-A3B does not fit in 32 GB: even its smallest quant is 19.8 GiB, because the n-gram table is
-about 10.7 GiB in every quant.
+Qwen4-35B-A3B does not fit in 32 GB: the smallest of unsloth's quants is 19.8 GiB
+(`qwen4-quant-sizes.txt`), and in the Q4 file the n-gram table alone is 10.7 GiB.
 
 ## Not done yet
 

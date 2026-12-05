@@ -1,0 +1,16 @@
+Host memory on the M5 Max (128 GB), 2026-12-05 ~02:25 local, with the node VM up and the
+InferenceService scaled to 0. Captured output, verbatim (trimmed to the relevant lines):
+
+$ sysctl vm.swapusage
+vm.swapusage: total = 16384.00M  used = 15156.12M  free = 1227.88M  (encrypted)
+$ vm_stat (excerpt)
+Pages stored in compressor:                  2215198.
+Pages occupied by compressor:                1963238.
+Swapins:                                     2107936.
+Swapouts:                                    5021642.
+$ top -l 1 -o mem -n 12 -stats pid,command,mem,cmprs (first line)
+PID    COMMAND          MEM   CMPRS
+4244   com.apple.Virtua 30G   58G      <- the node machine's Virtualization.framework process
+$ container machine ls
+NAME     CREATED              IP             CPUS  MEMORY  DISK   STATE    DEFAULT
+macnode  2026-12-04 18:57:13  192.168.64.11  8     30G     38.6G  running  *

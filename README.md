@@ -42,7 +42,7 @@ bin/container run -d --name llm --gpus all --kernel ./vmlinux-arm64-gpu --cpus 4
   -v ~/models:/models:ro -p 127.0.0.1:8080:8080 \
   ghcr.io/defilantech/llmkube-llama-mtlv:e339c7d \
   -m /models/Qwen3-0.6B-Q8_0.gguf -ngl 99 --host 0.0.0.0 --port 8080
-until curl -sf http://127.0.0.1:8080/health > /dev/null; do sleep 1; done   # the model is loading
+for i in $(seq 120); do curl -sf http://127.0.0.1:8080/health > /dev/null && break; sleep 1; done   # model loading
 curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"Say hello in five words."}],"max_tokens":40}' \
   | grep -o '"predicted_per_second":[0-9.]*'   # a couple of hundred tokens/s for this model

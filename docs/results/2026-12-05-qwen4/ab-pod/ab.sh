@@ -6,7 +6,7 @@ S=${S:?directory holding model/ and bench-pod.yaml}
 O=$(cd "$(dirname "$0")" && pwd)
 B=${LLAMA_BENCH:?a native llama-bench built from source at the pinned commit}
 M=$S/model/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
-K="kubectl --context shadowstack -n metal-virtio"
+K="kubectl --context ${KUBE_CONTEXT:?your cluster context} -n metal-virtio"
 sw() { vm_stat | awk '/Swapins/{gsub(/\./,"",$2); print $2}'; }
 main() {
   for r in 1 2 3 4 5; do

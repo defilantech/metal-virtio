@@ -1,4 +1,6 @@
 #!/bin/bash
+# NOTE: this is the script as run on 2026-12-05. It predates the README quickstart's /health wait
+# loop (step 3 here uses curl --retry); quickstart-rerun.txt records the loop run on the same Mac.
 # metal-virtio v0.1.0 on the M6, the way a new user would: fresh repo, apple/container 1.7.1 + the
 # four patches built from source, the release kernel, the quickstart, then test-backend-ops and a
 # native vs --gpus container A/B with models that fit in 32 GB.

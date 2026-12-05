@@ -1,0 +1,23 @@
+The quickstart's step 3 rerun on the M6 after m6-test.sh finished (2026-12-05 ~02:43 local), with
+nothing else running. Captured output, verbatim.
+
+1) The command as m6-test.sh ran it, with curl -v (filtered to connection lines):
+*   Trying 127.0.0.1:8080...
+* Connected to 127.0.0.1 (127.0.0.1) port 8080
+* upload completely sent off: 83 bytes
+< HTTP/1.1 503 Service Unavailable
+* Closing connection
+* Hostname 127.0.0.1 was found in DNS cache
+*   Trying 127.0.0.1:8080...
+* Connected to 127.0.0.1 (127.0.0.1) port 8080
+* upload completely sent off: 83 bytes
+< HTTP/1.1 200 OK
+* Connection #1 to host 127.0.0.1 left intact
+took 3s
+"predicted_per_second":156.67684396593285
+health now=200
+
+2) The README's new wait loop, then the request (a fresh container):
+healthy after 18s
+"predicted_per_second":157.06743025601992
+gpu: ctx 1 created capset=24 name=llama-server [uuid=llm]

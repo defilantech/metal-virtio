@@ -1,0 +1,26 @@
+unsloth/Qwen4-35B-A3B-GGUF quant sizes (sum of the GGUF shards per quant), from
+https://huggingface.co/api/models/unsloth/Qwen4-35B-A3B-GGUF/tree/main?recursive=1, fetched 2026-12-05:
+
+  19.8 GiB  UD-IQ1_S
+  20.8 GiB  UD-IQ1_M
+  21.8 GiB  UD-IQ2_XXS
+  22.8 GiB  UD-IQ2_XS
+  23.8 GiB  UD-IQ2_S
+  24.8 GiB  UD-IQ2_M
+  25.8 GiB  UD-Q2_K_XL
+  26.8 GiB  UD-IQ3_XXS
+  27.8 GiB  UD-IQ3_S
+  28.8 GiB  UD-Q3_K_XL
+  29.8 GiB  UD-IQ4_XS
+  30.8 GiB  UD-IQ4_NL
+  31.8 GiB  UD-Q4_K_S
+  32.8 GiB  UD-Q4_K_M
+  33.8 GiB  UD-Q4_K_XL
+  38.4 GiB  UD-Q5_K_S
+  39.5 GiB  UD-Q5_K_M
+  40.2 GiB  UD-Q5_K_XL
+  47.4 GiB  UD-Q6_K
+  48.6 GiB  UD-Q6_K_XL
+  55.9 GiB  Q8_0
+  58.0 GiB  UD-Q8_K_XL
+ 105.1 GiB  BF16
