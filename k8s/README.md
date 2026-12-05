@@ -8,7 +8,7 @@ worker.
 
 | Path | What | State |
 |---|---|---|
-| `image/` | arm64 llama-server/llama-bench with the mtlv backend (Debian trixie). `build.sh` stages the context and runs `container build`. | works: llama-bench in a `--gpus` container, see docs/poc-results.md |
+| `image/` | arm64 llama-server/llama-bench with the mtlv backend (Debian trixie). `build.sh` stages the context and runs `container build`; `publish.sh` pushes it to ghcr.io tagged with the llama.cpp commit. | works: llama-bench in a `--gpus` container, see docs/poc-results.md |
 | `node/Dockerfile` | Container machine image: Ubuntu 24.04, systemd, snapd. | works: boots with `/dev/dri/renderD128` (`root:render 0660`) |
 | `node/setup-microk8s.sh` | Inside the machine: microk8s 1.36, label `accelerator=metal-vm`, optional taint. | works: node Ready (v1.36.2, containerd 2.2.3, kernel 6.18.5) |
 | `manifests/` | Device plugin (`devic.es/metal-gpu`), hostPath PV over the Mac's model folder (a `pvc://` source, nothing downloaded), Qwen3-8B and Qwen3.8-27B Models + InferenceServices, a NodePort for load tests. | works: both serve, llama-bench in the pod at native speed |
