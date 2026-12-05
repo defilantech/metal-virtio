@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/banner.png" alt="metal-virtio: your Mac's GPU, inside Linux. A Linux guest running llama.cpp or MLX talks through the stock virtio_gpu driver to a VZCustomVirtioDevice on the macOS 27 host, which runs the work on Metal." width="100%">
+</p>
+
 # metal-virtio
 
 Metal GPU compute for Linux VMs on Apple silicon. A custom virtio-gpu device, written in Swift on
