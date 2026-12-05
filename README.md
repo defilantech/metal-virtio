@@ -42,8 +42,9 @@ bin/container run -d --name llm --gpus all --kernel ./vmlinux-arm64-gpu --cpus 4
   -v ~/models:/models:ro -p 127.0.0.1:8080:8080 \
   ghcr.io/defilantech/llmkube-llama-mtlv:e339c7d \
   -m /models/Qwen3-0.6B-Q8_0.gguf -ngl 99 --host 0.0.0.0 --port 8080
-# the server answers once the model has loaded; --retry waits for it
-curl -s --retry 10 --retry-connrefused http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+for i in $(seq 120); do curl -sf http://127.0.0.1:8080/health > /dev/null && break; sleep 1; done   # model loading
+curl -sf http://127.0.0.1:8080/health > /dev/null || echo "llama-server not up after 120 s (see the Local Network note below)"
+curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"Say hello in five words."}],"max_tokens":40}' \
   | grep -o '"predicted_per_second":[0-9.]*'   # a couple of hundred tokens/s for this model
 bin/container system logs --last 5m | grep 'gpu: ctx'   # the device's log of the guest's GPU contexts
@@ -61,7 +62,7 @@ Calico needs.
 | Mac | macOS | Paths |
 |---|---|---|
 | MacBook Pro, M5 Max, 128 GB | 27.2.1 | standalone VM, `--gpus` container, `container machine` as a Kubernetes worker |
-| MacBook Pro, M6, 32 GB | 27.2.1 | standalone VM, `--gpus` container, `container machine` as a Kubernetes worker |
+| MacBook Pro, M6, 32 GB | 27.2.1 | standalone VM, `--gpus` container, `container machine` as a Kubernetes worker; this quickstart from a fresh build with Command Line Tools only |
 
 If you run it on another Mac, please open a report with the "It ran on my Mac" issue form, whether it
 worked or not.
@@ -79,7 +80,7 @@ worked or not.
 | A model on MLX | SmolLM2-360M: the same 32 greedy tokens and first-step logits as native; 9.4 ms per token vs 5.85 ms native |
 | metal-cpp conformance | compute, textures (BC, ETC2/EAC, ASTC), render, argument buffers, events, heaps, completion handlers, threads, Metal 4 queues: output identical to native |
 | apple/container | `container run --gpus all` with four patches on 1.7.1; `test-backend-ops` identical to native |
-| Long context, M5 Max | Qwen4-35B-A3B UD-Q4_K_XL (with MTP drafting and its vision projector) serves at a 524,288-token context from an LLMKube pod on a 30 GiB `container machine` with a 16 GiB region; `llama-bench` generation in the pod is in the same range as native, and prefill needs a quieter rerun ([docs/poc-results.md](docs/poc-results.md)) |
+| Long context, M5 Max | Qwen4-35B-A3B UD-Q4_K_XL (with MTP drafting and its vision projector) serves at a 524,288-token context from an LLMKube pod on a 30 GiB `container machine` with a 16 GiB region; `llama-bench` in the pod: generation 95 to 97% of native, prefill 88% at depth 0 and 97% at a 32K depth ([docs/poc-results.md](docs/poc-results.md)) |
 | Kubernetes | a `container machine` joined my home microk8s cluster as a worker; unmodified LLMKube scheduled a model onto it, and a pod on another node called it (27.6 t/s vs 28.1 native) |
 | Isolation (metal-cpp path) | a forged GPU address reads 0 of 1,024 values from another guest program's buffer |
 
@@ -191,8 +192,12 @@ bin/container run --rm --gpus all --kernel /path/to/vmlinux-arm64-gpu \
   pointer reads as NULL. It happens with no custom device attached (1 of 3 no-device runs in my first
   controlled set, 5 of 15 across all setups). A later A/B with no device crashed 3 of 12 runs on 4K-page
   guests and 0 of 12 on 16K-page guests: suggestive, not proof (one-sided Fisher's exact test,
-  p ≈ 0.11). Every crash I've seen was on a 4K guest; the M5 Max never got deep into swap in these runs and never showed it. Use
-  a 16K guest kernel if you can, and leave the host memory to spare. `kernel/` builds 4K kernels; I
+  p ≈ 0.11). Every crash I've seen was on a 4K guest; the M5 Max never got deep into swap in those crash A/B runs and never showed it. Use
+  a 16K guest kernel if you can, and leave the host memory to spare. Pressure also costs speed: with
+  a second large VM beside a node VM holding Qwen4-35B-A3B, on a Mac deep in swap, prefill ran at 51
+  to 57% of native in 3 of 5 runs. The device keeps the guest's weights in POSIX shared memory that
+  nothing wires, which is the leading suspect, not a proven cause (docs/poc-results.md, "Memory
+  pressure"). `kernel/` builds 4K kernels; I
   have booted a 16K build (`CONFIG_ARM64_16K_PAGES=y`), but the repo doesn't ship that fragment yet.
 - **One `mtlv` tenant per device.** The `mtlv` path (llama.cpp) still runs in the device's own process
   (`mvgpu-host`, or the runtime helper in apple/container), where all its contexts share one GPU

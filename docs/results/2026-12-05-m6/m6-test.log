@@ -1,0 +1,51 @@
+== 02:17:50 clone the repo
+
+
+
+
+== 02:17:50 apple/container 1.7.1 + patches (README step 1)
+
+== 02:20:36 build ok in 164s with /Library/Developer/CommandLineTools
+container CLI version 1.7.1-4-g28884868 (build: release, commit: 2888486)
+== 02:20:36 switch services to this build
+2026-12-05T02:20:36-0800 info com.apple.container.cli: label=user/501/com.apple.container.machine-apiserver [ContainerCommands] stopping service
+Testing access to container-apiserver...
+Verifying machine API server is running...
+docker.io/library/llmkube-llama-mtlv:qwen4
+docker.io/library/llmkube-llama-mtlv:qwen4-test
+ghcr.io/defilantech/llmkube-llama-mtlv:e339c7d
+== 02:20:39 README step 2: kernel and checksum
+vmlinux-arm64-gpu: OK
+== 02:20:39 README step 3: llama-server on the GPU
+llm
+2026-12-05 02:20:40.318659-0800 0x28878a0  Info        0x0                  42955  0    container-runtime-linux: [com.apple.container:RuntimeLinuxHelper] [40.310] gpu: ctx 1 created capset=24 name=lla
+== 02:20:42 test-backend-ops native
+exit=0
+== 02:26:53 test-backend-ops in a --gpus container
+exit=0
+native: passed=   21648 failed=0   21647/21647 tests passed
+container: passed=   21648 failed=0   21647/21647 tests passed
+passing names differing: 0
+== 02:33:01 A/B Qwen3-8B-Q4_K_M, 5 interleaved rounds
+round 1 native:               pp512          844.37 ± 7.73              tg128           25.74 ± 1.39   
+round 1 container:            pp512          858.94 ± 5.54              tg128           28.67 ± 0.23   
+round 2 native:               pp512          858.67 ± 1.19              tg128           29.71 ± 0.25   
+round 2 container:            pp512          857.15 ± 5.12              tg128           29.55 ± 0.17   
+round 3 native:               pp512          861.04 ± 2.16              tg128           29.67 ± 0.11   
+round 3 container:            pp512          856.74 ± 2.63              tg128           28.05 ± 1.64   
+round 4 native:               pp512          866.90 ± 1.76              tg128           29.37 ± 0.13   
+round 4 container:            pp512          861.46 ± 1.26              tg128           28.84 ± 0.60   
+round 5 native:               pp512          857.95 ± 1.60              tg128           29.59 ± 0.02   
+round 5 container:            pp512          860.95 ± 2.97              tg128           29.87 ± 0.08   
+== 02:36:46 A/B google_gemma-3-12b-it-Q5_K_M, 5 interleaved rounds
+round 1 native:               pp512          555.98 ± 0.21              tg128           17.20 ± 0.07   
+round 1 container:            pp512          553.50 ± 0.18              tg128           16.99 ± 0.05   
+round 2 native:               pp512          553.76 ± 0.94              tg128           17.08 ± 0.20   
+round 2 container:            pp512          552.45 ± 1.11              tg128           16.64 ± 0.63   
+round 3 native:               pp512          541.88 ± 8.47              tg128           17.19 ± 0.04   
+round 3 container:            pp512          553.29 ± 1.56              tg128           16.84 ± 0.22   
+round 4 native:               pp512         523.23 ± 11.00              tg128           17.12 ± 0.02   
+round 4 container:            pp512          554.55 ± 0.52              tg128           17.14 ± 0.08   
+round 5 native:               pp512          553.39 ± 3.09              tg128           17.25 ± 0.02   
+round 5 container:            pp512          552.14 ± 4.33              tg128           17.32 ± 0.52   
+== 02:42:14 done

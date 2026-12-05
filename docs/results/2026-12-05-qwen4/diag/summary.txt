@@ -1,0 +1,19 @@
+qwen4 1: pp512    1242.29 ± 16.29 | guest busy  7.9% user 409 sys 1548 idle 23180 (ticks) | gpu: stop (commands=798 cbs=488 queries=256 dispatches=15696 submitBytes=4040808 blobs=9 blobBytes=24458444800
+qwen4 2: pp512    1855.99 ± 12.77 | guest busy  6.3% user 306 sys 1340 idle 24798 (ticks) | gpu: stop (commands=798 cbs=488 queries=256 dispatches=15696 submitBytes=4040808 blobs=9 blobBytes=24458444800
+qwen4 3: pp512    1388.17 ± 10.20 | guest busy  8.8% user 332 sys 1339 idle 17478 (ticks) | gpu: stop (commands=798 cbs=488 queries=256 dispatches=15696 submitBytes=4040808 blobs=9 blobBytes=24458444800
+qwen4 4: pp512    1481.55 ± 22.93 | guest busy  9.3% user 328 sys 1362 idle 16796 (ticks) | gpu: stop (commands=798 cbs=488 queries=256 dispatches=15696 submitBytes=4040808 blobs=9 blobBytes=24458444800
+qwen4 5: pp512    1323.63 ± 26.10 | guest busy  9.7% user 345 sys 1451 idle 17070 (ticks) | gpu: stop (commands=798 cbs=488 queries=256 dispatches=15696 submitBytes=4040808 blobs=9 blobBytes=24458444800
+qwen4 6: pp512    1921.92 ± 23.79 | guest busy  9.8% user 300 sys 1458 idle 16402 (ticks) | gpu: stop (commands=798 cbs=488 queries=256 dispatches=15696 submitBytes=4040808 blobs=9 blobBytes=24458444800
+qwen4 7: pp512    1294.58 ± 13.89 | guest busy  9.8% user 343 sys 1646 idle 18656 (ticks) | gpu: stop (commands=798 cbs=488 queries=256 dispatches=15696 submitBytes=4040808 blobs=9 blobBytes=24458444800
+qwen4 8: pp512    1460.06 ± 26.63 | guest busy  9.3% user 351 sys 1401 idle 17450 (ticks) | gpu: stop (commands=798 cbs=488 queries=256 dispatches=15696 submitBytes=4040808 blobs=9 blobBytes=24458444800
+qwen3-8b 1: pp512     2784.26 ± 5.88 | guest busy  3.9% user 59 sys 40 idle 2492 (ticks) | gpu: stop (commands=305 cbs=107 queries=150 dispatches=4344 submitBytes=1227984 blobs=8 blobBytes=5165154304 h
+qwen3-8b 2: pp512    2784.75 ± 14.81 | guest busy  4.1% user 69 sys 36 idle 2535 (ticks) | gpu: stop (commands=305 cbs=107 queries=150 dispatches=4344 submitBytes=1227984 blobs=8 blobBytes=5165154304 h
+qwen3-8b 3: pp512    2782.27 ± 13.40 | guest busy  4.1% user 64 sys 40 idle 2511 (ticks) | gpu: stop (commands=305 cbs=107 queries=150 dispatches=4344 submitBytes=1227984 blobs=8 blobBytes=5165154304 h
+qwen3-8b 4: pp512     2780.65 ± 8.26 | guest busy  4.3% user 72 sys 35 idle 2519 (ticks) | gpu: stop (commands=305 cbs=107 queries=150 dispatches=4344 submitBytes=1227984 blobs=8 blobBytes=5165154304 h
+qwen3-8b 5: pp512    2780.35 ± 10.10 | guest busy  4.1% user 65 sys 37 idle 2510 (ticks) | gpu: stop (commands=305 cbs=107 queries=150 dispatches=4344 submitBytes=1227984 blobs=8 blobBytes=5165154304 h
+qwen3-8b 6: pp512    2787.17 ± 15.27 | guest busy  3.8% user 64 sys 33 idle 2450 (ticks) | gpu: stop (commands=305 cbs=107 queries=150 dispatches=4344 submitBytes=1227984 blobs=8 blobBytes=5165154304 h
+qwen3-8b 7: pp512    2784.93 ± 14.68 | guest busy  3.9% user 62 sys 35 idle 2450 (ticks) | gpu: stop (commands=305 cbs=107 queries=150 dispatches=4344 submitBytes=1227984 blobs=8 blobBytes=5165154304 h
+qwen3-8b 8: pp512    2783.75 ± 13.01 | guest busy  3.8% user 58 sys 36 idle 2507 (ticks) | gpu: stop (commands=305 cbs=107 queries=150 dispatches=4344 submitBytes=1227984 blobs=8 blobBytes=5165154304 h
+done 02:23:08
+
+[exited with code 0]

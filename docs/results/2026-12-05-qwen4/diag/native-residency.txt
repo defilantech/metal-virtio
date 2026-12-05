@@ -1,0 +1,14 @@
+Native Qwen4-35B-A3B pp512 with llama.cpp's residency sets on (default) and off
+(GGML_METAL_NO_RESIDENCY=1), interleaved, each `llama-bench -p 512 -n 0 -fa 1 -lzm off -r 5`
+(M5 Max, 2026-12-05 ~02:27 local, llama.cpp e339c7d31 from source). Captured output, verbatim:
+
+1 rset        2518.47 ± 7.84
+1 norset       2496.91 ± 11.22
+2 rset       2504.62 ± 11.85
+2 norset       2493.99 ± 15.50
+3 rset        2502.27 ± 9.72
+3 norset        2496.56 ± 9.65
+4 rset        2507.42 ± 7.36
+4 norset        2490.28 ± 8.12
+
+mean on 2508.2, off 2494.4 (-0.55%)

@@ -1,0 +1,12 @@
+[0/6] [0s]
+[1/6] Fetching image [0s]
+[2/6] Unpacking image [0s]
+[3/6] Fetching kernel [0s]
+[4/6] Fetching init image [0s]
+[5/6] Unpacking init image [0s]
+[6/6] Starting container [0s]
+[6/6] Starting container [0s]
+cpu  2 0 8 259 4 0 6 0 0 0
+| qwen3 8B Q4_K - Medium         |   4.68 GiB |     8.19 B | MTL        |  -1 |   1 |           pp512 |       2784.26 ± 5.88 |
+cpu  61 0 48 2688 67 0 8 0 0 0
+gpu: stop (commands=305 cbs=107 queries=150 dispatches=4344 submitBytes=1227984 blobs=8 blobBytes=5165154304 hostEncode/cb=46.2us) [uuid=40a7c6f5-9396-4ca7-bc1b-b69bbeb6d4a7]

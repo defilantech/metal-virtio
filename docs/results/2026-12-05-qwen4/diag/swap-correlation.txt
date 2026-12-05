@@ -1,0 +1,13 @@
+Qwen4-35B-A3B pp512 in a --gpus container beside the node VM (M5 Max, 2026-12-05 ~02:30 local), five
+runs, each `llama-bench -p 512 -n 0 -fa 1 -lzm off -r 5`; vm_stat counters sampled on the host just
+before and after each run (pages are 16 KiB). Captured output, verbatim:
+
+1 pp512=      1129.82 ± 28.97   decompressions=+0 swapins=+617297 pageins=+116
+2 pp512=       836.49 ± 21.48   decompressions=+0 swapins=+619548 pageins=+148
+3 pp512=       842.80 ± 17.36   decompressions=+0 swapins=+670164 pageins=+36
+4 pp512=       834.20 ± 21.56   decompressions=+0 swapins=+639017 pageins=+688
+5 pp512=      1038.49 ± 27.32   decompressions=+0 swapins=+679585 pageins=+4
+total = 16384.00M  used = 15116.12M  free = 1267.88M  (encrypted)      <- sysctl vm.swapusage after run 5
+
+(The decompressions delta reads 0 because the awk field match for "Decompressions" did not parse; the
+swap-ins are the meaningful counter.) These runs are separate from ab-container/ and from diag/*.txt.
