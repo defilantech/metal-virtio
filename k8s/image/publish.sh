@@ -6,6 +6,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 LOCAL=${1:-llmkube-llama-mtlv:dev}
+# Set CONTAINER to the patched build's CLI (e.g. ~/container/bin/container) if that is what's running.
 CONTAINER=${CONTAINER:-container}
 COMMIT=$(cut -c1-7 poc/LLAMA_CPP_BASE_COMMIT)
 REMOTE=ghcr.io/defilantech/llmkube-llama-mtlv:$COMMIT

@@ -428,9 +428,10 @@ writable share. Raw outputs and the scripts that ran:
 ## Qwen4-35B-A3B at a 512K context (M5 Max, 2026-12-04)
 
 llama.cpp e339c7d31 (Qwen4 support; the mtlv patch rebased onto it), apple/container 1.7.1 with
-`0001`-`0004`, a `container machine` with 30 GiB of memory and `gpu-shm=16`, joined to a microk8s
-cluster as a worker. The model is unsloth's Qwen4-35B-A3B UD-Q4_K_XL (two shards, 33.7 GiB) with its
-F16 vision projector, copied onto the machine's disk. Raw outputs: `results/2026-12-04-qwen4/`.
+`0001`-`0004` on macOS 27.2.1, a `container machine` with 30 GiB of memory and `gpu-shm=16`, joined
+to a microk8s cluster as a worker. The model is unsloth's Qwen4-35B-A3B UD-Q4_K_XL (two shards, 33.7
+GiB) with its F16 vision projector, copied onto the machine's disk. Raw outputs:
+`results/2026-12-04-qwen4/`.
 
 **Correctness.** `test-backend-ops -b MTL0` at this commit: 21,647 of 21,647 pass in a `--gpus`
 container, 0 failed, the same set of test names as native (`tbo-summary.txt`). Greedy output of

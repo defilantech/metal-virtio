@@ -20,7 +20,7 @@ body:
     attributes:
       label: macOS version and build
       description: Output of `sw_vers -productVersion` and `sw_vers -buildVersion`.
-      placeholder: 27.2.1 (26B131)
+      placeholder: "27.2.1 (26B131)"
     validations:
       required: true
   - type: dropdown
@@ -49,7 +49,7 @@ body:
     id: versions
     attributes:
       label: Versions
-      description: This repo's commit (`git rev-parse --short HEAD`), `bin/container --version`, and the guest kernel you used.
+      description: This repo's commit (`git rev-parse --short HEAD`), the version your patched container CLI prints (`--version`), and the guest kernel you used.
       placeholder: "abc1234, container CLI version 1.7.1-4-g..., vmlinux-arm64-gpu from v0.1.0"
   - type: textarea
     id: numbers

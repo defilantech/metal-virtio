@@ -25,7 +25,7 @@ body:
     id: env
     attributes:
       label: Mac, macOS build, versions
-      description: Chip and memory, `sw_vers`, this repo's commit, `bin/container --version`, guest kernel.
+      description: Chip and memory, `sw_vers`, this repo's commit, the patched container CLI's `--version`, guest kernel.
       placeholder: "M5 Max 128 GB, 27.2.1 (26B131), abc1234, 1.7.1-4-g..., vmlinux-arm64-gpu v0.1.0"
     validations:
       required: true
