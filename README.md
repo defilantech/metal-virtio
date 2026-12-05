@@ -257,6 +257,7 @@ not done, and how to report a problem privately. In short:
 | `poc/mtlcpp/` | metal-cpp in the guest: Linux shim headers, the generator (`gen/`, runs on macOS), the runtime (`objc_msgSend` trampoline, AAPCS64 decoder, virtio transport), tests, `check.sh`, `bench.sh`. |
 | `poc/mlx/` | MLX on the metal-cpp runtime: the Linux patch, the guest build script, check and model programs. |
 | `scripts/`, `poc/memcheck.c`, `poc/execcheck.c` | Set up, run and reach the VM, probe region sizes, interleaved native vs VM `llama-bench`, the host-swap harness and its memory checkers. |
+| `.github/workflows/release.yml` | Builds a release's llama.cpp image (pushed to ghcr.io) and guest kernels (attached to the release) on GitHub's arm64 runners, with build provenance. |
 | `container/` | Four patches for apple/container 1.7.1: the device as a `VZInstanceExtension` and `--gpus`; the sandboxed executor; the security hardening and `--gpu-allow-shared-mtlv`; the `gpu-shm` region size. |
 | `kernel/` | Guest kernels for container VMs: apple/containerization's `config-arm64` plus `CONFIG_DRM_VIRTIO_GPU`, and a Kubernetes-node fragment. |
 | `k8s/` | LLMKube on a Mac node: images, manifests, benchmarks, and joining an existing cluster. |
