@@ -43,6 +43,7 @@ bin/container run -d --name llm --gpus all --kernel ./vmlinux-arm64-gpu --cpus 4
   ghcr.io/defilantech/llmkube-llama-mtlv:e339c7d \
   -m /models/Qwen3-0.6B-Q8_0.gguf -ngl 99 --host 0.0.0.0 --port 8080
 for i in $(seq 120); do curl -sf http://127.0.0.1:8080/health > /dev/null && break; sleep 1; done   # model loading
+curl -sf http://127.0.0.1:8080/health > /dev/null || echo "llama-server not up after 120 s (see the Local Network note below)"
 curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"messages":[{"role":"user","content":"Say hello in five words."}],"max_tokens":40}' \
   | grep -o '"predicted_per_second":[0-9.]*'   # a couple of hundred tokens/s for this model
@@ -191,11 +192,12 @@ bin/container run --rm --gpus all --kernel /path/to/vmlinux-arm64-gpu \
   pointer reads as NULL. It happens with no custom device attached (1 of 3 no-device runs in my first
   controlled set, 5 of 15 across all setups). A later A/B with no device crashed 3 of 12 runs on 4K-page
   guests and 0 of 12 on 16K-page guests: suggestive, not proof (one-sided Fisher's exact test,
-  p ≈ 0.11). Every crash I've seen was on a 4K guest; the M5 Max never got deep into swap in these runs and never showed it. Use
-  a 16K guest kernel if you can, and leave the host memory to spare. Memory pressure costs speed
-  before it costs stability: the guest's model weights are anonymous host memory, which macOS can
-  compress or swap, so a second large VM beside a node VM holding Qwen4-35B-A3B halved prefill in 3
-  of 5 runs (docs/poc-results.md, "Memory pressure"). `kernel/` builds 4K kernels; I
+  p ≈ 0.11). Every crash I've seen was on a 4K guest; the M5 Max never got deep into swap in those crash A/B runs and never showed it. Use
+  a 16K guest kernel if you can, and leave the host memory to spare. Pressure also costs speed: with
+  a second large VM beside a node VM holding Qwen4-35B-A3B, on a Mac deep in swap, prefill ran at about
+  half of native in 3 of 5 runs. The device keeps the guest's weights in anonymous host memory that
+  nothing wires, which is the leading suspect, not a proven cause (docs/poc-results.md, "Memory
+  pressure"). `kernel/` builds 4K kernels; I
   have booted a 16K build (`CONFIG_ARM64_16K_PAGES=y`), but the repo doesn't ship that fragment yet.
 - **One `mtlv` tenant per device.** The `mtlv` path (llama.cpp) still runs in the device's own process
   (`mvgpu-host`, or the runtime helper in apple/container), where all its contexts share one GPU

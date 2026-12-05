@@ -14,3 +14,15 @@ PID    COMMAND          MEM   CMPRS
 $ container machine ls
 NAME     CREATED              IP             CPUS  MEMORY  DISK   STATE    DEFAULT
 macnode  2026-12-04 18:57:13  192.168.64.11  8     30G     38.6G  running  *
+
+The `top` CMPRS column above (58G) is not a per-process compressed size that can be quoted: the whole
+machine's compressor held about 33.8 GiB at the time. A direct measurement of the same process at
+~03:05 local (bench runs finished, InferenceService back at 1), verbatim:
+
+$ footprint -p 4244
+com.apple.Virtualization.VirtualMachine [4244]: 64-bit    Footprint: 30 GB (16384 bytes per page)
+  30 GB    3328 KB          0 B       4050    TOTAL
+    phys_footprint: 38 GB
+    phys_footprint_peak: 44 GB
+$ sysctl vm.swapusage
+vm.swapusage: total = 14336.00M  used = 12686.56M  free = 1649.44M  (encrypted)
