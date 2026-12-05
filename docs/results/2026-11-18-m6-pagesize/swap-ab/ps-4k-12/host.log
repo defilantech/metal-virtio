@@ -1,0 +1,7 @@
+<repo>/host/Package.swift: mvgpu-host-product: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/usr/lib' not found
+<repo>/host/Package.swift: mvgpu-host-product: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/Library/Frameworks' not found
+[605.144] vm: custom virtio max shm regions = 1, max memory = 32 GiB
+[605.145] vm: configuration valid (cpus=8 mem=12GiB shm=8GiB)
+[605.219] vm: started
+[919.142] vm: signal 15, requesting guest shutdown (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[922.076] vm: guest stopped (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)

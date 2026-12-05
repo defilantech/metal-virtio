@@ -1,135 +1,253 @@
 # metal-virtio
 
-Metal compute for Linux VMs on Apple silicon, through a virtio-gpu device built on macOS 27's
-`VZCustomVirtioDevice` API. The guest uses the stock Linux `virtio_gpu` driver; a small library
-(`mtlv`) turns Metal-style calls into a command stream on a new virtio-gpu context type; the host
-replays it on a real `MTLDevice` and shares buffers zero-copy through the virtio shared-memory
-region. llama.cpp's own Metal kernels run unchanged; only its two Objective-C files get a Linux
-counterpart.
-
-The goal is GPU-accelerated LLM inference in Linux containers and Kubernetes pods on Macs
-(apple/container, LLMKube) without a host-side agent. This repo is a prototype, not the
-upstream implementation; see [docs/design.md](docs/design.md) for the intended design.
+Metal GPU compute for Linux VMs on Apple silicon. A custom virtio-gpu device, written in Swift on
+macOS 27's `VZCustomVirtioDevice`, carries Metal work from the guest to the Mac's GPU, and the guest
+drives it with the stock Linux `virtio_gpu` driver, so there are no guest kernel patches. llama.cpp's
+Metal backend and MLX run in the guest with the same output as native, and llama.cpp generates at
+native speed in a plain VM, in apple/container, and in a Kubernetes pod.
 
 ## Status
 
-On an M5 Max (128 GB), llama.cpp in a Debian VM through this device:
+A prototype. It runs on the two Macs I have tested (my M5 Max laptop with 128 GB, and an M6 with
+32 GB, both on macOS 27), and the wire format, tools and patches will change. It is not part of
+apple/container or apple/containerization. I'd like a generic virtio-gpu device to land in
+apple/containerization, and I want to work toward that through that project's contribution process.
 
-- Qwen3.8-27B Q4_K_M (17.7 GB): 769 t/s prompt, 26.6 t/s generation vs 755 / 25.8 native.
-- Nemotron-Super-49B Q6_K (38 GB) loads and runs in the same range as native.
-- `test-backend-ops`: 19,206 passed, 0 failed, identical to native Metal.
-- Greedy output byte-identical to native.
-- Same device in apple/container (patched 1.7.1, `container run --gpus`): Qwen3-8B Q4_K_M
-  2,766 t/s prompt, 95.4 t/s generation vs 2,786 / 97.4 native ([container/](container));
-  `test-backend-ops` identical to native.
-- LLMKube serving Qwen3.8-27B from an ordinary pod on a `container machine` microk8s node: same
-  throughput and the same greedy output as native `llama-server`, under concurrent load too ([k8s/](k8s)).
-- An M6 `container machine` joined to an existing microk8s cluster as a GPU worker, through a routed
-  path (apple/container has no bridged networking): LLMKube schedules onto it, and pods on other
-  nodes call its model across the Calico overlay ([k8s/join/](k8s/join)).
+## What works
 
-On an M6 (32 GB, macOS 27.2.1), the same VM, llama.cpp 1.0.0: prompt and generation at parity
-(Qwen3-8B 30.32 vs 30.16 t/s native, Gemma 3 12B 17.15 vs 17.20), `test-backend-ops` identical to
-native, llama.cpp's Metal 4
-tensor path on in the guest, and the same 8 GiB window cap. With the M6 deep in swap, guest kernel
-memory sometimes reads back damaged. It happens just as often in a VM with no custom device at all,
-so it is not this device; it is being reported to Apple
-([details](docs/poc-results.md#guest-memory-corruption-under-host-memory-pressure-not-this-device-open-with-apple)).
-
-**Apple's metal-cpp, 1:1** ([docs/metal-cpp-spike.md](docs/metal-cpp-spike.md)): instead
-of a hand-written subset, Apple's metal-cpp headers, unmodified, build on Linux, and every Metal
-call they make is forwarded to the host's Metal generically, from a table generated from the
-headers (2,566 class and selector pairs). On the M6:
-
-- MLX, built in the guest on its Metal backend, prints exactly what it prints natively (JIT and
-  `mlx.metallib` kernels, NAX matmul and attention), with a ~30-line patch to MLX.
-- A real model on MLX (SmolLM2-360M, Llama architecture, from its safetensors) generates the same
-  32 greedy tokens as natively, with the same first-step logits: 9.4 ms per token in the guest,
-  5.85 ms natively (from 64 ms, by cutting round trips from about 1,000 per token to 6).
-- Conformance programs (compute, textures including BC, ETC2/EAC and ASTC, readbacks over 3 MiB,
-  render, argument buffers, events, heaps, completion handlers, threads, Metal 4 queues, compiler,
-  argument tables and residency sets, libraries from files) are identical to native.
-- A llama.cpp-shaped loop of 100 dispatches per command buffer: 298 µs vs 234 µs for `mtlv` and
-  170 µs native.
-- The host runs only what metal-cpp declares, each argument checked against the method's real type,
-  and every index, offset or range either checked (against Metal's limits or the table's real size) or left to the GPU;
-  methods with ones nobody checks, raw resource IDs, and anything that reaches host files, processes
-  or Mach ports are off the list. `tests/escape.cpp` and the host tests try the attacks found so far.
-- On the metal-cpp path, each guest context's Metal work runs in its own process (`mvgpu-exec`)
-  under a deny-by-default sandbox with a private directory. A guest that trips a fatal Metal
-  assertion takes down only its own executor, and a forged GPU address cannot reach another guest's
-  memory (it can when executors share a process: `tests/forge.cpp`). It costs about 15 µs per round
-  trip and 38 ms when a guest process starts.
-- The `mtlv` path, which llama.cpp uses, still runs in the device's own process, where every mtlv
-  context shares one GPU address space. So the device takes one mtlv tenant at a time unless the
-  operator opts in to sharing, and shared mtlv tenants are not isolated from each other. See
-  [SECURITY.md](SECURITY.md).
-
-Details: [docs/poc-results.md](docs/poc-results.md). Earlier device-level spike (driver binding,
-zero-copy, window size, round-trip cost): [docs/spike-results.md](docs/spike-results.md).
-
-Requires macOS 27 (`VZCustomVirtioDevice`). The shared-memory window is 8 GiB at most on both
-Macs tested (M5 Max 128 GB, M6 32 GB); model weights don't use it (they're copied once into GPU-only host memory).
-
-## Layout
-
-| Path | What |
+| | Result |
 |---|---|
-| `host/` | Swift tool `mvgpu-host`: boots a Debian arm64 VM with Virtualization.framework and implements the virtio-gpu device + Metal executor (protocol v2). `native-bench` runs the spike kernels natively. `mvgpu-exec` is the sandboxed per-context executor for the metal-cpp path. |
-| `poc/mtlv/` | Guest library: `mtlv.h` (the Metal subset llama.cpp uses), `mtlv.cpp` (DRM virtgpu ioctls), `mtlv_proto.h` (wire protocol v2), `smoke.cpp` (tests). |
-| `poc/mtlcpp/` | Apple's metal-cpp in the guest: Linux shim headers (`include/`), the generator (`gen/`, run on macOS), the runtime (`runtime/`: `objc_msgSend` trampoline, AAPCS64 decoder, virtio transport, wire format), conformance, ABI, escape and benchmark programs (`tests/`), `check.sh` and `bench.sh`. Host side: `host/Sources/MsgExec`. |
-| `poc/mlx/` | MLX on the metal-cpp runtime: Linux patch, guest build script, check program. |
-| `poc/llama.cpp-mtlv.patch` | Linux Metal backend for llama.cpp on mtlv, against `poc/LLAMA_CPP_BASE_COMMIT`. |
-| `poc/setup-llama.sh` | Recreates `poc/llama.cpp` (patched) and `poc/llama.cpp-native` (baseline). |
-| `poc/build-guest.sh` | Builds llama.cpp inside the VM. |
-| `poc/memcheck.c`, `poc/execcheck.c` | Guest memory checkers: a data pattern re-verified each pass, and cold code pages executed before they are read; both report damaged pages by guest physical address. |
-| `scripts/` | Fetch the Debian image + cloud-init seed, run the VM, ssh in, probe window sizes, interleaved native-vs-VM `llama-bench` (`bench-interleaved.sh`), guest memory integrity under host memory pressure (`memtest.sh` with `hog.c`, `hostmon.sh`). |
-| `kernels.metal` | Spike kernels for `mvgpu-host native-bench`. |
-| `container/` | Patch for apple/container 1.7.1: the device as a containerization `VZInstanceExtension`, `container run --gpus`, `container machine create --gpus`. |
-| `k8s/` | LLMKube on a Mac node: llama-server image, node machine image, manifests, benchmarks. |
-| `kernel/` | Guest kernels for container VMs: cz's config-arm64 plus `CONFIG_DRM_VIRTIO_GPU` (and a Kubernetes-node fragment). |
-| `docs/` | Design, results, LLMKube POC plan. |
+| llama.cpp `test-backend-ops` (llama.cpp 1.0.0, M6) | 19,266 of 19,266 pass in the guest, the same set of tests as native Metal |
+| llama.cpp greedy output | byte-identical to native (Qwen3-0.6B, Qwen3-8B, Qwen3.8-27B) |
+| Generation, Qwen3.8-27B Q4_K_M, M5 Max | 25.15 t/s in the VM, 25.36 in a container, 25.70 in an LLMKube pod; 25.45 native |
+| Generation, Qwen3-8B Q4_K_M, M6 | 30.63 t/s on a 4K-page guest, 30.72 on a 16K-page guest; 29.81 to 30.27 native |
+| A model bigger than the shared region | Nemotron-Super-49B Q6_K (38 GiB) loads and runs in the same range as native |
+| MLX on its Metal backend (M6) | its check program prints exactly what it prints natively, 100 runs of 100 |
+| A model on MLX | SmolLM2-360M: the same 32 greedy tokens and first-step logits as native; 9.4 ms per token vs 5.85 ms native |
+| metal-cpp conformance | compute, textures (BC, ETC2/EAC, ASTC), render, argument buffers, events, heaps, completion handlers, threads, Metal 4 queues: output identical to native |
+| apple/container | `container run --gpus all` with three patches on 1.7.1; `test-backend-ops` identical to native |
+| Kubernetes | a `container machine` joined my home microk8s cluster as a worker; unmodified LLMKube scheduled a model onto it, and a pod on another node called it (27.6 t/s vs 28.1 native) |
+| Isolation (metal-cpp path) | a forged GPU address reads 0 of 1,024 values from another guest program's buffer |
 
-## Reproduce
+Method, raw outputs and the runs that went wrong: [docs/poc-results.md](docs/poc-results.md) (llama.cpp,
+apple/container, Kubernetes, host swap), [docs/metal-cpp-spike.md](docs/metal-cpp-spike.md) (metal-cpp,
+MLX, the executor), [docs/spike-results.md](docs/spike-results.md) (the first device spike),
+[docs/window-and-page-size.md](docs/window-and-page-size.md) (the 64-bit PCI window, and 4K vs 16K
+guests under host swap).
+
+## How it fits together
+
+```
+ Linux guest (stock kernel)                    macOS 27 host
+ llama.cpp Metal backend    MLX, metal-cpp code
+         |                        |
+   mtlv (Metal subset)     metal-cpp runtime (objc_msgSend in the guest)
+         +-----------+------------+
+                     | DRM virtgpu ioctls
+ stock virtio_gpu ====== virtqueues ======>  virtio-gpu device (VZCustomVirtioDevice)
+                                               |-- mtlv ops: run in the host process
+                                               '-- metal-cpp messages: mvgpu-exec, one
+                                                   sandboxed process per guest context
+ shared buffers <===== same pages, no copy =====>  MTLBuffer (bytesNoCopy)
+```
+
+- **The device** (`host/`) is render-only virtio-gpu with one new context type, blob resources,
+  fences and a host-visible shared-memory region. `mvgpu-host` boots a Debian arm64 VM with it; the
+  patches in `container/` put the same device into apple/container.
+- **Two guest paths.** `mtlv` is a hand-written subset of about 40 Metal calls, enough for llama.cpp,
+  whose kernels and op code run unchanged; only its two Objective-C files get a Linux counterpart.
+  The metal-cpp path builds Apple's metal-cpp headers, unmodified, against Linux shim headers and a
+  small runtime that forwards every message, using a table generated from the headers.
+- **Memory.** Buffers the guest touches live in the shared-memory region, and the host wraps the same
+  pages as an `MTLBuffer`. Model weights are copied once into GPU-only host memory outside the region,
+  so host memory bounds model size, not the region. Design: [docs/design.md](docs/design.md).
+
+## Build and run
+
+You need an Apple silicon Mac on macOS 27. The metal-cpp checks and MLX also need Xcode's Metal
+compiler, which is a separate download (`xcodebuild -downloadComponent MetalToolchain`); llama.cpp
+doesn't. Run from the repo root.
+
+A standalone VM and llama.cpp:
 
 ```sh
-scripts/setup.sh                                    # Debian 13 arm64 disk, ssh key, seed ISO -> vm/
-scripts/run.sh --shm-gb 8 --mem-gb 16 --cpus 8      # build + sign host, boot VM (foreground)
+scripts/setup.sh                                  # Debian 13 arm64 disk, ssh key, seed ISO -> vm/
+scripts/run.sh --shm-gb 8 --mem-gb 16 --cpus 8    # build and sign the host tool, boot the VM;
+                                                  # it stays in the foreground, so use a second terminal
 scripts/ssh.sh 'sudo apt-get install -y g++ cmake'
-
-poc/setup-llama.sh                                  # llama.cpp trees at the pinned commit
-scripts/ssh.sh 'cd /mnt/spike/poc/mtlv && g++ -O2 -std=c++17 -o /tmp/smoke smoke.cpp mtlv.cpp -lpthread && /tmp/smoke'
-scripts/ssh.sh /mnt/spike/poc/build-guest.sh
+poc/setup-llama.sh                                # llama.cpp trees at the pinned commit
+scripts/ssh.sh /mnt/spike/poc/build-guest.sh      # build llama.cpp in the guest
 scripts/ssh.sh '~/llama-build/bin/llama-bench -m /mnt/spike/poc/models/<model>.gguf -p 512 -n 128 -r 3'
 ```
 
-The repo root is shared into the guest at `/mnt/spike` (virtio-fs). Put models in `poc/models/`
-(APFS clones with `cp -c` cost no disk).
-
-metal-cpp (guest needs `clang lld libblocksruntime-dev make`; a Mac with Xcode builds the test `.metallib`):
+The repo root is shared into the guest read-only at `/mnt/spike`, and `vm/work` read-write at
+`/mnt/work` (the guest's build output); `scripts/run.sh` builds the host tools outside the repo, under
+`~/Library/Caches/metal-virtio`. Models go in `poc/models/`. metal-cpp (the guest needs
+`clang lld libblocksruntime-dev make`):
 
 ```sh
-poc/mtlcpp/setup.sh                                 # Apple's metal-cpp at the pinned commit
-poc/mtlcpp/make-metallib.sh                         # needs Xcode's Metal compiler
-poc/mtlcpp/check.sh 2                               # every check, native vs guest, PASS/FAIL
-poc/mtlcpp/bench.sh <label> 3                       # native vs guest metal-cpp vs guest mtlv
+poc/mtlcpp/setup.sh             # Apple's metal-cpp at a pinned commit (not vendored)
+poc/mtlcpp/make-metallib.sh     # the test .metallib, needs Xcode's Metal compiler
+poc/mtlcpp/check.sh 2           # every check, native vs guest: PASS or FAIL
+poc/mtlcpp/bench.sh <label> 3   # native vs guest metal-cpp vs guest mtlv
 ```
 
-## Next
+MLX is built twice from the same commit: once on the Mac, because `mlx.metallib` and the generated
+JIT sources need Apple's Metal compiler, and once in the guest from those outputs (the guest needs
+`clang lld make cmake libblocksruntime-dev libc++-dev libc++abi-dev libopenblas-dev liblapacke-dev`):
 
-- Root cause of the guest memory corruption seen on the M6 under host swap.
-- The `mtlv` path in a sandboxed per-context process too (the metal-cpp path already is); a
-  per-container GPU memory budget.
-- metal-cpp: the guest's cost per message (what is left between 9.4 and 5.85 ms per token).
-- KV cache in GPU-only memory for long contexts.
-- The real home in apple/containerization.
+```sh
+poc/mlx/build-mac.sh --model    # MLX for macOS, native reference output, SmolLM2-360M (pinned)
+scripts/ssh.sh 'bash /mnt/spike/poc/mlx/build-guest.sh /mnt/spike/vm/mlx/src \
+  /mnt/spike/vm/mlx/build-mac/_deps /mnt/spike/vm/mlx/build-mac/mlx/backend/metal/jit ~/mlx-build'
+poc/mtlcpp/check.sh 2           # now also MLX and the model, against native
+poc/mlx/repeat.sh 100           # the MLX check 100 times
+```
+
+apple/container with `--gpus` (details in [container/](container/README.md), the guest kernel in
+[kernel/](kernel/README.md); Kubernetes on a Mac node in [k8s/](k8s/README.md) and
+[k8s/join/](k8s/join/README.md)):
+
+```sh
+git clone --branch 1.7.1 https://github.com/apple/container.git && cd container
+git am /path/to/metal-virtio/container/*.patch
+make BUILD_CONFIGURATION=release container
+bin/container system start --install-root "$PWD" --enable-kernel-install
+bin/container run --rm --gpus all --kernel /path/to/vmlinux-arm64-gpu \
+  docker.io/library/debian:trixie-slim ls -l /dev/dri
+```
+
+## Limits
+
+- **macOS 27 only.** `VZCustomVirtioDevice` is new in macOS 27.
+- **The shared-memory region is 8 GiB in practice.** It becomes a PCI BAR in the guest's 64-bit MMIO
+  window, which is exactly 16 GiB and, for the RAM sizes I measured, starts at the guest RAM size plus
+  2 GiB. A BAR is a power of two and starts on a multiple of its size, so 8 GiB always fits and more fits only when the
+  window starts on a 16 GiB boundary: under direct kernel boot, a 16 GiB region worked with 14 or 30
+  GiB of guest RAM and failed with 2, 16 or 48. Under EFI boot (the standalone VM), any region over
+  8 GiB passes `validate()` and the VM stops about 55 ms after start; under direct boot, virtio-gpu
+  comes up without the region and nothing reports an error. The guest page size makes no difference.
+  Weights stay out of the region, but the KV cache doesn't: with 8 GiB, Qwen3.8-27B serves at a 98,304
+  context and fails cleanly at 131,072.
+- **Guest crashes under heavy host swap.** On the M6 (32 GB), guests sometimes crash when the host is
+  deep in swap: module code reads back as zeros, a kernel stack end is overwritten, or a kernel
+  pointer reads as NULL. It happens with no custom device attached (1 of 3 no-device runs in my first
+  controlled set, 5 of 15 across all setups). A later A/B with no device crashed 3 of 12 runs on 4K-page
+  guests and 0 of 12 on 16K-page guests: suggestive, not proof (one-sided Fisher's exact test,
+  p ≈ 0.11). Every crash I've seen was on a 4K guest; the M5 Max never got deep into swap in these runs and never showed it. Use
+  a 16K guest kernel if you can, and leave the host memory to spare. `kernel/` builds 4K kernels; I
+  have booted a 16K build (`CONFIG_ARM64_16K_PAGES=y`), but the repo doesn't ship that fragment yet.
+- **One `mtlv` tenant per device.** The `mtlv` path (llama.cpp) still runs in the device's own process
+  (`mvgpu-host`, or the runtime helper in apple/container), where all its contexts share one GPU
+  address space, so a shader could forge a pointer into another mtlv context's buffers. The device
+  therefore takes one mtlv tenant at a time; `--allow-shared-mtlv` (or `--gpu-allow-shared-mtlv` in
+  apple/container) shares it, and shared tenants are not isolated from each other. Per-context
+  isolation and the sandbox apply to the metal-cpp path. Moving `mtlv` onto the same per-context
+  executor processes is the next step.
+- **Not 1:1 yet on the metal-cpp path:** presentation, MetalFX, APIs that reach host files, processes
+  or Mach ports (refused by design), `newBufferWithBytesNoCopy` over guest memory, and Metal 4 render
+  and machine-learning encoders (untested). Small shared buffers report a 16 KiB `allocatedSize`.
+- **Other engines.** TensorFold doesn't run in the guest: its Metal backend drives Metal through the
+  Objective-C runtime and uses indirect command buffers, residency sets, shared events, counter
+  sampling and the ANE, which `mtlv` doesn't forward. I haven't tried it on the metal-cpp path.
+- **Small models pay for the boundary:** about 4 to 5% on generation for Qwen3-0.6B (2.6 ms per
+  token), within noise from 8B up.
+- **Also missing:** a per-container GPU memory budget, pause/resume and save/restore with the device
+  attached, and bridged networking for machines (joining a cluster takes a route via the Mac and a
+  Calico setting, see [k8s/join/](k8s/join/README.md)). The guest kernel needs `CONFIG_DRM_VIRTIO_GPU`,
+  which apple/container's default kernel lacks.
+
+## Security model
+
+The threat is a malicious guest. [SECURITY.md](SECURITY.md) has the full model, what I assume, what is
+not done, and how to report a problem privately. In short:
+- The device copies each request out of guest memory once and parses only the copy, and checks the
+  values it parses (blob numbers, offsets, sizes, indexes) before they reach Metal or an addition:
+  release Metal doesn't range-check its arguments, some of its checks are assertions that end the
+  process, and Swift traps on overflow. Bad input fails that request, not the device.
+- A guest names blobs by number and may use only its own context's, by id and by generation, so ids
+  reused after a guest reboot don't match. Limits per VM: 64 contexts, 32 executors, 16,384 blobs, blob
+  memory up to the device's recommended working set, 64 MiB per request, a command queue and 32
+  outstanding command buffers per context. A blob counts until its memory is actually freed.
+- On the metal-cpp path, a message runs only if its (class or protocol, selector) pair is on an
+  allowlist generated from metal-cpp, every argument's kind fits the method's real type, and every
+  object argument is the class or protocol metal-cpp declares. Every index, offset or range argument
+  on the list is checked (against Metal's limits or the table's real size) or is one only the GPU
+  uses; the generator leaves off any method with one nobody checks. Also off: lifetime messages,
+  introspection that prints host addresses, raw resource IDs, compile macros, NSArrays of unknown
+  element type, and calls that reach host files, processes or Mach ports.
+  `poc/mtlcpp/tests/escape.cpp` and the host tests try the attacks found so far.
+- Each guest context gets its own executor process (`mvgpu-exec`) under a deny-by-default sandbox
+  modeled on the profile macOS ships for its paravirtualized GPU process: no network, no starting
+  processes, no view of other processes (it leads its own process group), one private directory to
+  write. It gets blob memory only for blobs its own context created and no guest work until its
+  sandbox self-check passes, and every executor is killed when the device stops.
+- That process is the memory boundary. Metal 4 binds memory by GPU address, and a guest can pass any
+  number: with executors in one process, one guest program read all 1,024 values of another's buffer;
+  with a process per context it reads none (`tests/forge.cpp`). It also contains Metal's process
+  aborts on API misuse (`tests/crash.cpp`). It costs about 15 µs per round trip and 38 ms per start.
+- Not covered: guest shaders still reach the host's shader compiler and GPU driver through Metal, as
+  web content does through WebGPU; the `mtlv` path has no executor process yet; the sandbox is entered
+  with `sandbox_init`, which is deprecated. The standalone VM is a development tool (it shares the repo
+  read-only and `vm/work` read-write), and any GPU machine whose guest you don't trust, cluster nodes
+  included, must be created with `--home-mount none`. Details: [SECURITY.md](SECURITY.md), [docs/design.md](docs/design.md) (section 8).
+
+## Repo layout
+
+| Path | What |
+|---|---|
+| `host/` | `mvgpu-host` (Swift): boots a Debian arm64 VM, implements the device and the `mtlv` executor. `MsgExec` runs metal-cpp messages; `mvgpu-exec` is the sandboxed per-context executor. |
+| `poc/mtlv/`, `poc/llama.cpp-mtlv.patch` | The `mtlv` guest library, and a Linux Metal backend for llama.cpp on it (against `poc/LLAMA_CPP_BASE_COMMIT`). |
+| `poc/mtlcpp/` | metal-cpp in the guest: Linux shim headers, the generator (`gen/`, runs on macOS), the runtime (`objc_msgSend` trampoline, AAPCS64 decoder, virtio transport), tests, `check.sh`, `bench.sh`. |
+| `poc/mlx/` | MLX on the metal-cpp runtime: the Linux patch, the guest build script, check and model programs. |
+| `scripts/`, `poc/memcheck.c`, `poc/execcheck.c` | Set up, run and reach the VM, probe region sizes, interleaved native vs VM `llama-bench`, the host-swap harness and its memory checkers. |
+| `container/` | Three patches for apple/container 1.7.1: the device as a `VZInstanceExtension` and `--gpus`; the sandboxed executor; the security hardening and `--gpu-allow-shared-mtlv`. |
+| `kernel/` | Guest kernels for container VMs: apple/containerization's `config-arm64` plus `CONFIG_DRM_VIRTIO_GPU`, and a Kubernetes-node fragment. |
+| `k8s/` | LLMKube on a Mac node: images, manifests, benchmarks, and joining an existing cluster. |
+| `docs/` | Design, results and raw outputs. |
 
 ## License
 
-Apache License 2.0, the same license as apple/container and apple/containerization. See
-[LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache License 2.0 ([LICENSE](LICENSE), [NOTICE](NOTICE)), as for apple/container and
+apple/containerization. The patches in `container/`, `poc/llama.cpp-mtlv.patch` and
+`poc/mlx/mlx-linux.patch` apply to apple/container (Apache 2.0), llama.cpp (MIT) and MLX (MIT); the
+upstream code they carry as context stays under its own project's license. Apple's metal-cpp is not
+included: `poc/mtlcpp/setup.sh` fetches it at a pinned commit.
 
-The patches in `container/`, `poc/llama.cpp-mtlv.patch` and `poc/mlx/mlx-linux.patch` apply to
-apple/container (Apache 2.0), llama.cpp (MIT) and MLX (MIT). The upstream code they carry as
-context stays under its own project's license. Apple's metal-cpp is not included:
-`poc/mtlcpp/setup.sh` fetches it at a pinned commit.
+## Acknowledgements
+
+Almost none of the hard parts are mine. llama.cpp's Metal backend and MLX do the real work in the
+guest, Apple's metal-cpp headers build on Linux without a byte changed, the stock Linux `virtio_gpu`
+driver needed nothing from me, and apple/container's extension hook gave the device a way in. The
+Kubernetes path stands on microk8s, Calico, `squat/generic-device-plugin` and LLMKube.
+
+## Related work
+
+As far as I know, this is the first project to run Apple's Metal API inside Linux VMs on a Mac
+through the stock Linux `virtio_gpu` driver: unmodified Metal programs, llama.cpp's Metal backend and
+MLX among them, run in the guest, and a Mac joins Kubernetes as a worker whose pods run that Metal code
+themselves. Others reach the Mac's GPU from Linux in other ways:
+
+- [MetalPassthrough](https://github.com/giuseppegambino92/MetalPassthrough): Metal compute shaders
+  and CUDA/PTX programs from apple/container Linux containers on the Mac's GPU, through its own API and
+  a custom virtio device that maps the container's memory zero-copy. It plugs into apple/container as a
+  runtime plugin or a `--gpu` patch, and runs each guest process's GPU work in its own host process.
+  It was published in November 2026, independently of this work.
+- [llama.cpp `ggml-virtgpu`](https://github.com/ggml-org/llama.cpp/blob/master/docs/backend/VirtGPU.md):
+  forwards ggml operations from a VM over virtio-gpu to a host ggml backend (ggml-metal on macOS).
+- [libkrun/krunkit](https://github.com/libkrun/krunkit): VMs with virtio-gpu Venus, so guest Vulkan
+  reaches the Mac's GPU through translation to Metal.
+- [onexay/msl](https://github.com/onexay/msl): a WSL-style Linux environment for macOS 27; its notes
+  attribute guest kernel memory corruption under host memory pressure with 4 KiB guest pages to
+  Virtualization.framework's 4 KiB IPA granule path ([msl#42](https://github.com/onexay/msl/issues/42)),
+  and it uses 16 KiB pages to avoid it.
+- [saiyam1814/kiac](https://github.com/saiyam1814/kiac): local Kubernetes on apple/container, with
+  opt-in GPU workers through krunkit and Venus, and (since v0.13.0, as an alpha) a Metal service on the Mac that a
+  pod leases through a Kubernetes DRA claim; the Metal work runs on the host, not in the pod.
+
+## Contributing
+
+Issues and pull requests are welcome. This is a prototype, so for anything bigger than a fix, please
+open an issue first, and I'll tell you early whether it fits where the project is going. If you find
+a way for a guest to reach the host, please report it privately through this repository's security
+advisories rather than in a public issue.

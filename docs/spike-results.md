@@ -68,10 +68,12 @@ Gotchas found:
 | 48 GiB | 8 GiB | boots (window at 0xe00000000) |
 | 48 GiB | 12 GiB | powers off |
 
-The limit doesn't depend on guest RAM. 10 and 12 GiB fail like 16 GiB, consistent with PCI BAR
-power-of-two rounding and a firmware MMIO window that can't place a 16 GiB BAR (inference).
+At the time I read this as a fixed limit. It isn't: the 64-bit window moves with guest RAM, and with
+4, 12 and 48 GiB of RAM it doesn't start on a 16 GiB boundary, so the 16 GiB BAR that a 10, 12 or
+16 GiB region rounds up to can't be placed. [window-and-page-size.md](window-and-page-size.md) has
+the rule and the RAM sizes where a 16 GiB region works.
 `VZVirtualMachineConfiguration.validate()` accepts these configurations; the VM just stops. That
-is worth a Feedback to Apple.
+is worth reporting upstream.
 
 Design consequence: the region is a CPU-access aperture, not GPU memory. GPU-only buffers (weights,
 KV cache) live in host memory and don't need to be guest-mapped; weights can be streamed through

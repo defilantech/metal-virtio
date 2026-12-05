@@ -1,0 +1,19 @@
+<repo>/host/Package.swift: ExecIPC: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/Library/Frameworks' not found
+<repo>/host/Package.swift: MsgExec: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/Library/Frameworks' not found
+<repo>/host/Package.swift: mvgpu-exec-product: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/usr/lib' not found
+<repo>/host/Package.swift: mvgpu-exec-product: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/Library/Frameworks' not found
+<repo>/host/Sources/mvgpu-host/MetalExecutor.swift:101:29: [1;33mwarning: [1;39m'location' was deprecated in macOS 27.0: Not applicable on Apple Silicon[0;0m [#]8;;https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration\DeprecatedDeclaration]8;;\]
+ [0;36m99 |[0;0m         w.u64(UInt64(device.maxThreadgroupMemoryLength))
+[0;36m100 |[0;0m         w.u32(device.hasUnifiedMemory ? 1 : 0)
+[0;36m101 |[0;0m         w.u32(UInt32(device.location.rawValue))
+    [0;36m|[0;0m                             `- [1;33mwarning: [1;39m'location' was deprecated in macOS 27.0: Not applicable on Apple Silicon[0;0m [#]8;;https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration\DeprecatedDeclaration]8;;\]
+[0;36m102 |[0;0m         // Probe past the families this was written against (an M6 is Apple11; llama.cpp tunes
+[0;36m103 |[0;0m         // kernels per family). supportsFamily answers false for values the device doesn't have.
+
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
+<repo>/host/Package.swift: mvgpu-host-product: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/usr/lib' not found
+<repo>/host/Package.swift: mvgpu-host-product: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/Library/Frameworks' not found
+[846.324] vm: custom virtio max shm regions = 1, max memory = 32 GiB
+[846.325] vm: configuration valid (cpus=8 mem=12GiB shm=8GiB)
+[846.406] vm: started
+[157.933] vm: signal 15, requesting guest shutdown (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)

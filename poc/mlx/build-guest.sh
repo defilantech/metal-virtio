@@ -1,7 +1,8 @@
 #!/bin/bash
 # Builds MLX in the Linux guest with its Metal backend on this repo's metal-cpp runtime, and the
 # check program. Run inside the guest. Inputs come from a Mac build of the same MLX commit
-# (poc/mlx/MLX_COMMIT), since three steps need Apple's Metal compiler:
+# (poc/mlx/MLX_COMMIT), since three steps need Apple's Metal compiler. poc/mlx/build-mac.sh makes them
+# on the Mac and prints the command line for this script:
 #   - the MLX source with poc/mlx/mlx-linux.patch applied
 #   - deps: the fmt, json and gguflib sources MLX fetches (build-mac/_deps/*-src)
 #   - jit: the generated JIT kernel sources (build-mac/mlx/backend/metal/jit)
@@ -27,6 +28,9 @@ link_check() {
         "$here/mlx_llm.cpp" "$out/libmlx.a" "$LIBCXX/libmtlcpp.a" \
         -lBlocksRuntime -lopenblas -llapacke -llapack -ldl -lpthread -o "$out/mlx_llm"
     mkdir -p "$RUN"
+    # MLX loads mlx.metallib from next to the binary. build-mac.sh made it; the guest copies it, so the
+    # host never writes into vm/work.
+    cp /mnt/spike/vm/mlx/mlx.metallib "$RUN/mlx.metallib"
     cp "$out/mlx_check" "$RUN/mlx_check-guest"
     cp "$out/mlx_llm" "$RUN/mlx_llm-guest"
     echo "$src $out" > "$RUN/build-guest.args"

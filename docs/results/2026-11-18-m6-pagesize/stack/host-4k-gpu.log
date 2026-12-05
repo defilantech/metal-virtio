@@ -1,0 +1,16 @@
+<repo>/host/Package.swift: mvgpu-host-product: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/usr/lib' not found
+<repo>/host/Package.swift: mvgpu-host-product: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/Library/Frameworks' not found
+[346.460] vm: custom virtio max shm regions = 1, max memory = 32 GiB
+[346.460] vm: configuration valid (cpus=8 mem=8GiB shm=8GiB)
+[346.461] gpu: device created, shm regions: ["id=1 size=8192MiB"], metal: Apple M6
+[346.538] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[346.538] vm: started
+[346.584] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[346.589] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[346.589] gpu: DRIVER_OK, negotiated features lo=0x00000000 hi=0x00000001
+[346.591] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[347.448] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[348.139] gpu: DRIVER_OK, negotiated features lo=0x30000019 hi=0x00000005
+[354.753] gpu: ctx 1 created capset=24 name=llama-simple
+[372.266] gpu: ctx 1 created capset=24 name=llama-simple
+[523.998] vm: signal 15, requesting guest shutdown (commands=587 cbs=279 queries=244 dispatches=37420 submitBytes=10794824 blobs=14 blobBytes=5509234688 hostEncode/cb=51.0us)

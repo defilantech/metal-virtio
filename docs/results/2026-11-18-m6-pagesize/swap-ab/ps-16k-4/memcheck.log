@@ -1,0 +1,5 @@
+memcheck: 7168 MiB, 1835008 pages, interval 60 s, start 1794995774
+pass 1 t=1794995871 took=36.2s bad_pages=0 total=0
+pass 2 t=1794995963 took=32.6s bad_pages=0 total=0
+pass 3 t=1794996047 took=23.4s bad_pages=0 total=0
+memcheck done: passes=3 bad_pages=0

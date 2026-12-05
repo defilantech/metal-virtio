@@ -55,8 +55,8 @@ and upgrade per Mac, and Metal workloads are not ordinary pods.
 - WWDC26 session 224 introduced custom Virtio devices and names "efficient guest access to machine
   learning accelerators" as a use case.
 
-Nobody has shipped GPU compute for Linux guests on Virtualization.framework. Forwarding at the
-Metal level is the only measured route close to native speed.
+Of the routes above, forwarding at the Metal level is the one measured closest to native speed.
+Other projects that reach the Mac's GPU from Linux are listed in the README's Related work.
 
 ## 3. Goals, non-goals, anti-goals
 
@@ -65,8 +65,8 @@ Metal level is the only measured route close to native speed.
 2. Token generation (llama-bench `tg128`) within ~5% of native Metal llama.cpp on the same Mac and
    the same llama.cpp commit; prompt processing (`pp512`) close to native as well. API remoting's
    ~96% is the bar to beat. Each chip is compared with its own native baseline.
-3. Models larger than the shared window work (the window is at most 8 GiB on both Macs measured,
-   and may be smaller elsewhere; see section 5).
+3. Models larger than the shared window work (the window is 8 GiB in practice, set by the guest's
+   64-bit PCI window; see section 5).
 4. Safe with many GPU users at once: each guest process's GPU work is isolated from every other
    guest process (including other pods in the same node VM), from other containers, and from the
    host.
@@ -108,8 +108,9 @@ kernel 6.12.
   2.6 GB of buffers were shared without host copies.
 - **Round trip.** Empty submit 43-47 µs p50. No-op dispatch commit+wait 144-170 µs in the guest vs
   135-144 µs native. GPU copy bandwidth 524 vs 549-553 GB/s.
-- **Window size.** At most 8 GiB per device (one region per device), independent of guest RAM.
-  Larger sizes pass `validate()` but the VM powers off ~55 ms after start.
+- **Window size.** 8 GiB per device in practice (one region per device). Larger sizes pass
+  `validate()`, and then the VM powers off ~55 ms after start under EFI boot. The cause turned out
+  to be the guest's 64-bit PCI window (section 5).
 
 ## 5. Constraints
 
@@ -118,14 +119,15 @@ Facts the design must respect, from the SDK, the Linux driver, and the spike.
 - **macOS 27+ only.** `VZCustomVirtioDevice` and friends are `API_AVAILABLE(macos(27.0))`. The
   feature must be gated with `#available` and the rest of apple/container keeps its current
   deployment target.
-- **One shared-memory region per device; at most 8 GiB on both Macs measured** (M5 Max 128 GB on
-  macOS 27.0.1, M6 32 GB on macOS 27.2.1, EFI boot), so the cap does not follow host memory.
-  apple/container boots kernels directly with `VZLinuxBootLoader` (8 GiB works there on the M5 Max;
-  larger sizes are untried), and older chips have smaller guest address spaces; the limit in those
-  cases is unmeasured. Larger sizes
-  pass `validate()` and then power the VM off, so the size can't be discovered by trial at
-  container start. Treat the region as a CPU-access aperture, not as GPU memory, and design for
-  apertures as small as 2 GiB.
+- **One shared-memory region per device, 8 GiB in practice.** The region becomes a PCI BAR in the
+  guest's 64-bit MMIO window, which is exactly 16 GiB and, for the RAM sizes I measured, starts at
+  the guest RAM size plus 2 GiB. A BAR is a power of two and starts on a multiple of its size, so
+  8 GiB always fits, and more fits only when the window starts on a 16 GiB boundary (guest RAM of 14 or 30 GiB, for
+  example). Under EFI boot a region that doesn't fit powers the VM off; under direct kernel boot
+  (`VZLinuxBootLoader`, as apple/container uses) virtio-gpu comes up without the region and nothing
+  reports an error. Guest page size makes no difference. Details:
+  [window-and-page-size.md](window-and-page-size.md). Treat the region as a CPU-access aperture, not
+  as GPU memory.
 - **Mapping rules.** `mapMemory`/`unmapMemory` take host-page-aligned (16 KiB) offsets and sizes.
   Unmap must name exactly a previously mapped range; partial unmaps and overlapping maps fail with
   `VZErrorDomain` code 10.
@@ -142,8 +144,8 @@ Facts the design must respect, from the SDK, the Linux driver, and the spike.
   (6.18.5) has `CONFIG_DRM=y` but `# CONFIG_DRM_VIRTIO_GPU is not set`.
 - **Device threading.** VZ calls the device delegate on one serial queue. That queue must never
   block on GPU work.
-- **TOCTOU.** Apple's guidance: read each virtqueue element's guest memory once, into a private
-  copy, and parse only the copy.
+- **TOCTOU.** Read each virtqueue element's guest memory once, into a private copy, and parse only
+  the copy.
 - **Process model.** Each apple/container container runs in its own VM inside its own runtime
   helper process (`container-runtime-linux`). The device delegate runs in that process. VZ offers
   no handle to guest RAM that a different process can use.
@@ -382,12 +384,12 @@ Threat: a malicious or compromised guest.
   boots under direct kernel boot (`VZLinuxBootLoader`, as apple/container uses) on every available
   Mac, and take a native baseline per chip.
   Status: done in both, with protocol v2. `test-backend-ops` identical to native and generation at
-  parity on an M5 Max and an M6 ([poc-results.md](poc-results.md)). 8 GiB is the largest window on
-  both under EFI boot; under direct kernel boot 8 GiB works on the M5 Max, larger sizes untried.
+  parity on an M5 Max and an M6 ([poc-results.md](poc-results.md)). The region limit is the
+  guest's 64-bit PCI window under both boot paths ([window-and-page-size.md](window-and-page-size.md)).
 - **M2: upstream proposal.** Open an issue on apple/container linking #1511 and Discussion #62
-  with this design and the M1 numbers; get a maintainer to acknowledge the plan. In parallel: file
-  Apple Feedback for the silent power-off above 8 GiB; send the Linux `1ULL << id` capset-mask fix;
-  request a virtio-gpu capset ID.
+  with this design and the M1 numbers; get a maintainer to acknowledge the plan. In parallel: have
+  `validate()` reject a region the guest's 64-bit window can't hold; send the Linux `1ULL << id`
+  capset-mask fix; request a virtio-gpu capset ID.
 - **M3: upstream PRs** in the order maintainers agree: containerization (kernel config,
   `VMConfiguration` option, device, executor, protocol spec, tests), container (`--gpus`, docs),
   llama.cpp (Linux Metal backend).

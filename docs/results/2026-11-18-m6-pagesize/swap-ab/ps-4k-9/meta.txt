@@ -1,0 +1,3 @@
+start=1794999851 mode=nogpu shm=8 exec_mib=0 work=read prehog=16 hog=16 dur=240 vz=3266
+fault seen at 1795000057 (t+206 s)
+end=1795000167

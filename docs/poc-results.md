@@ -265,7 +265,7 @@ outputs: `docs/results/2026-11-13-m6/`.
   (`lo=0x30000019 hi=0x00000005`). The mtlv smoke tests pass; empty command buffer round trip
   64.7 µs.
 - **Window size** (`scripts/shm-sizes.sh 12 4 8 9 10 12 16 24`, EFI boot): 4 and 8 GiB boot with
-  the driver up. 9, 10, 12, 16 and 24 GiB pass `validate()`, then the VM stops about 50 ms after
+  the driver up. 9, 10, 12, 16 and 24 GiB pass `validate()`, then the VM stops about 55 ms after
   start, exactly as on the M5 Max. The cap is the same on a 32 GB and a 128 GB Mac and on macOS
   27.0.1 and 27.2.1, so it does not scale with host memory. Under direct kernel boot (what
   apple/container uses) the 8 GiB default runs on the M5 Max; larger sizes under direct boot are
@@ -321,7 +321,7 @@ same VM (the host now reports the M6 as Apple11, after the GPU family fix). Raw:
   | Qwen3-8B Q4_K_M | 856.9 | 861.0 (100.5%) | 30.16 | 30.32 (100.5%) |
   | Gemma 3 12B Q5_K_M | 553.1 | 552.9 (100.0%) | 17.20 | 17.15 (99.7%) |
 
-### Guest memory corruption under host memory pressure (not this device; open with Apple)
+### Guest memory corruption under host memory pressure (not this device; open)
 
 With the M6 deep in swap, the guest's kernel memory read back wrong five times on 2026-11-13.
 
@@ -397,7 +397,7 @@ Virtualization.framework), below anything this repo controls.
 - **What gets damaged:** every damaged page we could see was kernel memory (module code read back
   as zeros, kernel stacks, the vmalloc tree). The two checkers never found a bad page: `memcheck`
   (data reads) and `execcheck` (code pages executed before they are read).
-- **Reproduction for Apple, with no custom device involved:** `scripts/memtest.sh <name> nogpu read
+- **Reproduction, with no custom device involved:** `scripts/memtest.sh <name> nogpu read
   16 16 240`. Use a 32 GB Mac. It fails within a few minutes about a third of the time.
 
 Raw data: [results/2026-11-13-m6/memtest/](results/2026-11-13-m6/memtest/), one directory per run
@@ -432,7 +432,7 @@ writable share. Raw outputs and the scripts that ran:
   that a command buffer names only its own context's buffers, but its contexts still share the
   device's GPU address space, so the device takes one mtlv tenant at a time unless the operator opts
   in.
-- Report the guest memory corruption under host swap to Apple (it also happens with no custom device; above).
+- The guest memory corruption under host swap (it also happens with no custom device; above). A later A/B crashed 3 of 12 runs on 4K-page guests and 0 of 12 on 16K-page guests: [window-and-page-size.md](window-and-page-size.md).
 - TensorFold in a container (needs ICBs, residency sets, events, counters forwarded, or a TensorFold
   backend over mtlv).
 - Per-container GPU memory budget from the executor's blob accounting.

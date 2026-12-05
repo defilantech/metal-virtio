@@ -1,0 +1,17 @@
+<repo>/host/Package.swift: mvgpu-host-product: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/usr/lib' not found
+<repo>/host/Package.swift: mvgpu-host-product: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/Library/Frameworks' not found
+[694.039] vm: custom virtio max shm regions = 1, max memory = 32 GiB
+[694.039] vm: configuration valid (cpus=8 mem=8GiB shm=8GiB)
+[694.039] gpu: device created, shm regions: ["id=1 size=8192MiB"], metal: Apple M6
+[694.098] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[694.099] vm: started
+[694.143] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[694.148] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[694.150] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[694.150] gpu: DRIVER_OK, negotiated features lo=0x00000000 hi=0x00000001
+[694.985] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[695.597] gpu: DRIVER_OK, negotiated features lo=0x30000019 hi=0x00000005
+[701.655] gpu: ctx 1 created capset=24 name=llama-bench
+[719.879] gpu: reset (commands=1447 cbs=1238 queries=155 dispatches=281636 submitBytes=81272672 blobs=9 blobBytes=5251416064 hostEncode/cb=64.3us)
+[720.043] gpu: stop (commands=1447 cbs=1238 queries=155 dispatches=281636 submitBytes=81272672 blobs=9 blobBytes=5251416064 hostEncode/cb=64.3us)
+[720.059] vm: guest stopped (commands=1447 cbs=1238 queries=155 dispatches=281636 submitBytes=81272672 blobs=9 blobBytes=5251416064 hostEncode/cb=64.3us)

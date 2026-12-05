@@ -1,0 +1,23 @@
+compile_all: ok
+abi: 236 shape tests, 236 passed, 0 failed
+escape: all refused
+forged GPU address: another guest program's buffer out of reach
+compute run 1: identical to native (23 lines)
+compute run 2: identical to native (23 lines)
+conformance run 1: identical to native (21 lines)
+conformance run 2: identical to native (21 lines)
+handlers run 1: identical to native (8 lines)
+handlers run 2: identical to native (8 lines)
+threads run 1: identical to native (6 lines)
+threads run 2: identical to native (6 lines)
+metal4 run 1: identical to native (6 lines)
+metal4 run 2: identical to native (6 lines)
+textures run 1: identical to native (15 lines)
+textures run 2: identical to native (15 lines)
+metallib run 1: identical to native (4 lines)
+metallib run 2: identical to native (4 lines)
+crash isolation: the guest program carried on, the host kept running, the next program is identical to native
+mlx run 1: identical to native (14 lines)
+mlx run 2: identical to native (14 lines)
+model (SmolLM2-360M, 32 greedy tokens): identical to native; decode 9.20 ms per token (108.7 tokens/s) over 30 steps
+PASS

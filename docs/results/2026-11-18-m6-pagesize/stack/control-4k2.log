@@ -1,0 +1,4 @@
+awk: syntax error at source line 1
+ context is
+	 >>> printf <<<  "%s %s; "
+awk: bailing out at source line 1

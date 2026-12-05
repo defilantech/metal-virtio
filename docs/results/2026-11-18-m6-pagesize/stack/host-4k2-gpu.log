@@ -1,0 +1,135 @@
+<repo>/host/Package.swift: ExecIPC: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/Library/Frameworks' not found
+<repo>/host/Package.swift: MsgExec: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/Library/Frameworks' not found
+<repo>/host/Package.swift: mvgpu-exec-product: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/usr/lib' not found
+<repo>/host/Package.swift: mvgpu-exec-product: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/Library/Frameworks' not found
+<repo>/host/Sources/mvgpu-host/MetalExecutor.swift:101:29: [1;33mwarning: [1;39m'location' was deprecated in macOS 27.0: Not applicable on Apple Silicon[0;0m [#]8;;https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration\DeprecatedDeclaration]8;;\]
+ [0;36m99 |[0;0m         w.u64(UInt64(device.maxThreadgroupMemoryLength))
+[0;36m100 |[0;0m         w.u32(device.hasUnifiedMemory ? 1 : 0)
+[0;36m101 |[0;0m         w.u32(UInt32(device.location.rawValue))
+    [0;36m|[0;0m                             `- [1;33mwarning: [1;39m'location' was deprecated in macOS 27.0: Not applicable on Apple Silicon[0;0m [#]8;;https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration\DeprecatedDeclaration]8;;\]
+[0;36m102 |[0;0m         // Probe past the families this was written against (an M6 is Apple11; llama.cpp tunes
+[0;36m103 |[0;0m         // kernels per family). supportsFamily answers false for values the device doesn't have.
+
+[#DeprecatedDeclaration]: <https://docs.swift.org/compiler/documentation/diagnostics/deprecated-declaration>
+<repo>/host/Package.swift: mvgpu-host-product: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/usr/lib' not found
+<repo>/host/Package.swift: mvgpu-host-product: ld: warning: search path '/Library/Developer/CommandLineTools/Developer/Library/Frameworks' not found
+[273.682] vm: custom virtio max shm regions = 1, max memory = 32 GiB
+[273.682] vm: configuration valid (cpus=8 mem=8GiB shm=8GiB)
+[273.682] gpu: device created, shm regions: ["id=1 size=8192MiB"], metal: Apple M6
+[273.744] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[273.744] vm: started
+[273.787] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[273.791] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[273.794] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[273.794] gpu: DRIVER_OK, negotiated features lo=0x00000000 hi=0x00000001
+[274.622] gpu: reset (commands=0 cbs=0 queries=0 dispatches=0 submitBytes=0 blobs=0 blobBytes=0 hostEncode/cb=0.0us)
+[275.232] gpu: DRIVER_OK, negotiated features lo=0x30000019 hi=0x00000005
+[293.705] gpu: ctx 1 created capset=24 name=escape
+[293.707] ctx 1 executor started (pid 19487) in 0.4 ms
+[293.900] ctx 1 executor pid 19487, sandbox: reading the home directory denied, write outside the temp dirs denied, network denied, starting processes denied, other Mach services (the pasteboard) denied
+[293.913] ctx 1 metal-cpp: no class NSTask
+[293.914] ctx 1 metal-cpp: -[__NSCFString writeToFile:atomically:] is not allowed
+[293.914] ctx 1 metal-cpp: -[AGXG18GDevice newLibraryWithURL:error:] is not allowed
+[293.918] ctx 1 metal-cpp: -setBytes:length:atIndex: argument 0: kind Z does not fit type r^v
+[293.919] ctx 1 metal-cpp: -getDefaultSamplePositions:count: argument 0: kind V does not fit type ^{?=ff}
+[293.919] ctx 1 metal-cpp: -addCompletedHandler: argument 0: kind O does not fit type @?
+[293.919] ctx 1 metal-cpp: -[__NSSingleObjectArrayI objectAtIndex:] raised NSRangeException: *** -[__NSSingleObjectArrayI objectAtIndex:]: index 99 beyond bounds [0 .. 0]
+[293.922] ctx 1 metal-cpp: -replaceRegion:mipmapLevel:withBytes:bytesPerRow: argument 2: kind Z does not fit type r^v
+[293.922] ctx 1 metal-cpp: -useResources:count:usage: argument 0: kind P does not fit type r^@
+[293.922] ctx 1 metal-cpp: -getDefaultSamplePositions:count: argument 0: kind N does not fit type ^{?=ff}
+[293.935] ctx 1 executor (pid 19487) exited with status 0
+[294.051] gpu: ctx 1 created capset=24 name=forge
+[294.052] ctx 1 executor started (pid 19497) in 0.2 ms
+[294.076] ctx 1 executor pid 19497, sandbox: reading the home directory denied, write outside the temp dirs denied, network denied, starting processes denied, other Mach services (the pasteboard) denied
+[297.069] gpu: ctx 2 created capset=24 name=forge
+[297.071] ctx 2 executor started (pid 19504) in 0.5 ms
+[297.106] ctx 2 executor pid 19504, sandbox: reading the home directory denied, write outside the temp dirs denied, network denied, starting processes denied, other Mach services (the pasteboard) denied
+[297.132] ctx 2 executor (pid 19504) exited with status 0
+[297.297] gpu: ctx 2 created capset=24 name=compute
+[297.298] ctx 2 executor started (pid 19513) in 0.3 ms
+[297.323] ctx 2 executor pid 19513, sandbox: reading the home directory denied, write outside the temp dirs denied, network denied, starting processes denied, other Mach services (the pasteboard) denied
+[297.378] ctx 2 executor (pid 19513) exited with status 0
+[298.360] gpu: ctx 2 created capset=24 name=compute
+[298.361] ctx 2 executor started (pid 19527) in 0.3 ms
+[298.390] ctx 2 executor pid 19527, sandbox: reading the home directory denied, write outside the temp dirs denied, network denied, starting processes denied, other Mach services (the pasteboard) denied
+[298.445] ctx 2 executor (pid 19527) exited with status 0
+[299.400] gpu: ctx 2 created capset=24 name=conformance
+[299.402] ctx 2 executor started (pid 19541) in 0.7 ms
+[299.432] ctx 2 executor pid 19541, sandbox: reading the home directory denied, write outside the temp dirs denied, network denied, starting processes denied, other Mach services (the pasteboard) denied
+[299.470] ctx 2 executor (pid 19541) exited with status 0
+[300.409] gpu: ctx 2 created capset=24 name=conformance
+[300.410] ctx 2 executor started (pid 19555) in 0.5 ms
+[300.442] ctx 2 executor pid 19555, sandbox: reading the home directory denied, write outside the temp dirs denied, network denied, starting processes denied, other Mach services (the pasteboard) denied
+[300.481] ctx 2 executor (pid 19555) exited with status 0
+[301.436] gpu: ctx 2 created capset=24 name=handlers
+[301.437] ctx 2 executor started (pid 19570) in 0.6 ms
+[301.464] ctx 2 executor pid 19570, sandbox: reading the home directory denied, write outside the temp dirs denied, network denied, starting processes denied, other Mach services (the pasteboard) denied
+[301.514] ctx 2 executor (pid 19570) exited with status 0
+[302.456] gpu: ctx 2 created capset=24 name=handlers
+[302.458] ctx 2 executor started (pid 19584) in 0.5 ms
+[302.485] ctx 2 executor pid 19584, sandbox: reading the home directory denied, write outside the temp dirs denied, network denied, starting processes denied, other Mach services (the pasteboard) denied
+[302.534] ctx 2 executor (pid 19584) exited with status 0
+[303.493] gpu: ctx 2 created capset=24 name=threads
+[303.494] ctx 2 executor started (pid 19599) in 0.4 ms
+[303.526] ctx 2 executor pid 19599, sandbox: reading the home directory denied, write outside the temp dirs denied, network denied, starting processes denied, other Mach services (the pasteboard) denied
+[304.229] ctx 2 executor (pid 19599) exited with status 0
+[304.486] gpu: ctx 2 created capset=24 name=threads
+[304.487] ctx 2 executor started (pid 19612) in 0.3 ms
+[304.512] ctx 2 executor pid 19612, sandbox: reading the home directory denied, write outside the temp dirs denied, network denied, starting processes denied, other Mach services (the pasteboard) denied
+[305.214] ctx 2 executor (pid 19612) exited with status 0
+[305.539] gpu: ctx 2 created capset=24 name=metal4
+[305.541] ctx 2 executor started (pid 19626) in 0.5 ms
+[305.570] ctx 2 executor pid 19626, sandbox: reading the home directory denied, write outside the temp dirs denied, network denied, starting processes denied, other Mach services (the pasteboard) denied
+[305.595] ctx 2 executor (pid 19626) exited with status 0
+[306.552] gpu: ctx 2 created capset=24 name=metal4
+[306.554] ctx 2 executor started (pid 19639) in 0.5 ms
+[306.586] ctx 2 executor pid 19639, sandbox: reading the home directory denied, write outside the temp dirs denied, network denied, starting processes denied, other Mach services (the pasteboard) denied
+[306.612] ctx 2 executor (pid 19639) exited with status 0
+[307.571] gpu: ctx 2 created capset=24 name=textures
+[307.572] ctx 2 executor started (pid 19653) in 0.3 ms
+[307.597] ctx 2 executor pid 19653, sandbox: reading the home directory denied, write outside the temp dirs denied, network denied, starting processes denied, other Mach services (the pasteboard) denied
+[307.753] ctx 2 executor (pid 19653) exited with status 0
+[308.609] gpu: ctx 2 created capset=24 name=textures
+[308.610] ctx 2 executor started (pid 19666) in 0.4 ms
+[308.637] ctx 2 executor pid 19666, sandbox: reading the home directory denied, write outside the temp dirs denied, network denied, starting processes denied, other Mach services (the pasteboard) denied
+[308.786] ctx 2 executor (pid 19666) exited with status 0
+[309.651] gpu: ctx 2 created capset=24 name=metallib
+[309.653] ctx 2 executor started (pid 19680) in 0.7 ms
+[309.685] ctx 2 executor pid 19680, sandbox: reading the home directory denied, write outside the temp dirs denied, network denied, starting processes denied, other Mach services (the pasteboard) denied
+[309.718] ctx 2 executor (pid 19680) exited with status 0
+[310.653] gpu: ctx 2 created capset=24 name=metallib
+[310.655] ctx 2 executor started (pid 19693) in 0.6 ms
+[310.684] ctx 2 executor pid 19693, sandbox: reading the home directory denied, write outside the temp dirs denied, network denied, starting processes denied, other Mach services (the pasteboard) denied
+[310.717] ctx 2 executor (pid 19693) exited with status 0
+[311.702] gpu: ctx 2 created capset=24 name=crash
+[311.704] ctx 2 executor started (pid 19703) in 0.5 ms
+[311.737] ctx 2 executor pid 19703, sandbox: reading the home directory denied, write outside the temp dirs denied, network denied, starting processes denied, other Mach services (the pasteboard) denied
+-[IOGPUMetalCommandBuffer validate]:215: failed assertion `commit command buffer with uncommitted encoder'
+[311.753] ctx 2 executor (pid 19703) killed by signal 6
+[311.753] ctx 2 metal-cpp: executor stopped: killed by signal 6
+[311.753] ctx 2 metal-cpp: executor stopped: killed by signal 6
+[311.753] ctx 2 metal-cpp: executor stopped: killed by signal 6
+[311.929] gpu: ctx 2 created capset=24 name=compute
+[311.929] ctx 2 executor started (pid 19712) in 0.2 ms
+[311.946] ctx 2 executor pid 19712, sandbox: reading the home directory denied, write outside the temp dirs denied, network denied, starting processes denied, other Mach services (the pasteboard) denied
+[311.993] ctx 2 executor (pid 19712) exited with status 0
+[314.316] gpu: ctx 2 created capset=24 name=mlx_check-guest
+[314.317] ctx 2 executor started (pid 19733) in 0.2 ms
+[314.338] ctx 2 executor pid 19733, sandbox: reading the home directory denied, write outside the temp dirs denied, network denied, starting processes denied, other Mach services (the pasteboard) denied
+[314.398] ctx 2 executor (pid 19733) exited with status 0
+[315.368] gpu: ctx 2 created capset=24 name=mlx_check-guest
+[315.369] ctx 2 executor started (pid 19746) in 0.4 ms
+[315.400] ctx 2 executor pid 19746, sandbox: reading the home directory denied, write outside the temp dirs denied, network denied, starting processes denied, other Mach services (the pasteboard) denied
+[315.459] ctx 2 executor (pid 19746) exited with status 0
+[316.409] gpu: ctx 2 created capset=24 name=mlx_llm-guest
+[316.411] ctx 2 executor started (pid 19761) in 0.5 ms
+[316.442] ctx 2 executor pid 19761, sandbox: reading the home directory denied, write outside the temp dirs denied, network denied, starting processes denied, other Mach services (the pasteboard) denied
+[317.343] ctx 2 executor (pid 19761) exited with status 0
+[318.422] gpu: ctx 2 created capset=24 name=llama-simple
+[319.174] gpu: ctx 2 created capset=24 name=llama-simple
+[323.985] ctx 1 executor (pid 19497) exited with status 0
+[324.296] gpu: ctx 1 created capset=24 name=test-backend-op
+[620.768] gpu: ctx 1 created capset=24 name=llama-bench
+[641.574] gpu: reset (commands=297434 cbs=247159 queries=13805 dispatches=392701 submitBytes=121518444 blobs=6071 blobBytes=38587858944 hostEncode/cb=2.6us)
+[641.783] gpu: stop (commands=297434 cbs=247159 queries=13805 dispatches=392701 submitBytes=121518444 blobs=6071 blobBytes=38587858944 hostEncode/cb=2.6us)
+[641.800] vm: guest stopped (commands=297434 cbs=247159 queries=13805 dispatches=392701 submitBytes=121518444 blobs=6071 blobBytes=38587858944 hostEncode/cb=2.6us)

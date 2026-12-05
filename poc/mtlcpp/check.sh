@@ -15,6 +15,7 @@ main() {
     rm -f "$out"/*.txt "$out"/*.err
     local tests="compute conformance handlers threads metal4 textures" lib=poc/mtlcpp/prebuilt/lib.metallib
     [ -f "$lib" ] && tests="$tests metallib"  # built on a Mac with Xcode by make-metallib.sh
+    [ -f "$lib" ] || echo "metallib: skipped (no $lib; poc/mtlcpp/make-metallib.sh builds it with Xcode's Metal Toolchain)"
     for t in $tests; do
         clang++ -std=c++17 -O2 -Ipoc/mtlcpp/metal-cpp "poc/mtlcpp/tests/$t.cpp" -framework Metal -framework Foundation \
             -o "$out/$t-native" || return 1

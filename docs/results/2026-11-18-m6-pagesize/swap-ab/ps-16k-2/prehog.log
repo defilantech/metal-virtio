@@ -1,0 +1,8 @@
+hog: 16 GiB filled in 3 s
+hog: pass 50 t=14
+hog: pass 100 t=26
+hog: pass 150 t=36
+hog: pass 200 t=48
+hog: pass 250 t=60
+hog: pass 300 t=71
+hog: pass 350 t=83

@@ -81,7 +81,7 @@ receiver's own method signature (checked against the generated allowlist). It si
 - Presentation, MetalFX, and Metal 4 beyond what the generic path covers for free.
 - Indirect command buffers, residency sets and shared events beyond what is generic. TensorFold
   needs them.
-- Where this lives upstream (apple/containerization, metal-cpp, or here). That is Apple's call.
+- Where this lives upstream (apple/containerization, metal-cpp, or here). That is the maintainers' call.
 
 ## Where it runs
 
