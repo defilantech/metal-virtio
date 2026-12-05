@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/defilantech/metal-virtio/security/advisories/new
+    about: Anything that lets a guest reach the host, another guest, or more of the Mac than SECURITY.md says. Please report it privately.
+  - name: Questions and ideas
+    url: https://github.com/defilantech/metal-virtio/discussions
+    about: How something works, whether something could work, or what you're building with it.

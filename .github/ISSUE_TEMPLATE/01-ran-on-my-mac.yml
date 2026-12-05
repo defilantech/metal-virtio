@@ -1,0 +1,65 @@
+name: It ran on my Mac
+description: Report a run on your hardware, whether it worked or not. This is how the tested-on list grows.
+title: "[Report]: "
+labels: ["report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for trying it. Reports from Macs I don't have are the most useful thing you can send, including ones where it failed.
+  - type: input
+    id: mac
+    attributes:
+      label: Mac
+      description: Model, chip and memory.
+      placeholder: MacBook Pro, M4 Pro, 48 GB
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and build
+      description: Output of `sw_vers -productVersion` and `sw_vers -buildVersion`.
+      placeholder: "27.2.1 (26B131)"
+    validations:
+      required: true
+  - type: dropdown
+    id: path
+    attributes:
+      label: What you ran
+      multiple: true
+      options:
+        - The quickstart (container run --gpus)
+        - A container machine as a Kubernetes worker
+        - The standalone VM (scripts/run.sh)
+        - The metal-cpp checks or MLX
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: Did it work?
+      options:
+        - "Yes"
+        - Partly
+        - "No"
+    validations:
+      required: true
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: This repo's commit (`git rev-parse --short HEAD`), the version your patched container CLI prints (`--version`), and the guest kernel you used.
+      placeholder: "abc1234, container CLI version 1.7.1-4-g..., vmlinux-arm64-gpu from v0.1.0"
+  - type: textarea
+    id: numbers
+    attributes:
+      label: Numbers
+      description: Optional. The model and tokens per second, ideally next to a native llama.cpp run on the same Mac at the same commit.
+      render: text
+  - type: textarea
+    id: notes
+    attributes:
+      label: What happened
+      description: Anything that went wrong or surprised you, with the command and its output.
+      render: text

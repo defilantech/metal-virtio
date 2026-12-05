@@ -1,0 +1,37 @@
+name: Bug
+description: Something broke or gave wrong output.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If it lets a guest reach the host or another guest, please don't file it here: use a private security advisory instead (see SECURITY.md).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: How to reproduce
+      description: The commands, from a fresh start if you can.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Mac, macOS build, versions
+      description: Chip and memory, `sw_vers`, this repo's commit, the patched container CLI's `--version`, guest kernel.
+      placeholder: "M5 Max 128 GB, 27.2.1 (26B131), abc1234, 1.7.1-4-g..., vmlinux-arm64-gpu v0.1.0"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Output and logs
+      description: The command's output, and for a container the runtime's log lines (`bin/container system logs --last 30m | grep -i gpu`).
+      render: text

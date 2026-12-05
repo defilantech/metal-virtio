@@ -14,6 +14,57 @@ A prototype. It runs on the two Macs I have tested (my M5 Max laptop with 128 GB
 apple/container or apple/containerization. I'd like a generic virtio-gpu device to land in
 apple/containerization, and I want to work toward that through that project's contribution process.
 
+## Try it
+
+You need an Apple silicon Mac on macOS 27 and Xcode 26.4 or later (apple/container's `BUILDING.md`
+requirement for building it). This
+serves a small model from a Linux container on the Mac's GPU, in about the time the build takes.
+
+```sh
+# 1. apple/container 1.7.1 with this repo's patches. Each user has one set of container services, so
+#    stop any container you already run first (`container system stop`). Don't build under
+#    ~/Documents or ~/Desktop: apple/container's BUILDING.md says network creation may fail there.
+git clone https://github.com/defilantech/metal-virtio.git
+git clone --branch 1.7.1 https://github.com/apple/container.git && cd container
+git am ../metal-virtio/container/*.patch
+make BUILD_CONFIGURATION=release container        # installs into ./bin and ./libexec, no sudo
+bin/container system start --install-root "$PWD" --enable-kernel-install
+
+# 2. A guest kernel with virtio_gpu (built by kernel/build-gpu-kernel.sh; container's default
+#    kernel doesn't have the driver)
+curl -fLO https://github.com/defilantech/metal-virtio/releases/download/v0.1.0/vmlinux-arm64-gpu
+curl -fLO https://github.com/defilantech/metal-virtio/releases/download/v0.1.0/SHA256SUMS
+grep ' vmlinux-arm64-gpu$' SHA256SUMS | shasum -a 256 -c -
+
+# 3. llama-server on the GPU, from a Linux container, with any GGUF model in ~/models
+bin/container run -d --name llm --gpus all --kernel ./vmlinux-arm64-gpu --cpus 4 --memory 8g \
+  -v ~/models:/models:ro -p 127.0.0.1:8080:8080 \
+  ghcr.io/defilantech/llmkube-llama-mtlv:e339c7d \
+  -m /models/Qwen3-0.6B-Q8_0.gguf -ngl 99 --host 0.0.0.0 --port 8080
+# the server answers once the model has loaded; --retry waits for it
+curl -s --retry 10 --retry-connrefused http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"messages":[{"role":"user","content":"Say hello in five words."}],"max_tokens":40}' \
+  | grep -o '"predicted_per_second":[0-9.]*'   # a couple of hundred tokens/s for this model
+bin/container system logs --last 5m | grep 'gpu: ctx'   # the device's log of the guest's GPU contexts
+```
+
+If curl's connection is reset rather than refused, macOS may be asking for, or have denied, Local
+Network access for the container tools: check System Settings, Privacy & Security, Local Network.
+To go back to the stock tools: `bin/container system stop`, then start your usual `container`.
+Kubernetes (a `container machine` joining a cluster as a GPU worker) is in [k8s/join/](k8s/join/README.md);
+it boots `vmlinux-arm64-gpu-k8s`, also in the release, which adds the netfilter and ipset options
+Calico needs.
+
+### Tested on
+
+| Mac | macOS | Paths |
+|---|---|---|
+| MacBook Pro, M5 Max, 128 GB | 27.2.1 | standalone VM, `--gpus` container, `container machine` as a Kubernetes worker |
+| MacBook Pro, M6, 32 GB | 27.2.1 | standalone VM, `--gpus` container, `container machine` as a Kubernetes worker |
+
+If you run it on another Mac, please open a report with the "It ran on my Mac" issue form, whether it
+worked or not.
+
 ## What works
 
 | | Result |
