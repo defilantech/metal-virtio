@@ -194,8 +194,8 @@ bin/container run --rm --gpus all --kernel /path/to/vmlinux-arm64-gpu \
   guests and 0 of 12 on 16K-page guests: suggestive, not proof (one-sided Fisher's exact test,
   p ≈ 0.11). Every crash I've seen was on a 4K guest; the M5 Max never got deep into swap in those crash A/B runs and never showed it. Use
   a 16K guest kernel if you can, and leave the host memory to spare. Pressure also costs speed: with
-  a second large VM beside a node VM holding Qwen4-35B-A3B, on a Mac deep in swap, prefill ran at about
-  half of native in 3 of 5 runs. The device keeps the guest's weights in anonymous host memory that
+  a second large VM beside a node VM holding Qwen4-35B-A3B, on a Mac deep in swap, prefill ran at 51
+  to 57% of native in 3 of 5 runs. The device keeps the guest's weights in POSIX shared memory that
   nothing wires, which is the leading suspect, not a proven cause (docs/poc-results.md, "Memory
   pressure"). `kernel/` builds 4K kernels; I
   have booted a 16K build (`CONFIG_ARM64_16K_PAGES=y`), but the repo doesn't ship that fragment yet.

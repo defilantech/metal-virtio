@@ -223,9 +223,11 @@ residency sets, shared events, counter sampling and the ANE, none of which mtlv 
 
 ### Host memory
 
-The executor allocates every blob, including the weight copies the guest never maps, as anonymous
-shared memory in the runtime helper (`mmap(MAP_ANON|MAP_SHARED)`) wrapped with
-`makeBuffer(bytesNoCopy:, .storageModeShared)`; "GPU-only" means not guest-mapped, not Metal private
+At the time of this run (patch `0001`), the executor allocated every blob, including the weight copies
+the guest never maps, as anonymous shared memory in the runtime helper (`mmap(MAP_ANON|MAP_SHARED)`)
+wrapped with `makeBuffer(bytesNoCopy:, .storageModeShared)`. Since `0002` (and in `host/`), blobs are
+POSIX shared memory instead (`shm_open`, unlinked at once, then `mmap(MAP_SHARED)` of the descriptor;
+`ExecIPC.c`), so they can be handed to executor processes; nothing wires either kind. "GPU-only" means not guest-mapped, not Metal private
 storage. With the 27B loaded (context 8192) the executor counts 9 blobs and 17.86 GiB. macOS process
 statistics don't show that clearly: the helper's footprint stays at about 150 MB, the GPU driver's
 "In use system memory" counter doesn't move, and the VM process's RSS (32.2 GiB) sits about 16 GiB
@@ -480,7 +482,7 @@ of 5 rounds, and 51, 57 and 54% in the other 3. What else was measured, each in 
   InferenceService at 0 and no bench running. Later, `footprint` gave the node VM's process a 38 GB
   physical footprint (peak 44 GB).
 - **Container runs swapped about 10 GiB back in, every time** (`swap-correlation.txt`, five more
-  container runs, all in the slow mode at 834 to 1,130 t/s pp512): 617,297 to 679,585 swap-ins of
+  container runs, all well below native at 834 to 1,130 t/s pp512, 33 to 45%): 617,297 to 679,585 swap-ins of
   16 KiB pages per run. Since all five were slow, this set does not separate the two modes. A pod on
   the node, with no second VM, paid about 144,000 swap-ins in its first round and 1,060 to 4,244 after
   (`ab-pod/summary.txt`), and still ran pp512 at 2,162 to 2,468 against native's 2,512 to 2,548, so
@@ -492,9 +494,9 @@ of 5 rounds, and 51, 57 and 54% in the other 3. What else was measured, each in 
 
 Native stayed steady across the `ab-container/` rounds (2,497 to 2,540 t/s), and turning its residency
 sets off (`GGML_METAL_NO_RESIDENCY=1`) cost it 0.55% (`native-residency.txt`). My leading explanation
-is host memory pressure on the guest's weights: the device holds them in anonymous shared memory
-(see "Host memory" above), which macOS can compress or swap and nothing wires, where native llama.cpp
-maps the model file. It is not proven: these runs show the pressure, not that it picks the slow mode.
+is host memory pressure on the guest's weights: the device holds them in POSIX shared memory (see
+"Host memory" above), which macOS can compress or swap and nothing wires, where native llama.cpp maps
+the model file. It is not proven: these runs show the pressure, not that it picks the slow mode.
 The test is to wire the weight blobs on the host and rerun the container set.
 
 **Served.** The InferenceService from `k8s/manifests/33-qwen4-35b-a3b.yaml` (524,288-token context,
@@ -545,9 +547,10 @@ e339c7d31, built on the M5 Max and copied over.
 | Gemma 3 12B Q5_K_M, tg128 | 17.17 | 16.99 |
 
 Qwen4-35B-A3B on the M6 was not attempted. The smallest of unsloth's quants is 19.8 GiB
-(`qwen4-hf-listing.json`), all of which would have to fit beside macOS, the node VM's own memory and
-the KV cache in 32 GB, with the n-gram table (10.7 GiB in the Q4 file) held in the guest's RAM; and a
-1-bit quant would say little about the model.
+(`qwen4-hf-listing.json`: path and size of every GGUF file from the Hugging Face tree API for
+`unsloth/Qwen4-35B-A3B-GGUF`, fetched 2026-12-05). In 32 GB that would have to fit beside macOS, with
+the weights on the host and the n-gram table (10.7 GiB in the Q4 file) plus the KV cache inside the
+container VM's memory; and a 1-bit quant would say little about the model.
 
 ## Not done yet
 
