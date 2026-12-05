@@ -425,6 +425,71 @@ writable share. Raw outputs and the scripts that ran:
   `init`, so its refusal showed on the next call. The test now reads it there and checks the receiver
   is unchanged afterwards, and a host built without the `init` check makes it fail.
 
+## Qwen4-35B-A3B at a 512K context (M5 Max, 2026-12-04)
+
+llama.cpp e339c7d31 (Qwen4 support; the mtlv patch rebased onto it), apple/container 1.7.1 with
+`0001`-`0004`, a `container machine` with 30 GiB of memory and `gpu-shm=16`, joined to a microk8s
+cluster as a worker. The model is unsloth's Qwen4-35B-A3B UD-Q4_K_XL (two shards, 33.7 GiB) with its
+F16 vision projector, copied onto the machine's disk. Raw outputs: `results/2026-12-04-qwen4/`.
+
+**Correctness.** `test-backend-ops -b MTL0` at this commit: 21,647 of 21,647 pass in a `--gpus`
+container, 0 failed, the same set of test names as native (`tbo-summary.txt`). Greedy output of
+Qwen4-35B-A3B in a container is byte-identical to native for 64 tokens (`greedy/`).
+
+**Sizing.** About 22 GiB of weights go to GPU-only host memory outside the region, the 10.7 GiB
+per-layer n-gram embedding table stays in guest RAM (it is a CPU-side tensor), and at 524,288 tokens
+with q8_0 K/V and `-ub 256` the KV cache and compute buffers come to about 8.3 GiB in the region,
+plus the MTP draft context. That draft context gets the full context too: at a 1M context its
+`-ub 256` compute buffer (3,138 MiB) did not fit beside the main one ("shared buffer of 3290648576
+bytes failed", `draft-oom-1m.txt`), so the manifest gives it `--spec-draft-n-ubatch 64` and q8_0 K/V,
+and keeps them at 512K.
+
+**`--lazy-mode off`.** By default llama.cpp reads the n-gram table lazily, a row at a time on
+demand. In a container reading the model over a virtio-fs share, that ran at 12 t/s prefill and
+7 t/s generation; reading the table whole at load gave 2,153 and 84.5
+(`lazy/guest-lazy-default.md`, `lazy/guest-lazy-off.md`, `-p 512 -n 128`). The manifest sets it.
+
+**Native vs pod.** Three interleaved rounds (native, then pod, three times), each `llama-bench -p 512
+-n 128 -d 0,32768 -fa 1 -lzm off -r 3`; mean of the round means, t/s (`ab/`). Native is llama.cpp at
+the same commit built from source with upstream's default CMake options, with the model on the
+internal SSD; the pod runs the same commit plus the mtlv patch. The machine was not quiet (other
+builds, malware scans), and rounds moved a lot: pp512 spans 2,243-2,444 native and 1,387-2,389 in the
+pod, tg128 80.8-82.7 native and 74.5-82.3 in the pod. Generation is in the same range; prefill came
+out about 14% lower in the pod, most of it from one slow round, and needs a quiet rerun.
+
+| | native | LLMKube pod |
+|---|---|---|
+| pp512 | 2,361 | 2,028 (rounds: 2,389, 1,387, 2,307) |
+| tg128 | 81.6 | 77.6 |
+| pp512 at depth 32,768 | 1,584 | 1,621 |
+| tg128 at depth 32,768 | 76.3 | 77.3 |
+
+A first attempt that used Homebrew's `llama.cpp --HEAD` as the native side is not counted: that
+build loads its backends from Homebrew's separate `ggml` formula (1.2.0), not the pinned commit, and
+gave 520-680 t/s prefill.
+
+**Served.** The InferenceService from `k8s/manifests/33-qwen4-35b-a3b.yaml` (524,288-token context,
+q8_0 K/V, MTP drafting, vision projector loaded), called through the cluster; server-side timings,
+`cache_prompt: false`, seed 1234, so repeated runs of a case drew the same tokens and only the timing
+varies (`served/served.py`, `served/results.json`).
+
+| Prompt | Sampling | Prefill t/s | Generation t/s | Drafts accepted |
+|---|---|---|---|---|
+| 56 tokens, 512 generated | greedy | 9.9*, 257, 312 | 75.3, 68.3, 88.1 | 45% |
+| 56 tokens, 512 generated | T 1.0, top-p 0.95 | 335, 260, 299 | 73.4, 78.5, 82.0 | 39% |
+| 31,930 tokens, 256 generated | T 1.0, top-p 0.95 | 1,119, 1,116 | 70.4, 73.6 | 34% |
+| 126,505 tokens, 256 generated | T 1.0, top-p 0.95 | 1,032, 1,022 | 64.1, 70.6 | 40% |
+
+\* The first request after the server started. A 56-token prompt is too short for prefill speed to
+mean much.
+
+A vision request (a solid red image, "what color is this?") answered "red".
+
+**1M tokens** also fits the region, but only with a q4_0 V cache (q8_0 K/V at 1M needs about 16.2 GiB
+for KV and compute), and the 4-bit V cache costs about a third of generation speed: with MTP, warm,
+over the cluster network, 512K with q8_0/q8_0 ran 86.8-87.3 t/s, 512K with q8_0/q4_0 54.3-54.5, and 1M
+with q8_0/q4_0 57.3-58.1. These were single requests whose raw outputs were not kept.
+
 ## Not done yet
 
 - An executor process for the `mtlv` path (the metal-cpp path has one per guest context, with blobs

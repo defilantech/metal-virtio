@@ -1,6 +1,6 @@
 #!/bin/bash
 # Inside the Mac node container machine, as root: join an existing microk8s cluster as a worker.
-#   sudo sh join-worker.sh [join-file]
+#   sudo bash join-worker.sh [join-file]
 # Reads the join command from join-file (default: .join next to this script; README.md pipes it from
 # the control plane into the machine without printing it), deletes it, and joins. A token is never
 # echoed.

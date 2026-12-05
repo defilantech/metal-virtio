@@ -1,0 +1,7 @@
+The three most important properties of a hash function are:
+
+1) First, let's recall what a hash function is:
+- A hash function takes an input (or 'message') and returns a fixed-size string of bytes, typically a hash value or hash code.
+
+2) The key properties that make a hash function useful and secure include:
+- Determin

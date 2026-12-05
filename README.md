@@ -26,7 +26,8 @@ apple/containerization, and I want to work toward that through that project's co
 | MLX on its Metal backend (M6) | its check program prints exactly what it prints natively, 100 runs of 100 |
 | A model on MLX | SmolLM2-360M: the same 32 greedy tokens and first-step logits as native; 9.4 ms per token vs 5.85 ms native |
 | metal-cpp conformance | compute, textures (BC, ETC2/EAC, ASTC), render, argument buffers, events, heaps, completion handlers, threads, Metal 4 queues: output identical to native |
-| apple/container | `container run --gpus all` with three patches on 1.7.1; `test-backend-ops` identical to native |
+| apple/container | `container run --gpus all` with four patches on 1.7.1; `test-backend-ops` identical to native |
+| Long context, M5 Max | Qwen4-35B-A3B UD-Q4_K_XL (with MTP drafting and its vision projector) serves at a 524,288-token context from an LLMKube pod on a 30 GiB `container machine` with a 16 GiB region; `llama-bench` generation in the pod is in the same range as native, and prefill needs a quieter rerun ([docs/poc-results.md](docs/poc-results.md)) |
 | Kubernetes | a `container machine` joined my home microk8s cluster as a worker; unmodified LLMKube scheduled a model onto it, and a pod on another node called it (27.6 t/s vs 28.1 native) |
 | Isolation (metal-cpp path) | a forged GPU address reads 0 of 1,024 values from another guest program's buffer |
 
@@ -121,15 +122,18 @@ bin/container run --rm --gpus all --kernel /path/to/vmlinux-arm64-gpu \
 ## Limits
 
 - **macOS 27 only.** `VZCustomVirtioDevice` is new in macOS 27.
-- **The shared-memory region is 8 GiB in practice.** It becomes a PCI BAR in the guest's 64-bit MMIO
-  window, which is exactly 16 GiB and, for the RAM sizes I measured, starts at the guest RAM size plus
-  2 GiB. A BAR is a power of two and starts on a multiple of its size, so 8 GiB always fits and more fits only when the
-  window starts on a 16 GiB boundary: under direct kernel boot, a 16 GiB region worked with 14 or 30
-  GiB of guest RAM and failed with 2, 16 or 48. Under EFI boot (the standalone VM), any region over
-  8 GiB passes `validate()` and the VM stops about 55 ms after start; under direct boot, virtio-gpu
-  comes up without the region and nothing reports an error. The guest page size makes no difference.
-  Weights stay out of the region, but the KV cache doesn't: with 8 GiB, Qwen3.8-27B serves at a 98,304
-  context and fails cleanly at 131,072.
+- **The shared-memory region is 8 GiB, or 16 GiB in a container machine with the right memory
+  size.** It becomes a PCI BAR in the guest's 64-bit MMIO window, which is exactly 16 GiB and, for the
+  RAM sizes I measured, starts at the guest RAM size plus 2 GiB. A BAR is a power of two and starts on
+  a multiple of its size, so 8 GiB always fits and more fits only when the window starts on a 16 GiB
+  boundary: under direct kernel boot, a 16 GiB region worked with 14 or 30 GiB of guest RAM and failed
+  with 2, 16 or 48. In apple/container, `container machine set gpu-shm=16` (patch `0004`) asks for
+  16 GiB and refuses any memory size that can't map it. Under EFI boot (the standalone VM), any region
+  over 8 GiB passes `validate()` and the VM stops about 55 ms after start; under direct boot, a region
+  that doesn't fit leaves virtio-gpu without it and nothing reports an error. The guest page size
+  makes no difference. Weights stay out of the region, but the KV cache doesn't: with 8 GiB,
+  Qwen3.8-27B serves at a 98,304 context and fails cleanly at 131,072; with 16 GiB, Qwen4-35B-A3B
+  serves at 524,288.
 - **Guest crashes under heavy host swap.** On the M6 (32 GB), guests sometimes crash when the host is
   deep in swap: module code reads back as zeros, a kernel stack end is overwritten, or a kernel
   pointer reads as NULL. It happens with no custom device attached (1 of 3 no-device runs in my first
@@ -202,7 +206,7 @@ not done, and how to report a problem privately. In short:
 | `poc/mtlcpp/` | metal-cpp in the guest: Linux shim headers, the generator (`gen/`, runs on macOS), the runtime (`objc_msgSend` trampoline, AAPCS64 decoder, virtio transport), tests, `check.sh`, `bench.sh`. |
 | `poc/mlx/` | MLX on the metal-cpp runtime: the Linux patch, the guest build script, check and model programs. |
 | `scripts/`, `poc/memcheck.c`, `poc/execcheck.c` | Set up, run and reach the VM, probe region sizes, interleaved native vs VM `llama-bench`, the host-swap harness and its memory checkers. |
-| `container/` | Three patches for apple/container 1.7.1: the device as a `VZInstanceExtension` and `--gpus`; the sandboxed executor; the security hardening and `--gpu-allow-shared-mtlv`. |
+| `container/` | Four patches for apple/container 1.7.1: the device as a `VZInstanceExtension` and `--gpus`; the sandboxed executor; the security hardening and `--gpu-allow-shared-mtlv`; the `gpu-shm` region size. |
 | `kernel/` | Guest kernels for container VMs: apple/containerization's `config-arm64` plus `CONFIG_DRM_VIRTIO_GPU`, and a Kubernetes-node fragment. |
 | `k8s/` | LLMKube on a Mac node: images, manifests, benchmarks, and joining an existing cluster. |
 | `docs/` | Design, results and raw outputs. |

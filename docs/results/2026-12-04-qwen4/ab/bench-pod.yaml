@@ -1,0 +1,31 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: qwen4-bench-ROUND
+  namespace: metal-virtio
+  labels: {app: qwen4-bench}
+spec:
+  restartPolicy: Never
+  nodeSelector: {accelerator: metal-vm}
+  tolerations:
+    - {key: devic.es/metal-gpu, operator: Equal, value: present, effect: NoSchedule}
+  securityContext:
+    seccompProfile: {type: RuntimeDefault}
+  containers:
+    - name: bench
+      image: docker.io/library/llmkube-llama-mtlv:qwen4
+      imagePullPolicy: IfNotPresent
+      command: [/app/llama-bench]
+      args: [-m, /model-source/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf, -p, "512", -n, "128",
+             -d, "0,32768", -fa, "1", -lzm, "off", -r, "3", -o, md]
+      resources:
+        requests: {cpu: "6", memory: 22Gi, devic.es/metal-gpu: "1"}
+        limits: {memory: 22Gi, devic.es/metal-gpu: "1"}
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: {drop: [ALL]}
+      volumeMounts:
+        - {name: model-source, mountPath: /model-source, readOnly: true}
+  volumes:
+    - name: model-source
+      persistentVolumeClaim: {claimName: qwen4-models, readOnly: true}

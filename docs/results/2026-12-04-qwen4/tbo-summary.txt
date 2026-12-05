@@ -1,0 +1,5 @@
+test-backend-ops -b MTL0, llama.cpp e339c7d31, M5 Max, 2026-12-04. ANSI colour stripped before matching ": OK$".
+
+native (from source, upstream default CMake options): 21647/21647 tests passed, 0 failed
+container (--gpus, apple/container 1.7.1 + 0001-0004, llmkube-llama-mtlv:qwen4-test): 21647/21647 tests passed, 0 failed
+passing names differing from native: 0

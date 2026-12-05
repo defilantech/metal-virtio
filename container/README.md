@@ -1,7 +1,7 @@
 # apple/container with `--gpus`
 
 The metal-virtio device running inside apple/container instead of the standalone VZ host in
-`host/`. Three patches against apple/container **1.7.1** (`a15b4609`, which pins containerization
+`host/`. Four patches against apple/container **1.7.1** (`a15b4609`, which pins containerization
 **0.54.0**). Prototype.
 
 ## What the patches do
@@ -18,7 +18,7 @@ The metal-virtio device running inside apple/container instead of the standalone
 - `container run/create --gpus all|1`, `container machine create --gpus all|1`, and
   `container machine set gpu=true|false`. Stored as `ContainerConfiguration.gpu` and
   `MachineConfig.gpu` (both decode to `false` when absent).
-- 8 GiB host-visible shared-memory window per VM.
+- 8 GiB host-visible shared-memory window per VM (`0004` makes it settable).
 
 `0002` brings the device up to the host as of 2026-11-14:
 
@@ -42,6 +42,19 @@ The metal-virtio device running inside apple/container instead of the standalone
   are not isolated from each other. Stored as `ContainerConfiguration.gpuSharedMtlv` and
   `MachineConfig.gpuSharedMtlv` (both decode to `false` when absent).
 - The runtime helper raises its open-file limit for the blob and executor caps.
+
+`0004` lets a machine set the size of the shared-memory region:
+
+- `container machine set --name <machine> gpu-shm=<GiB>`, 1, 2, 4, 8 or 16 (default 8). Stored as
+  `MachineConfig.gpuShmGiB` and `ContainerConfiguration.gpuShmGiB` (both decode to 8 when absent).
+- The region is a PCI BAR in the guest's 64-bit MMIO window, which starts at the guest memory size
+  plus 2 GiB ([../docs/window-and-page-size.md](../docs/window-and-page-size.md)), so 16 GiB fits only
+  when that start is a multiple of 16 GiB. Validation refuses `gpu-shm=16` unless memory plus 2G is a
+  multiple of 16G (14G and 30G are tested). The runtime checks the same rule again whenever it starts
+  the VM, so a configuration that didn't come through `machine set` is caught too. Set it before the machine's first
+  boot, or stop the machine first: the region is sized when the VM starts.
+- Qwen4-35B-A3B at a 512K context needs it (`../k8s/manifests/33-qwen4-35b-a3b.yaml`): its KV cache
+  and compute buffers come to about 8.3 GiB, plus the MTP draft context.
 
 The guest needs a kernel with `CONFIG_DRM_VIRTIO_GPU`; container's default kernel (Kata's) doesn't
 have it. See [../kernel](../kernel).

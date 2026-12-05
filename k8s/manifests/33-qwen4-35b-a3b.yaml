@@ -1,0 +1,115 @@
+# Qwen4-35B-A3B (UD-Q4_K_XL, vision projector, MTP speculative decoding) on the Mac GPU through the
+# metal-virtio device, at a 512K-token context. Needs:
+#   - the machine created with 30G of memory and `container machine set gpu-shm=16`: the KV cache
+#     and compute buffers live in the shared-memory region, and a 16 GiB region maps only when
+#     guest memory plus 2 GiB is a multiple of 16 GiB
+#   - the model files copied into the machine at /var/lib/mac-models/qwen4 (k8s/join/README.md):
+#     both Qwen4-35B-A3B-UD-Q4_K_XL-0000{1,2}-of-00002.gguf shards and mmproj-F16.gguf
+#   - the image, built at poc/LLAMA_CPP_BASE_COMMIT (e339c7d31 or later has qwen4exp) and imported:
+#       k8s/image/build.sh llmkube-llama-mtlv:qwen4
+#       container image save --platform linux/arm64 -o k8s/out/llmkube-llama-mtlv-qwen4.tar llmkube-llama-mtlv:qwen4
+#       container machine run -i -n macnode -- sudo /snap/bin/microk8s ctr image import - < k8s/out/llmkube-llama-mtlv-qwen4.tar
+#
+# Sizing (llama-fit-params, M5 Max): weights 22.2 GiB of GPU-only host memory outside the region,
+# 10.7 GiB of n-gram embedding table in guest RAM, and at 512K tokens with q8_0 K/V and -ub 256 about
+# 8.3 GiB of KV cache and compute buffers in the region, plus the MTP draft context.
+#
+# 1M tokens also fits, but only with a q4_0 V cache (q8_0 K/V at 1M is ~16.2 GiB, over the region),
+# and the 4-bit V cache cost a third of decode speed: measured warm over the cluster network with
+# MTP, 512K q8_0/q8_0 ran 86.8-87.3 tok/s, 512K q8_0/q4_0 54.3-54.5, 1M q8_0/q4_0 57.3-58.1.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: qwen4-models
+spec:
+  capacity:
+    storage: 40Gi
+  accessModes: [ReadOnlyMany]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  claimRef:
+    namespace: metal-virtio
+    name: qwen4-models
+  hostPath:
+    path: /var/lib/mac-models/qwen4
+    type: Directory
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values: [macnode]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: qwen4-models
+  namespace: metal-virtio
+spec:
+  accessModes: [ReadOnlyMany]
+  storageClassName: ""
+  volumeName: qwen4-models
+  resources:
+    requests:
+      storage: 40Gi
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata:
+  name: qwen4-35b-a3b
+  namespace: metal-virtio
+spec:
+  # The second shard sits beside the first; llama.cpp loads it by name.
+  source: pvc://qwen4-models/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf
+  format: gguf
+  quantization: UD-Q4_K_XL
+  hardware:
+    accelerator: vulkan
+    gpu:
+      enabled: true
+      count: 1
+      resourceName: devic.es/metal-gpu
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: InferenceService
+metadata:
+  name: qwen4-35b-a3b
+  namespace: metal-virtio
+spec:
+  modelRef: qwen4-35b-a3b
+  replicas: 1
+  image: docker.io/library/llmkube-llama-mtlv:qwen4
+  imagePullPolicy: IfNotPresent
+  contextSize: 524288
+  parallelSlots: 1
+  flashAttention: true
+  jinja: true
+  cacheTypeK: q8_0
+  cacheTypeV: q8_0
+  uBatchSize: 256
+  speculativeDecoding:
+    type: draft-mtp
+  extraArgs:
+    - --mmproj
+    - /model-source/mmproj-F16.gguf
+    # The n-gram embedding table is read lazily by default: rows are fetched on demand, which in a
+    # guest reading the model over a virtiofs share cost 12x in decode speed (7 vs 84 t/s). Read it
+    # whole at load instead.
+    - --lazy-mode
+    - "off"
+    # The MTP draft context gets the full context too; at -ub 256 its compute buffer (3.1 GiB at 1M)
+    # did not fit beside the main context. A smaller draft batch keeps it small.
+    - --spec-draft-n-ubatch
+    - "64"
+    - -ctkd
+    - q8_0
+    - -ctvd
+    - q8_0
+  nodeSelector:
+    accelerator: metal-vm
+  # Weights sit in GPU-only host memory, but the 10.7 GiB n-gram table and llama.cpp's host buffers
+  # are in guest RAM.
+  resources:
+    cpu: "6"
+    memory: 22Gi

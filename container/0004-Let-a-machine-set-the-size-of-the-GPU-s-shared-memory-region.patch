@@ -1,0 +1,225 @@
+From 22be37637fb2987c47848314c9030d1c165c529f Mon Sep 17 00:00:00 2001
+From: Christopher Maher <7034124+Defilan@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 22:41:55 -0800
+Subject: [PATCH] Let a machine set the size of the GPU's shared-memory region
+
+The Metal virtio-gpu device's host-visible shared-memory region holds
+every buffer the guest touches, so it bounds a model's KV cache and
+compute buffers. It was fixed at 8 GiB. `container machine set
+gpu-shm=<GiB>` now takes 1, 2, 4, 8 or 16; the default stays 8.
+
+The region becomes a PCI BAR in the guest's 64-bit MMIO window, which
+is 16 GiB and, for every memory size measured, starts at the guest
+memory size plus 2 GiB. A BAR is a power of two aligned to its size, so
+8 GiB always fits and 16 GiB fits only when the window starts on a
+16 GiB boundary: memory of 14G or 30G (tested), or any size whose
+value plus 2G is a multiple of 16G. A region that doesn't fit leaves
+virtio-gpu without it and reports nothing, so validation refuses
+gpu-shm=16 with any other memory size.
+---
+ .../ContainerPersistence/MachineConfig.swift  | 42 +++++++++++++++++--
+ .../Container/ContainerConfiguration.swift    |  4 ++
+ .../Server/MachinesService.swift              |  1 +
+ .../RuntimeLinux/Server/RuntimeService.swift  | 22 +++++++++-
+ 4 files changed, 65 insertions(+), 4 deletions(-)
+
+diff --git a/Sources/ContainerPersistence/MachineConfig.swift b/Sources/ContainerPersistence/MachineConfig.swift
+index 3135775e..a9804759 100644
+--- a/Sources/ContainerPersistence/MachineConfig.swift
++++ b/Sources/ContainerPersistence/MachineConfig.swift
+@@ -60,6 +60,11 @@ public struct MachineConfig: Codable, Sendable {
+     public let gpu: Bool
+     /// Whether more than one mtlv context may share the device (not isolated from each other).
+     public let gpuSharedMtlv: Bool
++    /// Size of the GPU's host-visible shared-memory region, in GiB (1, 2, 4, 8 or 16).
++    public let gpuShmGiB: Int
++
++    /// Default size of the GPU's shared-memory region, in GiB. 8 GiB maps whatever the guest memory.
++    public static let defaultGPUShmGiB = 8
+ 
+     private enum CodingKeys: String, CodingKey {
+         case cpus
+@@ -69,6 +74,7 @@ public struct MachineConfig: Codable, Sendable {
+         case kernelPath
+         case gpu
+         case gpuSharedMtlv
++        case gpuShmGiB
+     }
+ 
+     /// Settable keys and their descriptions, for CLI help text generation.
+@@ -80,6 +86,7 @@ public struct MachineConfig: Codable, Sendable {
+         ("kernel", "<path>", "Path to a custom kernel binary. Empty value resets to the system default."),
+         ("gpu", "<bool>", "Attach the host GPU through the Metal virtio-gpu device (true|false). Requires macOS 27 and a kernel with CONFIG_DRM_VIRTIO_GPU."),
+         ("gpu-shared-mtlv", "<bool>", "Let more than one mtlv context (llama.cpp) share the device (true|false). They are not isolated from each other. Default: false"),
++        ("gpu-shm", "<GiB>", "Size of the GPU's shared-memory region in GiB (1, 2, 4, 8 or 16). 16 needs memory whose size plus 2G is a multiple of 16G (14G and 30G tested). Default: 8"),
+     ]
+ 
+     public init(
+@@ -89,7 +96,8 @@ public struct MachineConfig: Codable, Sendable {
+         virtualization: Bool?,
+         kernelPath: FilePath?,
+         gpu: Bool? = nil,
+-        gpuSharedMtlv: Bool? = nil
++        gpuSharedMtlv: Bool? = nil,
++        gpuShmGiB: Int? = nil
+     ) throws {
+         self.cpus = cpus ?? Self.defaultCPUs
+         self.memory = memory ?? Self.defaultMemory
+@@ -98,6 +106,7 @@ public struct MachineConfig: Codable, Sendable {
+         self.kernelPath = kernelPath
+         self.gpu = gpu ?? false
+         self.gpuSharedMtlv = gpuSharedMtlv ?? false
++        self.gpuShmGiB = gpuShmGiB ?? Self.defaultGPUShmGiB
+ 
+         try self.validate()
+     }
+@@ -115,6 +124,7 @@ public struct MachineConfig: Codable, Sendable {
+         let kernelPath = try container.decodeIfPresent(String.self, forKey: .kernelPath).map { FilePath($0) }
+         let gpu = try container.decodeIfPresent(Bool.self, forKey: .gpu)
+         let gpuSharedMtlv = try container.decodeIfPresent(Bool.self, forKey: .gpuSharedMtlv)
++        let gpuShmGiB = try container.decodeIfPresent(Int.self, forKey: .gpuShmGiB)
+ 
+         try self.init(
+             cpus: cpus,
+@@ -123,7 +133,8 @@ public struct MachineConfig: Codable, Sendable {
+             virtualization: virtualization,
+             kernelPath: kernelPath,
+             gpu: gpu,
+-            gpuSharedMtlv: gpuSharedMtlv)
++            gpuSharedMtlv: gpuSharedMtlv,
++            gpuShmGiB: gpuShmGiB)
+     }
+ 
+     public func encode(to encoder: any Encoder) throws {
+@@ -135,6 +146,7 @@ public struct MachineConfig: Codable, Sendable {
+         try container.encodeIfPresent(kernelPath?.string, forKey: .kernelPath)
+         try container.encode(gpu, forKey: .gpu)
+         try container.encode(gpuSharedMtlv, forKey: .gpuSharedMtlv)
++        try container.encode(gpuShmGiB, forKey: .gpuShmGiB)
+     }
+ 
+     private func validate() throws {
+@@ -151,6 +163,28 @@ public struct MachineConfig: Codable, Sendable {
+                 message: "invalid memory value '\(self.memory)'. Must be greater than 1gb."
+             )
+         }
++
++        guard [1, 2, 4, 8, 16].contains(self.gpuShmGiB) else {
++            throw ContainerizationError(
++                .invalidArgument,
++                message: "invalid gpu-shm '\(self.gpuShmGiB)'. Must be 1, 2, 4, 8 or 16 (GiB)."
++            )
++        }
++
++        // The region becomes a PCI BAR in the guest's 64-bit MMIO window, which is 16 GiB and, for
++        // every memory size measured, starts at the memory size plus 2 GiB. Up to 8 GiB always fits;
++        // 16 GiB fits only when the window starts on a 16 GiB boundary. A region that doesn't fit
++        // leaves virtio-gpu without it and reports no error, so refuse the combination here.
++        if self.gpu && self.gpuShmGiB > 8 {
++            let bytes = self.memory.toUInt64(unit: .bytes)
++            let gib: UInt64 = 1 << 30
++            guard bytes % (2 * gib) == 0, (bytes / gib + 2) % 16 == 0 else {
++                throw ContainerizationError(
++                    .invalidArgument,
++                    message: "gpu-shm=\(self.gpuShmGiB) needs memory whose size plus 2G is a multiple of 16G (14G, 30G, 46G...); memory is \(self.memory)."
++                )
++            }
++        }
+     }
+ }
+ 
+@@ -181,6 +215,7 @@ extension MachineConfig {
+         let virtualization = try kwargs["virtualization"].map { try Self.parseBool($0, for: "virtualization") }
+         let gpu = try kwargs["gpu"].map { try Self.parseBool($0, for: "gpu") }
+         let gpuSharedMtlv = try kwargs["gpu-shared-mtlv"].map { try Self.parseBool($0, for: "gpu-shared-mtlv") }
++        let gpuShmGiB = try kwargs["gpu-shm"].map { try Self.parseInt($0, for: "gpu-shm") }
+         // Empty string explicitly clears the kernel override; absent key leaves it unchanged.
+         let kernelPath: FilePath?
+         if let raw = kwargs["kernel"] {
+@@ -196,7 +231,8 @@ extension MachineConfig {
+             virtualization: virtualization ?? self.virtualization,
+             kernelPath: kernelPath,
+             gpu: gpu ?? self.gpu,
+-            gpuSharedMtlv: gpuSharedMtlv ?? self.gpuSharedMtlv
++            gpuSharedMtlv: gpuSharedMtlv ?? self.gpuSharedMtlv,
++            gpuShmGiB: gpuShmGiB ?? self.gpuShmGiB
+         )
+     }
+ 
+diff --git a/Sources/ContainerResource/Container/ContainerConfiguration.swift b/Sources/ContainerResource/Container/ContainerConfiguration.swift
+index ae3b67c0..bc9141dc 100644
+--- a/Sources/ContainerResource/Container/ContainerConfiguration.swift
++++ b/Sources/ContainerResource/Container/ContainerConfiguration.swift
+@@ -52,6 +52,8 @@ public struct ContainerConfiguration: Sendable, Codable {
+     public var gpu: Bool = false
+     /// Let more than one mtlv context share the device; they are not isolated from each other.
+     public var gpuSharedMtlv: Bool = false
++    /// Size of the GPU's host-visible shared-memory region, in GiB.
++    public var gpuShmGiB: Int = 8
+     /// Enable SSH agent socket forwarding from host to container.
+     public var ssh: Bool = false
+     /// Whether to mount the rootfs as read-only.
+@@ -95,6 +97,7 @@ public struct ContainerConfiguration: Sendable, Codable {
+         case virtualization
+         case gpu
+         case gpuSharedMtlv
++        case gpuShmGiB
+         case ssh
+         case readOnly
+         case useInit
+@@ -135,6 +138,7 @@ public struct ContainerConfiguration: Sendable, Codable {
+         virtualization = try container.decodeIfPresent(Bool.self, forKey: .virtualization) ?? false
+         gpu = try container.decodeIfPresent(Bool.self, forKey: .gpu) ?? false
+         gpuSharedMtlv = try container.decodeIfPresent(Bool.self, forKey: .gpuSharedMtlv) ?? false
++        gpuShmGiB = try container.decodeIfPresent(Int.self, forKey: .gpuShmGiB) ?? 8
+         ssh = try container.decodeIfPresent(Bool.self, forKey: .ssh) ?? false
+         readOnly = try container.decodeIfPresent(Bool.self, forKey: .readOnly) ?? false
+         useInit = try container.decodeIfPresent(Bool.self, forKey: .useInit) ?? false
+diff --git a/Sources/Services/MachineAPIService/Server/MachinesService.swift b/Sources/Services/MachineAPIService/Server/MachinesService.swift
+index 310aa2be..d4d4ef15 100644
+--- a/Sources/Services/MachineAPIService/Server/MachinesService.swift
++++ b/Sources/Services/MachineAPIService/Server/MachinesService.swift
+@@ -367,6 +367,7 @@ public actor MachinesService {
+ 
+             config.gpu = bootConfig.gpu
+             config.gpuSharedMtlv = bootConfig.gpuSharedMtlv
++            config.gpuShmGiB = bootConfig.gpuShmGiB
+             config.resources.cpus = bootConfig.cpus
+             config.resources.cpuOverhead = 0
+             config.resources.memoryInBytes = bootConfig.memory.toUInt64(unit: .bytes)
+diff --git a/Sources/Services/RuntimeLinux/Server/RuntimeService.swift b/Sources/Services/RuntimeLinux/Server/RuntimeService.swift
+index 92f8056a..3e917342 100644
+--- a/Sources/Services/RuntimeLinux/Server/RuntimeService.swift
++++ b/Sources/Services/RuntimeLinux/Server/RuntimeService.swift
+@@ -184,7 +184,27 @@ public actor RuntimeService {
+                 guard #available(macOS 27, *) else {
+                     throw ContainerizationError(.unsupported, message: "--gpus requires macOS 27 or later")
+                 }
+-                vmm = MetalGPUVirtualMachineManager(base: baseVMM, allowSharedMtlv: config.gpuSharedMtlv, logger: self.log)
++                // MachineConfig validates gpu-shm, but a configuration can arrive without passing
++                // through it (another build, a hand-written file). A region that can't map leaves
++                // virtio-gpu without it and reports nothing, so refuse here as well.
++                guard [1, 2, 4, 8, 16].contains(config.gpuShmGiB) else {
++                    throw ContainerizationError(
++                        .invalidArgument, message: "invalid gpu-shm \(config.gpuShmGiB): must be 1, 2, 4, 8 or 16 (GiB)")
++                }
++                if config.gpuShmGiB > 8 {
++                    let gib: UInt64 = 1 << 30
++                    let memory = config.resources.memoryInBytes
++                    guard memory % (2 * gib) == 0, (memory / gib + 2) % 16 == 0 else {
++                        throw ContainerizationError(
++                            .invalidArgument,
++                            message: "gpu-shm=\(config.gpuShmGiB) needs memory whose size plus 2G is a multiple of 16G; memory is \(memory / gib)G")
++                    }
++                }
++                vmm = MetalGPUVirtualMachineManager(
++                    base: baseVMM,
++                    sharedMemoryBytes: UInt64(config.gpuShmGiB) << 30,
++                    allowSharedMtlv: config.gpuSharedMtlv,
++                    logger: self.log)
+             } else {
+                 vmm = baseVMM
+             }
+-- 
+2.54.0 (Apple Git-157)
+

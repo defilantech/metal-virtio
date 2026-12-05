@@ -1,5 +1,5 @@
 diff --git c/ggml/src/ggml-metal/CMakeLists.txt w/ggml/src/ggml-metal/CMakeLists.txt
-index 91691b2..5b0634a 100644
+index 0ecc07c..3dc75c3 100644
 --- c/ggml/src/ggml-metal/CMakeLists.txt
 +++ w/ggml/src/ggml-metal/CMakeLists.txt
 @@ -1,25 +1,59 @@
@@ -84,7 +84,7 @@ index 91691b2..5b0634a 100644
  
  if (GGML_METAL_NDEBUG)
      add_compile_definitions(GGML_METAL_NDEBUG)
-@@ -127,12 +161,12 @@ if (GGML_METAL_EMBED_LIBRARY)
+@@ -128,12 +162,12 @@ if (GGML_METAL_EMBED_LIBRARY)
              #   note: '-' is illegal in C symbols, so we use kind_sym; the macOS
              #   section name is limited to 16 chars so we keep it shared
              #   across kinds (__ggml_metallib) and only vary the global symbols.
@@ -105,10 +105,10 @@ index 91691b2..5b0634a 100644
              COMMENT "Generate embedded Metal library for ${kind}"
 diff --git c/ggml/src/ggml-metal/ggml-metal-context-mtlv.cpp w/ggml/src/ggml-metal/ggml-metal-context-mtlv.cpp
 new file mode 100644
-index 0000000..eee7d63
+index 0000000..5432625
 --- /dev/null
 +++ w/ggml/src/ggml-metal/ggml-metal-context-mtlv.cpp
-@@ -0,0 +1,708 @@
+@@ -0,0 +1,753 @@
 +// ggml-metal-context-mtlv.cpp
 +//
 +// THROWAWAY POC: C++ translation of ggml-metal-context.m for Linux guests. Metal objects are
@@ -645,6 +645,51 @@ index 0000000..eee7d63
 +        // short-hand
 +        mtlv::CommandQueue * queue = (mtlv::CommandQueue *) ggml_metal_device_get_queue(ctx->dev);
 +
++        // with one command buffer thread (the default), encode the graph in chunks and commit each chunk as soon as it
++        // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
++        // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
++        if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
++            const int n_nodes_chunk = 256;
++
++            for (int i0 = 0; i0 < gf->n_nodes; ) {
++                // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
++                int i1 = i0;
++                while (i1 < MIN(i0 + n_nodes_chunk, gf->n_nodes)) {
++                    i1 += ggml_metal_fusion_max(gf, i1);
++                }
++                i1 = MIN(i1, gf->n_nodes);
++
++                // mtlv returns the buffer owned (+1), which stands in for the Objective-C retain
++                mtlv::CommandBuffer * cmd_buf = queue->commandBufferWithUnretainedReferences();
++                cmd_buf->enqueue();
++
++                ggml_metal_op_t ctx_op = ggml_metal_op_init(ctx->dev, cmd_buf, gf, ctx->finfo, i0, i1,
++                        ctx->use_concurrency, false, ctx->debug_graph);
++
++                for (int idx = 0; idx < ggml_metal_op_n_nodes(ctx_op); ++idx) {
++                    const int res = ggml_metal_op_encode(ctx_op, idx);
++                    if (res == 0) {
++                        break;
++                    }
++
++                    idx += res - 1;
++                }
++
++                ggml_metal_op_free(ctx_op);
++
++                cmd_buf->commit();
++
++                // checked and released by ggml_metal_synchronize
++                ctx->cmd_bufs_ext.push_back(cmd_buf);
++
++                ctx->cmd_buf_last = cmd_buf;
++
++                i0 = i1;
++            }
++
++            return GGML_STATUS_SUCCESS;
++        }
++
 +        // the main thread commits the first few commands immediately
 +        // cmd_buf[n_cb]
 +        {
@@ -819,10 +864,10 @@ index 0000000..eee7d63
 +}
 diff --git c/ggml/src/ggml-metal/ggml-metal-device-mtlv.cpp w/ggml/src/ggml-metal/ggml-metal-device-mtlv.cpp
 new file mode 100644
-index 0000000..2d8730a
+index 0000000..9d125b3
 --- /dev/null
 +++ w/ggml/src/ggml-metal/ggml-metal-device-mtlv.cpp
-@@ -0,0 +1,1999 @@
+@@ -0,0 +1,2025 @@
 +// ggml-metal-device-mtlv.cpp
 +//
 +// THROWAWAY POC: C++ translation of ggml-metal-device.m for Linux guests. Metal objects are
@@ -858,6 +903,9 @@ index 0000000..2d8730a
 +static const int MTLGPUFamilyApple7_GGML  = 1007;
 +static const int MTLGPUFamilyMetal3_GGML  = 5001;
 +static const int MTLGPUFamilyMetal4_GGML  = 5002;
++
++// overload of MTLGPUFamilyAppleX (not available in some environments)
++static const int MTLGPUFamilyApple10_GGML = 1010;
 +
 +// MTLLanguageVersion4_0 is not present in older SDKs
 +static const uint32_t MTLLanguageVersion4_0_GGML = 4 << 16;
@@ -951,6 +999,7 @@ index 0000000..2d8730a
 +    X(MUL_MV,          mul_mv)         \
 +    X(MUL_MV_MMA,      mul_mv_mma)     \
 +    X(MUL_MM,          mul_mm)         \
++    X(MUL_MM_TENSOR,   mul_mm_tensor)  \
 +    X(QUANTIZE,        quantize)       \
 +    X(SOFTMAX,         softmax)        \
 +    X(NORM,            norm)           \
@@ -1485,6 +1534,33 @@ index 0000000..2d8730a
 +    return "GGML_METAL_DEVICE_GENERIC";
 +}
 +
++static bool ggml_metal_has_tensor(mtlv::Device * device) {
++    if (!device->supportsFamily(MTLGPUFamilyMetal4_GGML)) {
++        return false;
++    }
++
++    if (getenv("GGML_METAL_TENSOR_DISABLE") != NULL) {
++        return false;
++    }
++
++    if (getenv("GGML_METAL_TENSOR_ENABLE") != NULL) {
++        return true;
++    }
++
++    // enable the tensor API by default for M5+ and A19+
++    // disable it for older chips because with the current implementation it is not useful
++    // - M2 Ultra:   ~5% slower
++    // - M4, M4 Max: no significant difference
++    //
++    // TODO: try to update the tensor API kernels to at least match the simdgroup performance
++    if (device->supportsFamily(MTLGPUFamilyApple10_GGML)) {
++        return true;
++    }
++
++    GGML_LOG_INFO("%s: tensor API disabled for pre-M5 and pre-A19 devices\n", __func__);
++    return false;
++}
++
 +ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
 +    ggml_metal_device_t dev = new ggml_metal_device();
 +
@@ -1521,26 +1597,7 @@ index 0000000..2d8730a
 +                    dev->props.has_bfloat = false;
 +                }
 +
-+                dev->props.has_tensor = dev->mtl_device->supportsFamily(MTLGPUFamilyMetal4_GGML);
-+                if (getenv("GGML_METAL_TENSOR_DISABLE") != NULL) {
-+                    dev->props.has_tensor = false;
-+                }
-+
-+                const char * dev_name = dev->mtl_device->name();
-+
-+                // note: disable the tensor API by default for old chips because with the current implementation it is not useful
-+                // - M2 Ultra:   ~5% slower
-+                // - M4, M4 Max: no significant difference
-+                //
-+                // TODO: try to update the tensor API kernels to at least match the simdgroup performance
-+                if (getenv("GGML_METAL_TENSOR_ENABLE") == NULL &&
-+                    !strstr(dev_name, "M5") &&
-+                    !strstr(dev_name, "M6") &&
-+                    !strstr(dev_name, "A19") &&
-+                    !strstr(dev_name, "A20")) {
-+                    GGML_LOG_INFO("%s: tensor API disabled for pre-M5 and pre-A19 devices\n", __func__);
-+                    dev->props.has_tensor = false;
-+                }
++                dev->props.has_tensor = ggml_metal_has_tensor(dev->mtl_device);
 +
 +                // double-check that the tensor API compiles
 +                if (dev->props.has_tensor) {
@@ -1653,7 +1710,7 @@ index 0000000..2d8730a
 +                    dev->props.use_shared_buffers = true;
 +                }
 +
-+                dev->props.device_id = ggml_metal_device_id_parse(dev_name);
++                dev->props.device_id = ggml_metal_device_id_parse(dev->mtl_device->name());
 +
 +                dev->props.op_offload_min_batch_size  = getenv("GGML_OP_OFFLOAD_MIN_BATCH") ? atoi(getenv("GGML_OP_OFFLOAD_MIN_BATCH")) : 32;
 +
@@ -1669,7 +1726,7 @@ index 0000000..2d8730a
 +                }
 +
 +                snprintf(dev->props.name, sizeof(dev->props.name), "%s%d", "MTL", device);
-+                const char * gpu_name = dev_name;
++                const char * gpu_name = dev->mtl_device->name();
 +                if (n_devices > 1) {
 +                    snprintf(dev->props.desc, sizeof(dev->props.desc), "%s (dev p%d/v%d)",
 +                             gpu_name, dev->props.device_phys, dev->props.device_virt);
@@ -1846,14 +1903,16 @@ index 0000000..2d8730a
 +    }
 +}
 +
-+static bool ggml_metal_supports_mul_mat_src1_prec(const struct ggml_tensor * op, bool has_tensor) {
++static bool ggml_metal_supports_mul_mat_src1_prec(const struct ggml_tensor * op, bool has_bfloat) {
++    GGML_ASSERT(op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID);
++
 +    const enum ggml_prec prec = ggml_prec_get_src(op, 1);
 +
 +    if (prec == GGML_PREC_F32) {
-+        return false;
++        return true;
 +    }
 +    if (prec == GGML_PREC_BF16) {
-+        return has_tensor && op->op == GGML_OP_MUL_MAT && op->src[0]->type != GGML_TYPE_F32;
++        return has_bfloat && op->src[1]->type == GGML_TYPE_F32;
 +    }
 +    return true;
 +}
@@ -1865,9 +1924,13 @@ index 0000000..2d8730a
 +        bool mm_path) {
 +    if (!has_simdgroup_reduction ||
 +        op->src[0]->type == GGML_TYPE_F8_E4M3 ||
-+        op->src[0]->type == GGML_TYPE_NVFP4 ||
 +        op->src[0]->type == GGML_TYPE_TQ1_0) {
 +        return false;
++    }
++
++    // BF16 src1 kernels: mul_mv for F32 and BF16 src0, mul_mm for BF16 src0
++    if (op->src[1]->type == GGML_TYPE_BF16) {
++        return op->op == GGML_OP_MUL_MAT && (op->src[0]->type == GGML_TYPE_BF16 || (op->src[0]->type == GGML_TYPE_F32 && !mm_path));
 +    }
 +
 +    if (op->src[1]->type != GGML_TYPE_F16) {
@@ -2044,11 +2107,12 @@ index 0000000..2d8730a
 +        case GGML_OP_ARGMAX:
 +            return has_simdgroup_reduction;
 +        case GGML_OP_NORM:
-+        case GGML_OP_RMS_NORM:
 +            return has_simdgroup_reduction && (ggml_is_contiguous_rows(op->src[0]));
++        case GGML_OP_RMS_NORM:
++            return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32 && (ggml_is_contiguous_rows(op->src[0]));
 +        case GGML_OP_ROPE:
 +        case GGML_OP_ROPE_BACK:
-+            return ggml_rope_get_truncate(op);
++            return ggml_rope_get_truncate(op) && (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16);
 +        case GGML_OP_IM2COL:
 +            return ggml_is_contiguous(op->src[1]) && op->src[1]->type == GGML_TYPE_F32 && (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
 +        case GGML_OP_CONV_2D:
@@ -2079,6 +2143,9 @@ index 0000000..2d8730a
 +        case GGML_OP_ROLL:
 +            return ggml_is_contiguous(op->src[0]);
 +        case GGML_OP_FLASH_ATTN_EXT:
++            if (ggml_flash_attn_ext_has_bias(op)) {
++                return false;
++            }
 +            // K/V row lists (ggml_flash_attn_ext_rows): one list of cache rows per q slice
 +            if (op->src[5] != NULL) {
 +                const struct ggml_tensor * kv_rows = op->src[5];
@@ -2091,8 +2158,8 @@ index 0000000..2d8730a
 +                    return false;
 +                }
 +
-+                // the non-vec kernels attend over a contiguous F16 copy of the referenced rows:
-+                // - F16 K/V is gathered directly
++                // the non-vec kernels attend over a contiguous copy of the referenced rows:
++                // - F16/BF16 K/V is gathered directly in the K/V cache type
 +                // - quantized K/V is first dequantized with kernel_flash_attn_ext_kv_*_f16
 +                // - other types keep attending to the whole cache (dense mask)
 +                switch (op->src[1]->type) {
@@ -2103,11 +2170,16 @@ index 0000000..2d8730a
 +                    case GGML_TYPE_Q5_1:
 +                    case GGML_TYPE_Q8_0:
 +                        break;
++                    case GGML_TYPE_BF16:
++                        if (!has_bfloat) {
++                            return false;
++                        }
++                        break;
 +                    default:
 +                        return false;
 +                }
 +
-+                // the row gather copies F16 values in groups of 4
++                // the row gather copies 4 values at a time
 +                if (op->src[2]->ne[0] % 4 != 0) {
 +                    return false;
 +                }
@@ -2242,7 +2314,7 @@ index 0000000..2d8730a
 +        case GGML_OP_SOLVE_TRI:
 +            return has_simdgroup_reduction && op->src[0]->type == GGML_TYPE_F32;
 +        case GGML_OP_MUL_MAT:
-+            if (!ggml_metal_supports_mul_mat_src1_prec(op, dev->props.has_tensor)) {
++            if (!ggml_metal_supports_mul_mat_src1_prec(op, dev->props.has_bfloat)) {
 +                return false;
 +            }
 +            // the FWHT kernels read an F16 source directly; every other F16 src1 path
@@ -2255,7 +2327,7 @@ index 0000000..2d8730a
 +                    has_simdgroup_reduction, op, true,
 +                    ggml_metal_op_mul_mat_use_mm(op, has_simdgroup_mm));
 +        case GGML_OP_MUL_MAT_ID:
-+            if (!ggml_metal_supports_mul_mat_src1_prec(op, dev->props.has_tensor)) {
++            if (!ggml_metal_supports_mul_mat_src1_prec(op, dev->props.has_bfloat)) {
 +                return false;
 +            }
 +            return ggml_metal_supports_mul_mat_op(
@@ -2310,6 +2382,7 @@ index 0000000..2d8730a
 +                    case GGML_TYPE_Q5_1:
 +                    case GGML_TYPE_Q8_0:
 +                    case GGML_TYPE_TQ2_0:
++                    case GGML_TYPE_NVFP4:
 +                        switch (op->type) {
 +                            case GGML_TYPE_F32:
 +                            case GGML_TYPE_F16:
@@ -2324,8 +2397,7 @@ index 0000000..2d8730a
 +                };
 +            }
 +        case GGML_OP_GET_ROWS:
-+            return op->src[0]->type != GGML_TYPE_NVFP4 &&
-+                   op->src[0]->type != GGML_TYPE_TQ1_0 &&
++            return op->src[0]->type != GGML_TYPE_TQ1_0 &&
 +                   op->src[0]->type != GGML_TYPE_F8_E4M3;
 +        case GGML_OP_SET_ROWS:
 +            {
@@ -2354,7 +2426,7 @@ index 0000000..2d8730a
 +                };
 +            }
 +        case GGML_OP_DIAG:
-+            return true;
++            return op->src[0]->type == GGML_TYPE_F32;
 +        case GGML_OP_OPT_STEP_ADAMW:
 +        case GGML_OP_OPT_STEP_SGD:
 +            return has_simdgroup_reduction;
@@ -2628,7 +2700,6 @@ index 0000000..2d8730a
 +    struct ggml_metal_buffer_id bid_dst = ggml_metal_buffer_get_id(buf, tensor);
 +    bid_dst.offs += offset;
 +
-+    // note: the .m passes NSMakeRange(offs, offs + size); the length here is `size`
 +    ggml_metal_mtlv_blit_sync(buf->dev, [&](mtlv::BlitCommandEncoder * encoder) {
 +        encoder->fillBuffer((mtlv::Buffer *) bid_dst.metal, bid_dst.offs, size, value);
 +    });
@@ -2823,7 +2894,7 @@ index 0000000..2d8730a
 +    return res;
 +}
 diff --git c/ggml/src/ggml-metal/ggml-metal.cpp w/ggml/src/ggml-metal/ggml-metal.cpp
-index 9bed642..0c50904 100644
+index bcd70c7..dd80dfb 100644
 --- c/ggml/src/ggml-metal/ggml-metal.cpp
 +++ w/ggml/src/ggml-metal/ggml-metal.cpp
 @@ -9,6 +9,7 @@
@@ -2834,15 +2905,15 @@ index 9bed642..0c50904 100644
  #include <mutex>
  #include <string>
  
-@@ -771,6 +772,7 @@ static void ggml_backend_metal_device_get_props(ggml_backend_dev_t dev, ggml_bac
+@@ -775,6 +776,7 @@ static void ggml_backend_metal_device_get_props(ggml_backend_dev_t dev, ggml_bac
      props->caps = {
-         /* .async                = */ true,
-         /* .host_buffer          = */ false,
+         /* .async                 = */ true,
+         /* .host_buffer           = */ false,
 +        // on the virtio transport (mtlv) the range is copied into private GPU memory on the host
-         /* .buffer_from_host_ptr = */ true,
-         /* .events               = */ true,
-         /* .mmap_support         = */ true,
-@@ -814,6 +816,9 @@ static ggml_backend_buffer_t ggml_backend_metal_device_buffer_mapped(ggml_backen
+         /* .buffer_from_host_ptr  = */ true,
+         /* .events                = */ true,
+         /* .mmap_support          = */ true,
+@@ -819,6 +821,9 @@ static ggml_backend_buffer_t ggml_backend_metal_device_buffer_mapped(ggml_backen
      ggml_metal_device_t ctx_dev = (ggml_metal_device_t)dev->context;
  
      ggml_metal_buffer_t res = ggml_metal_buffer_map(ctx_dev, ptr, size, max_tensor_size);

@@ -65,8 +65,9 @@ Other projects that reach the Mac's GPU from Linux are listed in the README's Re
 2. Token generation (llama-bench `tg128`) within ~5% of native Metal llama.cpp on the same Mac and
    the same llama.cpp commit; prompt processing (`pp512`) close to native as well. API remoting's
    ~96% is the bar to beat. Each chip is compared with its own native baseline.
-3. Models larger than the shared window work (the window is 8 GiB in practice, set by the guest's
-   64-bit PCI window; see section 5).
+3. Models larger than the shared window work (the window is 8 GiB in practice, or 16 GiB in a
+   container machine whose memory size allows it, set by the guest's 64-bit PCI window; see
+   section 5).
 4. Safe with many GPU users at once: each guest process's GPU work is isolated from every other
    guest process (including other pods in the same node VM), from other containers, and from the
    host.
@@ -110,7 +111,8 @@ kernel 6.12.
   135-144 µs native. GPU copy bandwidth 524 vs 549-553 GB/s.
 - **Window size.** 8 GiB per device in practice (one region per device). Larger sizes pass
   `validate()`, and then the VM powers off ~55 ms after start under EFI boot. The cause turned out
-  to be the guest's 64-bit PCI window (section 5).
+  to be the guest's 64-bit PCI window (section 5); under direct kernel boot, 16 GiB maps when the
+  guest memory size plus 2 GiB is a multiple of 16 GiB (apple/container `gpu-shm`, patch `0004`).
 
 ## 5. Constraints
 

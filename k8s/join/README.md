@@ -47,17 +47,24 @@ node) picks the same one, so nothing else in the cluster changes.
 ## Steps
 
 ```sh
-# On the Mac: the node machine (8 GB is plenty; weights live outside the guest)
+# On the Mac: the node machine. 8 GB is plenty for the Qwen3 manifests (weights live outside the
+# guest). Qwen4-35B-A3B at a 512K context (manifests/33) needs 30G and a 16 GiB region: create with
+# --memory 30G, or run `container machine set --name macnode memory=30G gpu-shm=16` while the machine
+# is stopped.
+# `machine run` joins its arguments into one shell command line in the guest, so a quoted
+# `sudo sh -c '... > file'` comes apart there, and the redirect runs outside sudo. Write files with
+# `sudo dd of=...`, which needs no redirect inside the guest.
 # --home-mount none: with the default (rw), anything privileged on this node (a DaemonSet that
 # tolerates every taint, the device plugin) could read ~/.ssh and ~/.kube or edit ~/.zshrc and
 # LaunchAgents. Files go in over `machine run -i` instead.
 container machine create --gpus all --home-mount none --kernel /path/to/vmlinux-arm64-gpu-k8s \
   --cpus 8 --memory 8G --name macnode llmkube-mac-node:dev
-container machine run -i -n macnode -- sh -c 'cat > /tmp/setup-microk8s.sh' < k8s/node/setup-microk8s.sh
-container machine run -n macnode -- sudo sh /tmp/setup-microk8s.sh
+container machine run -i -n macnode -- dd of=/tmp/setup-microk8s.sh status=none < k8s/node/setup-microk8s.sh
+container machine run -n macnode -- sudo bash /tmp/setup-microk8s.sh
 container machine run -i -n macnode -- sudo /snap/bin/microk8s ctr image import - < llmkube-llama-mtlv-dev.tar
 # Models: copy them into the machine (the PV path in 20-models-pv.yaml is inside the VM)
-container machine run -i -n macnode -- sudo sh -c 'mkdir -p /var/lib/mac-models && cat > /var/lib/mac-models/Qwen3-8B-Q4_K_M.gguf' \
+container machine run -n macnode -- sudo mkdir -p /var/lib/mac-models
+container machine run -i -n macnode -- sudo dd of=/var/lib/mac-models/Qwen3-8B-Q4_K_M.gguf bs=16M status=none \
   < poc/models/Qwen3-8B-Q4_K_M.gguf
 
 # On the cluster
@@ -65,10 +72,12 @@ kubectl apply -f k8s/join/10-mac-node-routes.yaml          # after setting MAC_L
 kubectl patch felixconfigurations.crd.projectcalico.org default ...   # above
 
 # The join token goes from a control-plane node straight into the machine, never through a file
-container machine run -i -n macnode -- sh -c 'cat > /tmp/join-worker.sh' < k8s/join/join-worker.sh
+container machine run -i -n macnode -- dd of=/tmp/join-worker.sh status=none < k8s/join/join-worker.sh
 ssh <control-plane node> 'sudo microk8s add-node --token-ttl 900 --format short' \
   | grep -m1 '<control-plane IP>:25000' \
-  | container machine run -i -n macnode -- sudo sh -c 'umask 077; cat > /root/.join && sh /tmp/join-worker.sh /root/.join'
+  | container machine run -i -n macnode -- sudo dd of=/root/.join status=none
+container machine run -n macnode -- sudo chmod 600 /root/.join
+container machine run -n macnode -- sudo bash /tmp/join-worker.sh /root/.join
 
 # Label and taint right away: DaemonSets schedule onto the node in the seconds before
 kubectl label node macnode accelerator=metal-vm

@@ -1,0 +1,15 @@
+The MTP draft context failing to allocate in the 16 GiB region, before --spec-draft-n-ubatch 64 and
+q8_0 draft K/V. Pod arguments (as LLMKube generated them) and the end of its log, 2026-12-04.
+At this point the InferenceService was set to a 1M context with a q8_0 K / q4_0 V cache.
+
+args: --model /model-source/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --port 8080 --host ::
+      --alias qwen4-35b-a3b --n-gpu-layers 99 --ctx-size 1048576 --parallel 1 --flash-attn on --jinja
+      --cache-type-k q8_0 --cache-type-v q4_0 --ubatch-size 256 --spec-type draft-mtp
+      --mmproj /model-source/mmproj-F16.gguf --lazy-mode off --metrics
+
+0.00.119.979 I srv    load_model: loading model '/model-source/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf'
+0.17.601.648 I cmn          init: llama threadpool init, n_threads = 8
+0.20.284.071 I common_speculative_init_result: creating MTP draft context against the target model '/model-source/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf'
+mtlv: shared buffer of 3290648576 bytes failed: No space left on device
+0.21.247.199 E ggml_metal_buffer_init: error: failed to allocate buffer, size =  3138.21 MiB
+0.21.247.205 E ggml_backend_metal_buffer_type_alloc_buffer

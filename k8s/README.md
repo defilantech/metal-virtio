@@ -28,8 +28,8 @@ container build -t llmkube-mac-node:dev k8s/node
 # on the node could read ~/.ssh or edit ~/.zshrc. Files go in over `machine run -i` instead.
 container machine create --gpus all --home-mount none --kernel /path/to/vmlinux-arm64-gpu-k8s \
   --cpus 8 --memory 16G --name macnode llmkube-mac-node:dev
-container machine run -i -n macnode -- sh -c 'cat > /tmp/setup-microk8s.sh' < k8s/node/setup-microk8s.sh
-container machine run -n macnode -- sudo sh /tmp/setup-microk8s.sh
+container machine run -i -n macnode -- dd of=/tmp/setup-microk8s.sh status=none < k8s/node/setup-microk8s.sh
+container machine run -n macnode -- sudo bash /tmp/setup-microk8s.sh
 
 k8s/image/build.sh llmkube-llama-mtlv:dev
 container image save --platform linux/arm64 -o k8s/out/llmkube-llama-mtlv-dev.tar llmkube-llama-mtlv:dev

@@ -1,0 +1,112 @@
+[
+ {
+  "case": "short",
+  "sampling": "greedy",
+  "prompt_n": 56,
+  "prefill_tps": 9.9,
+  "predicted_n": 512,
+  "decode_tps": 75.29,
+  "draft_n": 653,
+  "draft_accepted": 292,
+  "wall_s": 12.4
+ },
+ {
+  "case": "short",
+  "sampling": "greedy",
+  "prompt_n": 56,
+  "prefill_tps": 257.0,
+  "predicted_n": 512,
+  "decode_tps": 68.32,
+  "draft_n": 653,
+  "draft_accepted": 292,
+  "wall_s": 7.7
+ },
+ {
+  "case": "short",
+  "sampling": "greedy",
+  "prompt_n": 56,
+  "prefill_tps": 311.8,
+  "predicted_n": 512,
+  "decode_tps": 88.1,
+  "draft_n": 653,
+  "draft_accepted": 292,
+  "wall_s": 6.0
+ },
+ {
+  "case": "short",
+  "sampling": "T1.0/top_p0.95",
+  "prompt_n": 56,
+  "prefill_tps": 335.0,
+  "predicted_n": 512,
+  "decode_tps": 73.4,
+  "draft_n": 708,
+  "draft_accepted": 274,
+  "wall_s": 7.1
+ },
+ {
+  "case": "short",
+  "sampling": "T1.0/top_p0.95",
+  "prompt_n": 56,
+  "prefill_tps": 260.3,
+  "predicted_n": 512,
+  "decode_tps": 78.48,
+  "draft_n": 708,
+  "draft_accepted": 274,
+  "wall_s": 6.8
+ },
+ {
+  "case": "short",
+  "sampling": "T1.0/top_p0.95",
+  "prompt_n": 56,
+  "prefill_tps": 298.8,
+  "predicted_n": 512,
+  "decode_tps": 82.02,
+  "draft_n": 708,
+  "draft_accepted": 274,
+  "wall_s": 6.4
+ },
+ {
+  "case": "32K",
+  "sampling": "T1.0/top_p0.95",
+  "prompt_n": 31930,
+  "prefill_tps": 1118.8,
+  "predicted_n": 256,
+  "decode_tps": 70.41,
+  "draft_n": 377,
+  "draft_accepted": 129,
+  "wall_s": 32.2
+ },
+ {
+  "case": "32K",
+  "sampling": "T1.0/top_p0.95",
+  "prompt_n": 31930,
+  "prefill_tps": 1116.4,
+  "predicted_n": 256,
+  "decode_tps": 73.59,
+  "draft_n": 377,
+  "draft_accepted": 129,
+  "wall_s": 32.1
+ },
+ {
+  "case": "128K",
+  "sampling": "T1.0/top_p0.95",
+  "prompt_n": 126505,
+  "prefill_tps": 1032.0,
+  "predicted_n": 256,
+  "decode_tps": 64.08,
+  "draft_n": 348,
+  "draft_accepted": 138,
+  "wall_s": 126.6
+ },
+ {
+  "case": "128K",
+  "sampling": "T1.0/top_p0.95",
+  "prompt_n": 126505,
+  "prefill_tps": 1021.7,
+  "predicted_n": 256,
+  "decode_tps": 70.59,
+  "draft_n": 348,
+  "draft_accepted": 138,
+  "wall_s": 127.6
+ }
+]

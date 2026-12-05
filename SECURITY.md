@@ -88,6 +88,11 @@ network and memory), the device's process, and other guest contexts' GPU memory.
   with `--home-mount none`. apple/container's default mounts your home directory read-write into the
   VM, where anything privileged in it could read your keys or change files your shell and login run.
   See [k8s/README.md](k8s/README.md).
+- **A Mac node joined to an existing cluster** (`k8s/join/`): VM traffic leaves the Mac NATed to its
+  LAN address, so Calico is told to accept overlay (VXLAN) traffic from that address. Every VM on the
+  Mac shares it, so any of them could send into the overlay, not only the node VM. Run nothing on that
+  Mac's container network that you would not let join the cluster
+  ([k8s/join/README.md](k8s/join/README.md)).
 
 ## Not done yet
 
