@@ -29,7 +29,7 @@ env:
 jobs:
   image:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 90
+    timeout-minutes: 150   # not measured yet; a first run on a hosted arm runner
     permissions:
       contents: read
       packages: write
@@ -84,7 +84,7 @@ jobs:
 
   kernels:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 120
+    timeout-minutes: 240   # two kernel builds; not measured yet
     permissions:
       contents: write
       id-token: write
@@ -106,7 +106,7 @@ jobs:
         run: |
           base="https://raw.githubusercontent.com/apple/containerization/${CZ_TAG}/kernel"
           curl -fsSLo config-arm64 "$base/config-arm64"
-          kver=$(curl -fsSL "$base/Makefile" | sed -n 's/^KSOURCE ?= .*linux-\([0-9.]*\)\.tar\.xz$/\1/p')
+          kver=$(curl -fsSL "$base/Makefile" | sed -n 's/^KSOURCE ?= .*linux-\([0-9.]*\)\.tar\.xz$/\1/p' | head -1)
           [ -n "$kver" ] || { echo "no KSOURCE version in containerization ${CZ_TAG}'s kernel/Makefile" >&2; exit 1; }
           echo "KVER=${kver}" >> "$GITHUB_ENV"
 
