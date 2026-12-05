@@ -2,9 +2,10 @@
 
 Metal GPU compute for Linux VMs on Apple silicon. A custom virtio-gpu device, written in Swift on
 macOS 27's `VZCustomVirtioDevice`, carries Metal work from the guest to the Mac's GPU, and the guest
-drives it with the stock Linux `virtio_gpu` driver, so there are no guest kernel patches. llama.cpp's
-Metal backend and MLX run in the guest with the same output as native, and llama.cpp generates at
-native speed in a plain VM, in apple/container, and in a Kubernetes pod.
+drives it with the stock Linux `virtio_gpu` driver, so there are no guest kernel patches (container
+VMs need a kernel with that driver enabled: [kernel/](kernel/README.md)). llama.cpp's Metal backend
+and MLX run in the guest with the same output as native, and llama.cpp generates at native speed from
+8B models up in a plain VM, in apple/container, and in a Kubernetes pod.
 
 ## Status
 
@@ -38,7 +39,7 @@ guests under host swap).
 ## How it fits together
 
 ```
- Linux guest (stock kernel)                    macOS 27 host
+ Linux guest (unpatched kernel)                macOS 27 host
  llama.cpp Metal backend    MLX, metal-cpp code
          |                        |
    mtlv (Metal subset)     metal-cpp runtime (objc_msgSend in the guest)
@@ -223,10 +224,19 @@ Kubernetes path stands on microk8s, Calico, `squat/generic-device-plugin` and LL
 
 ## Related work
 
-As far as I know, this is the first project to run Apple's Metal API inside Linux VMs on a Mac
-through the stock Linux `virtio_gpu` driver: unmodified Metal programs, llama.cpp's Metal backend and
-MLX among them, run in the guest, and a Mac joins Kubernetes as a worker whose pods run that Metal code
-themselves. Others reach the Mac's GPU from Linux in other ways:
+As far as I know, this is the first project in which llama.cpp and MLX run with their Metal
+backends inside a Linux guest on a Mac, with the same output as native. llama.cpp also runs that way in
+an apple/container container (same output as native) and in a Kubernetes pod on a `container machine`
+node, at native speed from 8B models up (small models pay 4 to 5%; see Limits). The guest calls
+Apple's Metal API, and the calls cross through the stock Linux `virtio_gpu` driver with no guest
+kernel patches. Programs written against metal-cpp build unchanged against this repo's shim headers
+and runtime (APIs the host doesn't forward fail at run time). llama.cpp's Metal ops and kernels run as
+they are; its two Objective-C files get Linux counterparts, plus build changes and a five-line edit to
+`ggml-metal.cpp` (`poc/llama.cpp-mtlv.patch`). MLX needs a 39-line patch, for Linux build
+plumbing and macOS-only API calls (`poc/mlx/mlx-linux.patch`).
+
+Others reach the Mac's GPU from Linux in other ways: they translate Vulkan, forward Metal, CUDA, ggml
+or MLX work to a host process, or call an inference service that runs on the host.
 
 - [MetalPassthrough](https://github.com/giuseppegambino92/MetalPassthrough): Metal compute shaders
   and CUDA/PTX programs from apple/container Linux containers on the Mac's GPU, through its own API and
@@ -237,13 +247,23 @@ themselves. Others reach the Mac's GPU from Linux in other ways:
   forwards ggml operations from a VM over virtio-gpu to a host ggml backend (ggml-metal on macOS).
 - [libkrun/krunkit](https://github.com/libkrun/krunkit): VMs with virtio-gpu Venus, so guest Vulkan
   reaches the Mac's GPU through translation to Metal.
-- [onexay/msl](https://github.com/onexay/msl): a WSL-style Linux environment for macOS 27; its notes
-  attribute guest kernel memory corruption under host memory pressure with 4 KiB guest pages to
-  Virtualization.framework's 4 KiB IPA granule path ([msl#42](https://github.com/onexay/msl/issues/42)),
-  and it uses 16 KiB pages to avoid it.
-- [saiyam1814/kiac](https://github.com/saiyam1814/kiac): local Kubernetes on apple/container, with
-  opt-in GPU workers through krunkit and Venus, and (since v0.13.0, as an alpha) a Metal service on the Mac that a
-  pod leases through a Kubernetes DRA claim; the Metal work runs on the host, not in the pod.
+- [onexay/msl](https://github.com/onexay/msl): a WSL-style Linux environment for macOS 27. Its docs
+  say Linux distributions don't get the Mac's GPU yet and that the work is in progress; its dev log
+  (September 2026) records a spike of a custom virtio device with its own guest kernel driver,
+  carrying llama.cpp's ggml-rpc to a Metal server on the host. Its notes attribute guest kernel
+  memory corruption under host memory pressure with 4 KiB guest pages to Virtualization.framework's
+  4 KiB IPA granule path ([msl#42](https://github.com/onexay/msl/issues/42)), and it uses 16 KiB pages
+  to avoid it.
+- [saiyam1814/kiac](https://github.com/saiyam1814/kiac): local Kubernetes on apple/container. With
+  its opt-in GPU workers (beta, since September 2026) the whole cluster runs on krunkit VMs instead,
+  and pods run llama.cpp on Vulkan through Venus. Since v0.13.0 (November 2026, alpha), pods on
+  apple/container nodes can lease a Metal service on the Mac through a Kubernetes DRA claim, for fixed
+  Metal compute or llama.cpp inference; that work runs on the host, not in the pod.
+- [minikube's krunkit driver](https://minikube.sigs.k8s.io/docs/tutorials/ai-playground/): since
+  minikube 1.37.0 (September 2025), an experimental driver on krunkit (above) lets Kubernetes pods on a
+  Mac run llama.cpp with GPU acceleration.
+- [container-toolkit-mlx](https://github.com/RobotFlow-Labs/container-toolkit-mlx): apple/container
+  Linux containers call an MLX server on the Mac over vsock; the model runs on the host.
 
 ## Contributing
 
