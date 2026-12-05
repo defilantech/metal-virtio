@@ -1,0 +1,12 @@
+[0/6] [0s]
+[1/6] Fetching image [0s]
+[2/6] Unpacking image [0s]
+[3/6] Fetching kernel [0s]
+[4/6] Fetching init image [0s]
+[5/6] Unpacking init image [0s]
+[6/6] Starting container [0s]
+[6/6] Starting container [0s]
+cpu  0 0 10 229 4 0 6 0 0 0
+| qwen4exp 35B.A3B Q4_K - Medium |  33.74 GiB |    56.38 B | MTL        |  -1 |   1 | off        |           pp512 |      1294.58 ± 13.89 |
+cpu  343 0 1656 18111 778 0 40 0 0 0
+gpu: stop (commands=798 cbs=488 queries=256 dispatches=15696 submitBytes=4040808 blobs=9 blobBytes=24458444800 hostEncode/cb=168.2us) [uuid=2b1df8ba-ab26-4730-9ab8-90164707be00]

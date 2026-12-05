@@ -450,39 +450,55 @@ demand. In a container reading the model over a virtio-fs share, that ran at 12 
 7 t/s generation; reading the table whole at load gave 2,153 and 84.5
 (`lazy/guest-lazy-default.md`, `lazy/guest-lazy-off.md`, `-p 512 -n 128`). The manifest sets it.
 
-**Native vs pod.** Three interleaved rounds (native, then pod, three times), each `llama-bench -p 512
--n 128 -d 0,32768 -fa 1 -lzm off -r 3`; mean of the round means, t/s (`ab/`). Native is llama.cpp at
-the same commit built from source with upstream's default CMake options, with the model on the
-internal SSD; the pod runs the same commit plus the mtlv patch. The machine was not quiet (other
-builds, malware scans), and rounds moved a lot: pp512 spans 2,243-2,444 native and 1,387-2,389 in the
-pod, tg128 80.8-82.7 native and 74.5-82.3 in the pod. Generation is in the same range; prefill came
-out about 14% lower in the pod, most of it from one slow round, and needs a quiet rerun.
+**Native vs pod.** Five interleaved rounds on 2026-12-05 (native, then a bench pod on the node, five
+times), each `llama-bench -p 512 -n 128 -d 0,32768 -fa 1 -lzm off -r 3`; mean of the round means, t/s
+(`results/2026-12-05-qwen4/ab-pod/`). Native is llama.cpp at the same commit built from source with
+upstream's default CMake options, with the model on the internal SSD. The pod runs the same commit plus
+the mtlv patch on the same `container machine` as the InferenceService, which was scaled to 0 for the
+run. Nothing else heavy ran on the Mac.
 
 | | native | LLMKube pod |
 |---|---|---|
-| pp512 | 2,361 | 2,028 (rounds: 2,389, 1,387, 2,307) |
-| tg128 | 81.6 | 77.6 |
-| pp512 at depth 32,768 | 1,584 | 1,621 |
-| tg128 at depth 32,768 | 76.3 | 77.3 |
+| pp512 | 2,534 | 2,222 (rounds: 1,741, 2,468, 2,277, 2,461, 2,162) |
+| tg128 | 91.4 | 87.0 |
+| pp512 at depth 32,768 | 1,802 | 1,752 |
+| tg128 at depth 32,768 | 85.9 | 83.6 |
 
-A first attempt that used Homebrew's `llama.cpp --HEAD` as the native side is not counted: that
-build loads its backends from Homebrew's separate `ggml` formula (1.2.0), not the pinned commit, and
-gave 520-680 t/s prefill.
+Generation runs at 95 to 97% of native, and prefill at a 32K depth at 97%. pp512 at depth 0 is lower
+and moves within a run (up to ±667 t/s in round 1, which also paid about 144,000 swap-ins to fault the
+machine's memory back in; see "Memory pressure" below). An earlier three-round run on a busier machine
+(`results/2026-12-04-qwen4/ab/`) is superseded. A first attempt that used Homebrew's `llama.cpp
+--HEAD` as the native side is not counted: that build loads its backends from Homebrew's separate
+`ggml` formula (1.2.0), not the pinned commit, and gave 520-680 t/s prefill.
+
+**Memory pressure.** The same bench in a separate `--gpus` container, started beside the node VM on
+the same Mac, was bimodal: pp512 at 96% of native in 2 of 5 rounds and 54% in the other 3
+(`results/2026-12-05-qwen4/ab-container/`). Each of those runs swapped about 620,000 to 680,000 pages
+(about 10 GiB) back in (`diag/`). The Mac had 15 of its 16 GB of swap in use, and the node VM's process
+held 30 GB resident plus 58 GB compressed, so a second 28 GB VM and another 24 GB of weights pushed
+memory out and pulled it back during every run. It is host memory, not the boundary: Qwen3-8B in the
+same container was steady at 2,780-2,787 t/s, as native is; the host saw the same work in every Qwen4
+run (798 commands, 488 command buffers); and the guest was 6 to 10% busy in fast and slow runs alike.
+The guest's weights live in anonymous host memory, which macOS can compress or swap, where native
+llama.cpp's weights are file-backed. Native stayed steady throughout, and turning its residency sets
+off (`GGML_METAL_NO_RESIDENCY=1`) cost it 0.5%. Keeping the weight blobs wired on the host is the next
+thing to try.
 
 **Served.** The InferenceService from `k8s/manifests/33-qwen4-35b-a3b.yaml` (524,288-token context,
-q8_0 K/V, MTP drafting, vision projector loaded), called through the cluster; server-side timings,
+q8_0 K/V, MTP drafting, vision projector loaded), 2026-12-05; server-side timings,
 `cache_prompt: false`, seed 1234, so repeated runs of a case drew the same tokens and only the timing
-varies (`served/served.py`, `served/results.json`).
+varies (`results/2026-12-05-qwen4/served/`; the script is `results/2026-12-04-qwen4/served/served.py`).
 
 | Prompt | Sampling | Prefill t/s | Generation t/s | Drafts accepted |
 |---|---|---|---|---|
-| 56 tokens, 512 generated | greedy | 9.9*, 257, 312 | 75.3, 68.3, 88.1 | 45% |
-| 56 tokens, 512 generated | T 1.0, top-p 0.95 | 335, 260, 299 | 73.4, 78.5, 82.0 | 39% |
-| 31,930 tokens, 256 generated | T 1.0, top-p 0.95 | 1,119, 1,116 | 70.4, 73.6 | 34% |
-| 126,505 tokens, 256 generated | T 1.0, top-p 0.95 | 1,032, 1,022 | 64.1, 70.6 | 40% |
+| 56 tokens, 512 generated | greedy | 12.2*, 306, 336 | 92.2, 93.7, 97.3 | 45% |
+| 56 tokens, 512 generated | T 1.0, top-p 0.95 | 345, 289, 335 | 87.5, 89.6, 89.5 | 39% |
+| 31,930 tokens, 256 generated | T 1.0, top-p 0.95 | 1,216, 1,207 | 78.8, 79.4 | 34% |
+| 126,505 tokens, 256 generated | T 1.0, top-p 0.95 | 1,135, 1,126 | 76.0, 77.0 | 40% |
 
 \* The first request after the server started. A 56-token prompt is too short for prefill speed to
-mean much.
+mean much. The same cases on 2026-12-04, on a busier machine, ran 64 to 88 t/s
+(`results/2026-12-04-qwen4/served/`).
 
 A vision request (a solid red image, "what color is this?") answered "red".
 
@@ -490,6 +506,32 @@ A vision request (a solid red image, "what color is this?") answered "red".
 for KV and compute), and the 4-bit V cache costs about a third of generation speed: with MTP, warm,
 over the cluster network, 512K with q8_0/q8_0 ran 86.8-87.3 t/s, 512K with q8_0/q4_0 54.3-54.5, and 1M
 with q8_0/q4_0 57.3-58.1. These were single requests whose raw outputs were not kept.
+
+## v0.1.0 on the M6 (2026-12-05)
+
+A new user's path on the M6 (32 GB, macOS 27.2.1, Command Line Tools, no Xcode): this repo at
+`140fc21`, apple/container 1.7.1 with `git am container/*.patch` (it applied as written) and `make
+BUILD_CONFIGURATION=release container` (164 s), the v0.1.0 release's `vmlinux-arm64-gpu` (checksum
+OK), and the README quickstart, with the image loaded locally under its ghcr.io name. Raw outputs and
+the script: `results/2026-12-05-m6/`. The native side is the same from-source llama.cpp build at
+e339c7d31, built on the M5 Max and copied over.
+
+- **Quickstart**: Qwen3-0.6B answered at 157 t/s; the first request got a 503 while the model loaded
+  and curl retried. The very first run after the services started printed nothing: an early
+  connection failure that curl doesn't retry. The quickstart now waits for `/health` first.
+- **`test-backend-ops -b MTL0`**: 21,647 of 21,647 in a `--gpus` container, the same passing names as
+  native.
+- **Five interleaved rounds**, `llama-bench -p 512 -n 128 -fa 1 -r 3`, mean of the round means, t/s:
+
+| | native | `--gpus` container |
+|---|---|---|
+| Qwen3-8B Q4_K_M, pp512 | 857.8 | 859.1 |
+| Qwen3-8B Q4_K_M, tg128 | 28.8 | 29.0 |
+| Gemma 3 12B Q5_K_M, pp512 | 545.7 | 553.2 |
+| Gemma 3 12B Q5_K_M, tg128 | 17.17 | 16.99 |
+
+Qwen4-35B-A3B does not fit in 32 GB: even its smallest quant is 19.8 GiB, because the n-gram table is
+about 10.7 GiB in every quant.
 
 ## Not done yet
 
