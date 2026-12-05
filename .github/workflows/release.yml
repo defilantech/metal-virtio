@@ -29,11 +29,13 @@ env:
 jobs:
   image:
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 90
     permissions:
       contents: read
       packages: write
       id-token: write
       attestations: write
+      artifact-metadata: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -41,8 +43,12 @@ jobs:
 
       - name: llama.cpp at the pinned commit, with the mtlv patch
         run: |
-          poc/setup-llama.sh
-          echo "LLAMA=$(cut -c1-7 poc/LLAMA_CPP_BASE_COMMIT)" >> "$GITHUB_ENV"
+          SKIP_NATIVE=1 poc/setup-llama.sh
+          llama=$(cut -c1-7 poc/LLAMA_CPP_BASE_COMMIT)
+          # the README's quickstart names this tag; fail rather than publish a tag it doesn't name
+          grep -q "llmkube-llama-mtlv:${llama}" README.md ||
+            { echo "README.md's quickstart doesn't name llmkube-llama-mtlv:${llama}" >&2; exit 1; }
+          echo "LLAMA=${llama}" >> "$GITHUB_ENV"
 
       - name: Stage the build context (as k8s/image/build.sh does)
         run: |
@@ -68,7 +74,9 @@ jobs:
             --tag "${IMAGE}:${LLAMA}" --push --metadata-file meta.json
           echo "digest=$(jq -r '."containerimage.digest"' meta.json)" >> "$GITHUB_OUTPUT"
 
+      # Attestations need a public repo (or GitHub Enterprise Cloud); the image is already pushed.
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        continue-on-error: true
         with:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.build.outputs.digest }}
@@ -76,6 +84,7 @@ jobs:
 
   kernels:
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 120
     permissions:
       contents: write
       id-token: write
@@ -93,25 +102,34 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential flex bison bc libssl-dev libelf-dev xz-utils curl
 
-      - name: apple/containerization's arm64 config
-        run: curl -fsSLo config-arm64 "https://raw.githubusercontent.com/apple/containerization/${CZ_TAG}/kernel/config-arm64"
+      - name: apple/containerization's arm64 config, and the kernel version its Makefile builds
+        run: |
+          base="https://raw.githubusercontent.com/apple/containerization/${CZ_TAG}/kernel"
+          curl -fsSLo config-arm64 "$base/config-arm64"
+          kver=$(curl -fsSL "$base/Makefile" | sed -n 's/^KSOURCE ?= .*linux-\([0-9.]*\)\.tar\.xz$/\1/p')
+          [ -n "$kver" ] || { echo "no KSOURCE version in containerization ${CZ_TAG}'s kernel/Makefile" >&2; exit 1; }
+          echo "KVER=${kver}" >> "$GITHUB_ENV"
 
       - name: Build both kernels
         run: |
+          KBUILD_BUILD_TIMESTAMP=$(git log -1 --format=%cd)
+          export KBUILD_BUILD_TIMESTAMP
           kernel/build-gpu-kernel.sh config-arm64 out gpu kernel/gpu.fragment
           kernel/build-gpu-kernel.sh config-arm64 out gpu-k8s kernel/gpu.fragment kernel/k8s-node.fragment
           cd out && sha256sum vmlinux-arm64-gpu vmlinux-arm64-gpu-k8s config-arm64-gpu config-arm64-gpu-k8s > SHA256SUMS && cat SHA256SUMS
-
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-path: |
-            out/vmlinux-arm64-gpu
-            out/vmlinux-arm64-gpu-k8s
 
       - name: Attach to the release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
         run: |
-          gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+          gh release upload --repo "$GITHUB_REPOSITORY" --clobber -- "$TAG" \
             out/vmlinux-arm64-gpu out/vmlinux-arm64-gpu-k8s out/config-arm64-gpu out/config-arm64-gpu-k8s out/SHA256SUMS
+
+      # After the upload: attestations need a public repo (or GitHub Enterprise Cloud).
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        continue-on-error: true
+        with:
+          subject-path: |
+            out/vmlinux-arm64-gpu
+            out/vmlinux-arm64-gpu-k8s

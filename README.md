@@ -35,6 +35,7 @@ bin/container system start --install-root "$PWD" --enable-kernel-install
 curl -fLO https://github.com/defilantech/metal-virtio/releases/download/v0.1.0/vmlinux-arm64-gpu
 curl -fLO https://github.com/defilantech/metal-virtio/releases/download/v0.1.0/SHA256SUMS
 grep ' vmlinux-arm64-gpu$' SHA256SUMS | shasum -a 256 -c -
+gh attestation verify vmlinux-arm64-gpu -R defilantech/metal-virtio   # optional: built by this repo's CI
 
 # 3. llama-server on the GPU, from a Linux container, with any GGUF model in ~/models
 bin/container run -d --name llm --gpus all --kernel ./vmlinux-arm64-gpu --cpus 4 --memory 8g \
