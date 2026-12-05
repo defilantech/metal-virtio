@@ -20,7 +20,8 @@ if fetch llama.cpp; then
   echo "llama.cpp @ ${BASE:0:10} + mtlv patch ready (build in the guest with poc/build-guest.sh)"
 fi
 
-if fetch llama.cpp-native; then
+# SKIP_NATIVE=1 (CI) skips the native tree, which only the macOS baseline uses.
+if [ "${SKIP_NATIVE:-0}" != 1 ] && fetch llama.cpp-native; then
   echo "llama.cpp-native @ ${BASE:0:10} ready; build on the host with:"
   echo "  cmake -S llama.cpp-native -B llama.cpp-native/build -DGGML_METAL=ON -DLLAMA_CURL=OFF -DCMAKE_BUILD_TYPE=Release"
   echo "  cmake --build llama.cpp-native/build -j --target llama-bench llama-simple test-backend-ops"

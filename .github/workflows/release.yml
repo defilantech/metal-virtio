@@ -1,0 +1,135 @@
+# Builds what a release ships, on GitHub's arm64 runners, with build provenance:
+#   - the llama.cpp image (llama.cpp at poc/LLAMA_CPP_BASE_COMMIT + the mtlv patch), pushed to
+#     ghcr.io/<owner>/llmkube-llama-mtlv:<llama.cpp commit, 7 chars>
+#   - the guest kernels (apple/containerization 0.54.0's config-arm64 + kernel/*.fragment, no source
+#     patches), attached to the release with SHA256SUMS
+# Runs by hand, for an existing (draft) release, before it is published (publishing creates the tag;
+# a tag-triggered rebuild would replace assets people may already have):
+#   gh workflow run release.yml -f tag=v0.1.0
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release to attach the kernels to (it may be a draft)
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  CZ_TAG: "0.54.0"   # the containerization tag apple/container 1.7.1 pins
+  IMAGE: ghcr.io/${{ github.repository_owner }}/llmkube-llama-mtlv
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 150   # not measured yet; a first run on a hosted arm runner
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: llama.cpp at the pinned commit, with the mtlv patch
+        run: |
+          SKIP_NATIVE=1 poc/setup-llama.sh
+          llama=$(cut -c1-7 poc/LLAMA_CPP_BASE_COMMIT)
+          # the README's quickstart names this tag; fail rather than publish a tag it doesn't name
+          grep -q "llmkube-llama-mtlv:${llama}" README.md ||
+            { echo "README.md's quickstart doesn't name llmkube-llama-mtlv:${llama}" >&2; exit 1; }
+          echo "LLAMA=${llama}" >> "$GITHUB_ENV"
+
+      - name: Stage the build context (as k8s/image/build.sh does)
+        run: |
+          mkdir ctx
+          rsync -a --exclude .git --exclude '/llama.cpp/build*' --exclude '*.gguf' poc/llama.cpp ctx/
+          rsync -a --exclude smoke poc/mtlv ctx/
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push linux/arm64
+        id: build
+        run: |
+          docker buildx build ctx -f k8s/image/Dockerfile --platform linux/arm64 \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.description=llama-server with the mtlv backend (llama.cpp ${LLAMA})" \
+            --tag "${IMAGE}:${LLAMA}" --push --metadata-file meta.json
+          echo "digest=$(jq -r '."containerimage.digest"' meta.json)" >> "$GITHUB_OUTPUT"
+
+      # Attestations need a public repo (or GitHub Enterprise Cloud); the image is already pushed.
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        continue-on-error: true
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+  kernels:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 240   # two kernel builds; not measured yet
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      KBUILD_BUILD_USER: metal-virtio
+      KBUILD_BUILD_HOST: github-actions
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential flex bison bc libssl-dev libelf-dev xz-utils curl
+
+      - name: apple/containerization's arm64 config, and the kernel version its Makefile builds
+        run: |
+          base="https://raw.githubusercontent.com/apple/containerization/${CZ_TAG}/kernel"
+          curl -fsSLo config-arm64 "$base/config-arm64"
+          kver=$(curl -fsSL "$base/Makefile" | sed -n 's/^KSOURCE ?= .*linux-\([0-9.]*\)\.tar\.xz$/\1/p' | head -1)
+          [ -n "$kver" ] || { echo "no KSOURCE version in containerization ${CZ_TAG}'s kernel/Makefile" >&2; exit 1; }
+          echo "KVER=${kver}" >> "$GITHUB_ENV"
+
+      - name: Build both kernels
+        run: |
+          KBUILD_BUILD_TIMESTAMP=$(git log -1 --format=%cd)
+          export KBUILD_BUILD_TIMESTAMP
+          kernel/build-gpu-kernel.sh config-arm64 out gpu kernel/gpu.fragment
+          kernel/build-gpu-kernel.sh config-arm64 out gpu-k8s kernel/gpu.fragment kernel/k8s-node.fragment
+          cd out && sha256sum vmlinux-arm64-gpu vmlinux-arm64-gpu-k8s config-arm64-gpu config-arm64-gpu-k8s > SHA256SUMS && cat SHA256SUMS
+
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          gh release upload --repo "$GITHUB_REPOSITORY" --clobber -- "$TAG" \
+            out/vmlinux-arm64-gpu out/vmlinux-arm64-gpu-k8s out/config-arm64-gpu out/config-arm64-gpu-k8s out/SHA256SUMS
+
+      # After the upload: attestations need a public repo (or GitHub Enterprise Cloud).
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        continue-on-error: true
+        with:
+          subject-path: |
+            out/vmlinux-arm64-gpu
+            out/vmlinux-arm64-gpu-k8s
