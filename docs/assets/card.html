@@ -1,7 +1,8 @@
-<!doctype html>
-<!-- Source of banner.png (the #banner element at 2x) and social-preview.png (#social at 1x, the
-     repository's social preview: Settings, General, Social preview). Render each element with a
-     headless-browser screenshot after the web fonts load. -->
+<!-- Source of banner.png and social-preview.png (the repository's social preview: Settings, General,
+     Social preview). To re-render: open this file in headless Chrome (e.g. Puppeteer) with network
+     access, wait for document.fonts.ready (the fonts come from Google Fonts), then screenshot the
+     #banner element at deviceScaleFactor 2 (2560x800) and the #social element at deviceScaleFactor 1
+     (1280x640). Keep social-preview.png under GitHub's 1 MB limit. -->
 <html lang="en"><head><meta charset="utf-8"><title>metal-virtio card</title>
 <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@500;600;700;800&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -26,11 +27,8 @@ html,body{margin:0;background:#000}
  background:linear-gradient(145deg,#2a2e36,#15171b);box-shadow:inset 0 0 0 1px rgba(255,255,255,.10),0 8px 24px rgba(0,0,0,.5)}
 .chip::before{content:"";position:absolute;inset:11px;border-radius:4px;background:linear-gradient(135deg,var(--accent2),var(--accent));
  box-shadow:0 0 18px rgba(255,122,47,.55)}
-.chip i{position:absolute;background:rgba(238,240,244,.45);}
 .word{font-family:"JetBrains Mono",monospace;font-weight:700;font-size:27px;letter-spacing:-.01em}
 .word b{color:var(--accent);font-weight:700}
-.ver{font-family:"JetBrains Mono",monospace;font-size:14px;font-weight:500;padding:4px 11px;border-radius:999px;
- border:1px solid rgba(255,122,47,.45);color:#ffc9a6;background:rgba(255,122,47,.08)}
 h1{margin:0;font-weight:800;letter-spacing:-.03em;line-height:1.02}
 h1 .hot{background:linear-gradient(92deg,var(--accent2) 0%,var(--accent) 60%,#ff5a3c 100%);-webkit-background-clip:text;background-clip:text;color:transparent}
 .sub{color:var(--mute);line-height:1.42}
