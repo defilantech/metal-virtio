@@ -12,9 +12,9 @@ final class MetalVirtioGPU: NSObject, VZCustomVirtioDeviceConfigurationDelegate,
     private var device: VZCustomVirtioDevice?
     private var commands = 0
 
-    init(shmSize: UInt64, limits: Limits? = nil, allowSharedMtlv: Bool = false) throws {
+    init(shmSize: UInt64, limits: Limits? = nil) throws {
         self.shmSize = shmSize
-        self.exec = try MetalExecutor(limits: limits, allowSharedMtlv: allowSharedMtlv)
+        self.exec = try MetalExecutor(limits: limits)
         super.init()
     }
 

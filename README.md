@@ -83,10 +83,10 @@ worked or not.
 | MLX on its Metal backend (M6) | its check program prints exactly what it prints natively, 100 runs of 100 |
 | A model on MLX | SmolLM2-360M: the same 32 greedy tokens and first-step logits as native; 9.4 ms per token vs 5.85 ms native |
 | metal-cpp conformance | compute, textures (BC, ETC2/EAC, ASTC), render, argument buffers, events, heaps, completion handlers, threads, Metal 4 queues: output identical to native |
-| apple/container | `container run --gpus all` with four patches on 1.7.1; `test-backend-ops` identical to native |
+| apple/container | `container run --gpus all` with five patches on 1.7.1; `test-backend-ops` identical to native |
 | Long context, M5 Max | Qwen4-35B-A3B UD-Q4_K_XL (with MTP drafting and its vision projector) serves at a 524,288-token context from an LLMKube pod on a 30 GiB `container machine` with a 16 GiB region; `llama-bench` in the pod: generation 95 to 97% of native, prefill 88% at depth 0 and 97% at a 32K depth ([docs/poc-results.md](docs/poc-results.md)) |
 | Kubernetes | a `container machine` joined my home microk8s cluster as a worker; unmodified LLMKube scheduled a model onto it, and a pod on another node called it (27.6 t/s vs 28.1 native) |
-| Isolation (metal-cpp path) | a forged GPU address reads 0 of 1,024 values from another guest program's buffer |
+| Isolation | a forged GPU address reads 0 of 1,024 values from another guest context's buffer on both the `mtlv` and metal-cpp paths |
 
 Method, raw outputs and the runs that went wrong: [docs/poc-results.md](docs/poc-results.md) (llama.cpp,
 apple/container, Kubernetes, host swap), [docs/metal-cpp-spike.md](docs/metal-cpp-spike.md) (metal-cpp,
@@ -104,9 +104,8 @@ guests under host swap).
          +-----------+------------+
                      | DRM virtgpu ioctls
  stock virtio_gpu ====== virtqueues ======>  virtio-gpu device (VZCustomVirtioDevice)
-                                               |-- mtlv ops: run in the host process
-                                               '-- metal-cpp messages: mvgpu-exec, one
-                                                   sandboxed process per guest context
+                                               '-- mvgpu-exec: one sandboxed process
+                                                   per guest context (mtlv and metal-cpp)
  shared buffers <===== same pages, no copy =====>  MTLBuffer (bytesNoCopy)
 ```
 
@@ -203,13 +202,6 @@ bin/container run --rm --gpus all --kernel /path/to/vmlinux-arm64-gpu \
   nothing wires, which is the leading suspect, not a proven cause (docs/poc-results.md, "Memory
   pressure"). `kernel/` builds 4K kernels; I
   have booted a 16K build (`CONFIG_ARM64_16K_PAGES=y`), but the repo doesn't ship that fragment yet.
-- **One `mtlv` tenant per device.** The `mtlv` path (llama.cpp) still runs in the device's own process
-  (`mvgpu-host`, or the runtime helper in apple/container), where all its contexts share one GPU
-  address space, so a shader could forge a pointer into another mtlv context's buffers. The device
-  therefore takes one mtlv tenant at a time; `--allow-shared-mtlv` (or `--gpu-allow-shared-mtlv` in
-  apple/container) shares it, and shared tenants are not isolated from each other. Per-context
-  isolation and the sandbox apply to the metal-cpp path. Moving `mtlv` onto the same per-context
-  executor processes is the next step.
 - **Not 1:1 yet on the metal-cpp path:** presentation, MetalFX, APIs that reach host files, processes
   or Mach ports (refused by design), `newBufferWithBytesNoCopy` over guest memory, and Metal 4 render
   and machine-learning encoders (untested). Small shared buffers report a 16 KiB `allocatedSize`.
@@ -243,32 +235,33 @@ not done, and how to report a problem privately. In short:
   introspection that prints host addresses, raw resource IDs, compile macros, NSArrays of unknown
   element type, and calls that reach host files, processes or Mach ports.
   `poc/mtlcpp/tests/escape.cpp` and the host tests try the attacks found so far.
-- Each guest context gets its own executor process (`mvgpu-exec`) under a deny-by-default sandbox
-  modeled on the profile macOS ships for its paravirtualized GPU process: no network, no starting
-  processes, no view of other processes (it leads its own process group), one private directory to
-  write. It gets blob memory only for blobs its own context created and no guest work until its
-  sandbox self-check passes, and every executor is killed when the device stops.
-- That process is the memory boundary. Metal 4 binds memory by GPU address, and a guest can pass any
-  number: with executors in one process, one guest program read all 1,024 values of another's buffer;
-  with a process per context it reads none (`tests/forge.cpp`). It also contains Metal's process
-  aborts on API misuse (`tests/crash.cpp`). It costs about 15 µs per round trip and 38 ms per start.
+- Each guest context (both `mtlv` and metal-cpp) gets its own executor process (`mvgpu-exec`) under
+  a deny-by-default sandbox modeled on the profile macOS ships for its paravirtualized GPU process:
+  no network, no starting processes, no view of other processes (it leads its own process group),
+  one private directory to write. It gets blob memory only for blobs its own context created and no
+  guest work until its sandbox self-check passes, and every executor is killed when the device stops.
+- That process is the memory boundary. A shader or Metal 4 argument table can pass any GPU address:
+  with executors in one process, one guest program read all 1,024 values of another's buffer; with
+  a process per context it reads none (`tests/forge.cpp`, `TenancyTests`). It also contains Metal's
+  process aborts on API misuse (`tests/crash.cpp`). It costs about 15 µs per round trip and 38 ms
+  per start.
 - Not covered: guest shaders still reach the host's shader compiler and GPU driver through Metal, as
-  web content does through WebGPU; the `mtlv` path has no executor process yet; the sandbox is entered
-  with `sandbox_init`, which is deprecated. The standalone VM is a development tool (it shares the repo
-  read-only and `vm/work` read-write), and any GPU machine whose guest you don't trust, cluster nodes
-  included, must be created with `--home-mount none`. Details: [SECURITY.md](SECURITY.md), [docs/design.md](docs/design.md) (section 8).
+  web content does through WebGPU; the sandbox is entered with `sandbox_init`, which is deprecated.
+  The standalone VM is a development tool (it shares the repo read-only and `vm/work` read-write),
+  and any GPU machine whose guest you don't trust, cluster nodes included, must be created with
+  `--home-mount none`. Details: [SECURITY.md](SECURITY.md), [docs/design.md](docs/design.md) (section 8).
 
 ## Repo layout
 
 | Path | What |
 |---|---|
-| `host/` | `mvgpu-host` (Swift): boots a Debian arm64 VM, implements the device and the `mtlv` executor. `MsgExec` runs metal-cpp messages; `mvgpu-exec` is the sandboxed per-context executor. |
+| `host/` | `mvgpu-host` (Swift): boots a Debian arm64 VM and implements the virtio-gpu device. `MtlvExec` (`mtlv`) and `MsgExec` (`metal-cpp`) run inside `mvgpu-exec`, one sandboxed executor process per guest context. |
 | `poc/mtlv/`, `poc/llama.cpp-mtlv.patch` | The `mtlv` guest library, and a Linux Metal backend for llama.cpp on it (against `poc/LLAMA_CPP_BASE_COMMIT`). |
 | `poc/mtlcpp/` | metal-cpp in the guest: Linux shim headers, the generator (`gen/`, runs on macOS), the runtime (`objc_msgSend` trampoline, AAPCS64 decoder, virtio transport), tests, `check.sh`, `bench.sh`. |
 | `poc/mlx/` | MLX on the metal-cpp runtime: the Linux patch, the guest build script, check and model programs. |
 | `scripts/`, `poc/memcheck.c`, `poc/execcheck.c` | Set up, run and reach the VM, probe region sizes, interleaved native vs VM `llama-bench`, the host-swap harness and its memory checkers. |
 | `.github/workflows/release.yml` | Builds a release's llama.cpp image (pushed to ghcr.io) and guest kernels (attached to the release) on GitHub's arm64 runners, with build provenance. |
-| `container/` | Four patches for apple/container 1.7.1: the device as a `VZInstanceExtension` and `--gpus`; the sandboxed executor; the security hardening and `--gpu-allow-shared-mtlv`; the `gpu-shm` region size. |
+| `container/` | Five patches for apple/container 1.7.1: the device as a `VZInstanceExtension` and `--gpus`; the sandboxed executor; the security hardening; the `gpu-shm` region size; per-context sandboxed executors for `mtlv`. |
 | `kernel/` | Guest kernels for container VMs: apple/containerization's `config-arm64` plus `CONFIG_DRM_VIRTIO_GPU`, and a Kubernetes-node fragment. |
 | `k8s/` | LLMKube on a Mac node: images, manifests, benchmarks, and joining an existing cluster. |
 | `docs/` | Design, results and raw outputs. |

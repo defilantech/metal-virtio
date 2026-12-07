@@ -31,8 +31,8 @@ network and memory), the device's process, and other guest contexts' GPU memory.
 - Limits per VM: 64 contexts, 32 executor processes, 16,384 blobs, blob bytes up to the device's
   recommended working set, 64 MiB per request, 32 outstanding command buffers per context, and a
   command queue per context. Crossing one fails that request. A blob counts until its memory is
-  actually freed, not just until the guest unrefs it (a command buffer still running keeps it), and
-  destroying a context releases every event its command buffers wait on, freed ones included.
+  actually freed in both the device and the executor that mapped it (a command buffer still running
+  keeps it), and destroying a context ends its executor and releases any waiting work.
 - Ends a context's executor on destroy, on a guest reboot and when an id is reused (the socket
   closes, then SIGKILL after a short grace), and every executor at once when the device stops or its
   process exits (`exit`, SIGINT, SIGTERM, SIGHUP). If the device process is killed with SIGKILL,
@@ -69,11 +69,15 @@ network and memory), the device's process, and other guest contexts' GPU memory.
 
 **The mtlv path** (llama.cpp):
 
-- It compiles guest MSL and replays command buffers in the device's own process, so all mtlv
-  contexts of a VM share one GPU address space and a shader can forge a pointer into another mtlv
-  context's buffers. The device therefore takes one mtlv tenant at a time. `--allow-shared-mtlv`
-  (`mvgpu-host`) or `--gpu-allow-shared-mtlv` (apple/container) shares it; shared mtlv tenants are
-  not isolated from each other. Use it only for tenants that trust each other.
+- Each `mtlv` guest context runs in its own sandboxed `mvgpu-exec` process (`MtlvExec`), under the
+  same deny-by-default sandbox, self-check gate, private directory, process group and scrubbed
+  environment as `metal-cpp` contexts.
+- Because each context has its own process and GPU address space, multiple `mtlv` tenants can share
+  one device safely: a shader forging another context's GPU address reads 0 of 1,024 values
+  (`TenancyTests`), and `MEMORY_INFO` reports only that context's own executor's GPU allocations.
+- All guest values (blob ids, offsets, sizes, dispatch sizes, threadgroup memory, function-constant
+  indexes, compile macros, object counts) are checked before Metal or arithmetic, and compile
+  diagnostics keep only the guest's own `program_source`.
 
 ## What I assume
 
@@ -96,7 +100,6 @@ network and memory), the device's process, and other guest contexts' GPU memory.
 
 ## Not done yet
 
-- The `mtlv` path in per-context executor processes, as metal-cpp already is.
 - Guest shaders still reach the host's Metal shader compiler and GPU driver, as web content does
   through WebGPU.
 - The executor enters its sandbox with `sandbox_init`, which macOS has deprecated.
@@ -110,10 +113,8 @@ network and memory), the device's process, and other guest contexts' GPU memory.
   and an argument encoder's `[[id]]` slots only below 65,536.
 - On the `mtlv` path, compile errors keep only the guest's own source; on the metal-cpp path the
   error object goes back as Metal made it, from an executor that can read only its own directories.
-- The mtlv memory query (`MEMORY_INFO`) reports the whole device process's GPU allocations, which
-  shared mtlv tenants could use to watch each other.
-- `MVGPU_EXEC=inprocess` runs metal-cpp contexts in the device's process, without isolation. It is
-  for debugging and logs a warning.
+- `MVGPU_EXEC=inprocess` runs guest contexts in the device's process, without isolation. It is for
+  debugging and logs a warning.
 - The executor's standard output and error go to the device's log, escaped and under the same rate
   limit as the device's own lines.
 - `kernel/build-gpu-kernel.sh` checks the kernel tarball against kernel.org's checksum list, not its

@@ -8,7 +8,7 @@ import Metal
 struct Limits {
     /// Live contexts (render-node opens) at once.
     var maxContexts = 64
-    /// metal-cpp executor processes at once (one per context that sends a metal-cpp batch).
+    /// Per-context executor processes at once (mtlv and metal-cpp).
     var maxExecutors = 32
     /// Live blobs; each holds a file descriptor in this process.
     var maxBlobs = 16_384
@@ -75,4 +75,18 @@ final class BlobBudget {
         heldBytes -= size
         heldCount -= 1
     }
+}
+
+/// Holds one blob's reservation in `BlobBudget` until every owner (the device's Resource and any
+/// executor process that mapped its pages) has released it.
+final class BlobLease {
+    let size: UInt64
+    private let budget: BlobBudget
+
+    init(size: UInt64, budget: BlobBudget) {
+        self.size = size
+        self.budget = budget
+    }
+
+    deinit { budget.release(size) }
 }

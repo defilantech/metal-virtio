@@ -16,7 +16,6 @@ struct RunOptions {
     var shmGB: UInt64 = 32
     var validateOnly = false
     var noGPU = false
-    var allowSharedMtlv = false
     var maxContexts: Int?
     var maxExecutors: Int?
     var maxBlobGiB: UInt64?
@@ -42,7 +41,6 @@ func parseRun(_ args: ArraySlice<String>) -> RunOptions {
         case "--mem-gb": o.memGB = UInt64(v())!
         case "--shm-gb": o.shmGB = UInt64(v())!
         case "--validate-only": o.validateOnly = true
-        case "--allow-shared-mtlv": o.allowSharedMtlv = true  // mtlv tenants then share one GPU address space
         case "--max-contexts": o.maxContexts = Int(v())!
         case "--max-executors": o.maxExecutors = Int(v())!
         case "--max-blob-gib": o.maxBlobGiB = UInt64(v())!
@@ -129,7 +127,7 @@ func runVM(_ o: RunOptions) throws {
                        + "replace it; build outside the repo (scripts/run.sh uses --scratch-path)")
         }
     }
-    let gpu = try MetalVirtioGPU(shmSize: o.shmGB << 30, limits: limits, allowSharedMtlv: o.allowSharedMtlv)
+    let gpu = try MetalVirtioGPU(shmSize: o.shmGB << 30, limits: limits)
     let config = try makeVMConfiguration(o, gpu: gpu)
     log("vm: configuration valid (cpus=\(o.cpus) mem=\(o.memGB)GiB shm=\(o.shmGB)GiB)")
     if o.validateOnly { exit(0) }

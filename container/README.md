@@ -1,7 +1,7 @@
 # apple/container with `--gpus`
 
 The metal-virtio device running inside apple/container instead of the standalone VZ host in
-`host/`. Four patches against apple/container **1.7.1** (`a15b4609`, which pins containerization
+`host/`. Five patches against apple/container **1.7.1** (`a15b4609`, which pins containerization
 **0.54.0**). Prototype.
 
 ## What the patches do
@@ -56,6 +56,15 @@ The metal-virtio device running inside apple/container instead of the standalone
 - Qwen4-35B-A3B at a 512K context needs it (`../k8s/manifests/33-qwen4-35b-a3b.yaml`): its KV cache
   and compute buffers come to about 8.3 GiB, plus the MTP draft context.
 
+`0005` moves the `mtlv` path (llama.cpp) onto the same per-context sandboxed `mvgpu-exec` processes:
+
+- Adds the `MtlvExec` target (vendored from `host/Sources/MtlvExec`), linked into `mvgpu-exec`, and
+  syncs `ContainerMetalGPU`, `ExecIPC` and `mvgpu-exec` with `host/`.
+- Tracks cross-process blob budget leases (`EXEC_MSG_BLOB_FREED`) so blobs held by in-flight work in
+  an executor stay counted until freed or the executor exits.
+- Removes the single-tenant `mtlv` limit and `--gpu-allow-shared-mtlv` / `gpu-shared-mtlv`: multiple
+  `mtlv` contexts now run concurrently in separate GPU address spaces.
+
 The guest needs a kernel with `CONFIG_DRM_VIRTIO_GPU`; container's default kernel (Kata's) doesn't
 have it. See [../kernel](../kernel).
 
@@ -79,12 +88,10 @@ and the runtime helper logs no `gpu:` lines. Check with
 stop the stock one (`launchctl bootout gui/$(id -u)/<label>` for each `com.apple.container.*`
 label in `launchctl list`) and start again.
 
-Use a release build: the `mtlv` path runs in the runtime helper (the metal-cpp path runs in one
-sandboxed `mvgpu-exec` per guest context). The device takes one mtlv tenant per VM; add
-`--gpu-allow-shared-mtlv` to share it, knowing shared mtlv tenants are not isolated from each other.
-For any GPU machine whose guest you do not trust, and always for one that joins a cluster, use
-`--home-mount none` (see [../k8s/README.md](../k8s/README.md)). Device log lines appear in
-`bin/container system logs` as `gpu: ...` (device created, `DRIVER_OK`, per-VM stats on stop).
+Use a release build. Both the `mtlv` and metal-cpp paths run in one sandboxed `mvgpu-exec` process
+per guest context. For any GPU machine whose guest you do not trust, and always for one that joins a
+cluster, use `--home-mount none` (see [../k8s/README.md](../k8s/README.md)). Device log lines appear
+in `bin/container system logs` as `gpu: ...` (device created, `DRIVER_OK`, per-VM stats on stop).
 
 llama.cpp in a container, with the image from [../k8s/image](../k8s/image):
 
@@ -101,5 +108,4 @@ with `--gpus` as a worker in an existing Kubernetes cluster: [../k8s/join](../k8
 
 - New files have no Apache license headers yet.
 - The window size is fixed; no per-container GPU memory budget (design.md 7.7).
-- The `mtlv` path's executor runs in the runtime helper, not in its own process.
 - `container cluster` nodes don't take `--gpus`.

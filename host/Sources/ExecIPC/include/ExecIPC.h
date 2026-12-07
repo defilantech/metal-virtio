@@ -17,13 +17,18 @@ enum {
     // VM process -> executor
     EXEC_MSG_BATCH = 1,       // id: batch; payload: an MTLV_OP_MSG_BATCH body (mtlcpp_wire.h)
     EXEC_MSG_EVENTS_WAIT = 2, // id: wait; payload: u32 capacity (bytes the event records may take)
-    EXEC_MSG_BLOB = 3,        // id: the request; payload: u32 res, u32 ok, u64 size; fd: its memory if ok
+    EXEC_MSG_BLOB = 3,        // id: the request; payload: u32 res, u32 ok, u64 size, u64 lease_id; fd: its memory if ok
     EXEC_MSG_BLOB_GONE = 4,   // payload: u32 res (the guest freed it)
+    EXEC_MSG_MTLV_CONFIG = 5, // payload: u32 max_objects, u32 max_in_flight
+    EXEC_MSG_MTLV_QUERY = 6,  // id: query; payload: raw ring-1 mtlv query record
+    EXEC_MSG_MTLV_CB = 7,     // id: cb; payload: raw ring-0 mtlv command buffer records
     // executor -> VM process
-    EXEC_MSG_REPLY = 10,      // id: batch; payload: i32 err, then the reply (mtlcpp_wire.h)
+    EXEC_MSG_REPLY = 10,      // id: batch or query; payload: i32 err, then the reply bytes
     EXEC_MSG_EVENTS = 11,     // id: wait; payload: u32 count, then the event records
     EXEC_MSG_NEED_BLOB = 12,  // id: a request; payload: u32 res
     EXEC_MSG_HELLO = 13,      // payload: text (the sandbox self-check), logged by the VM process
+    EXEC_MSG_MTLV_CB_DONE = 14, // id: cb; payload: u32 seq, u32 slot, i32 err, u32 dispatches, err_msg bytes
+    EXEC_MSG_BLOB_FREED = 15,   // id: lease_id; payload: u32 res (MTLBuffer deallocator ran)
 };
 
 // The largest message either side accepts. A batch is at most one control request (64 MiB, the device's

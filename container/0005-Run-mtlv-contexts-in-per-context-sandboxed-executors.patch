@@ -1,0 +1,2425 @@
+From 06cfc5ee1997f1537b562cc4b1aeb9fdea16596d Mon Sep 17 00:00:00 2001
+From: Christopher Maher <7034124+Defilan@users.noreply.github.com>
+Date: Sun, 6 Dec 2026 17:40:50 -0800
+Subject: [PATCH] Run mtlv contexts in per-context sandboxed executors
+
+Moves the mtlv guest path (llama.cpp) out of container-runtime-linux and
+into the same per-context sandboxed mvgpu-exec process already used for
+the metal-cpp path:
+
+- Adds MtlvExec (vendored from metal-virtio host/Sources/MtlvExec),
+  linked into mvgpu-exec, handling all mtlv ring-1 queries and ring-0
+  command buffers with the same validation and guest-safe diagnostics.
+- Extends ExecIPC and ExecutorProcess with mtlv config, query, command
+  buffer completion, and EXEC_MSG_BLOB_FREED so BlobBudget leases stay
+  held until the executor's MTLBuffer deallocator frees the pages or
+  the executor exits.
+- Removes the single-tenant mtlv limit and the --gpu-allow-shared-mtlv
+  / gpu-shared-mtlv option: multiple mtlv contexts now share one device
+  in separate GPU address spaces.
+- Syncs ContainerMetalGPU, ExecIPC and mvgpu-exec with metal-virtio.
+---
+ Package.swift                                 |  12 +-
+ .../Machine/MachineCreate.swift               |   7 -
+ .../ContainerMetalGPU/ExecutorProcess.swift   |  87 +-
+ Sources/ContainerMetalGPU/Limits.swift        |  16 +-
+ Sources/ContainerMetalGPU/MetalExecutor.swift | 639 +++++---------
+ .../ContainerMetalGPU/MetalGPUExtension.swift |   9 +-
+ Sources/ContainerMetalGPU/VirtioGPU.swift     |   4 +-
+ .../ContainerPersistence/MachineConfig.swift  |  11 -
+ .../Container/ContainerConfiguration.swift    |   4 -
+ Sources/ExecIPC/include/ExecIPC.h             |   9 +-
+ Sources/MtlvExec/MtlvExec.m                   | 783 ++++++++++++++++++
+ Sources/MtlvExec/include/MtlvExec.h           |  56 ++
+ .../ContainerAPIService/Client/Flags.swift    |   6 -
+ .../ContainerAPIService/Client/Utility.swift  |   1 -
+ .../Server/MachinesService.swift              |   1 -
+ .../RuntimeLinux/Server/RuntimeService.swift  |   1 -
+ Sources/mvgpu-exec/main.m                     |  61 +-
+ 17 files changed, 1216 insertions(+), 491 deletions(-)
+ create mode 100644 Sources/MtlvExec/MtlvExec.m
+ create mode 100644 Sources/MtlvExec/include/MtlvExec.h
+
+diff --git a/Package.swift b/Package.swift
+index 5e5eb50..8213b64 100644
+--- a/Package.swift
++++ b/Package.swift
+@@ -537,18 +537,23 @@ let package = Package(
+             path: "Sources/Plugins/RuntimeLinux",
+             exclude: ["config.toml"]
+         ),
+-        // metal-virtio's message executor for the metal-cpp guest path (manual reference
+-        // counting), the plumbing to its per-context process, and that process.
++        // metal-virtio's executors (metal-cpp MsgExec with manual reference counting, mtlv
++        // MtlvExec), the plumbing to each context's sandboxed process, and that process.
+         .target(
+             name: "MsgExec",
+             path: "Sources/MsgExec",
+             cSettings: [.unsafeFlags(["-fno-objc-arc"])],
+             linkerSettings: [.linkedFramework("Foundation"), .linkedFramework("Metal"), .linkedLibrary("ffi")]
+         ),
++        .target(
++            name: "MtlvExec",
++            path: "Sources/MtlvExec",
++            linkerSettings: [.linkedFramework("Foundation"), .linkedFramework("Metal")]
++        ),
+         .target(name: "ExecIPC", path: "Sources/ExecIPC"),
+         .executableTarget(
+             name: "mvgpu-exec",
+-            dependencies: ["MsgExec", "ExecIPC"],
++            dependencies: ["MsgExec", "MtlvExec", "ExecIPC"],
+             path: "Sources/mvgpu-exec",
+             cSettings: [.unsafeFlags(["-fno-objc-arc"])],
+             linkerSettings: [.linkedFramework("Foundation"), .linkedFramework("Metal")]
+@@ -560,6 +565,7 @@ let package = Package(
+                 .product(name: "Containerization", package: "containerization"),
+                 .product(name: "ContainerizationExtras", package: "containerization"),
+                 "MsgExec",
++                "MtlvExec",
+                 "ExecIPC",
+             ],
+             path: "Sources/ContainerMetalGPU",
+diff --git a/Sources/ContainerCommands/Machine/MachineCreate.swift b/Sources/ContainerCommands/Machine/MachineCreate.swift
+index 02ac524..943541b 100644
+--- a/Sources/ContainerCommands/Machine/MachineCreate.swift
++++ b/Sources/ContainerCommands/Machine/MachineCreate.swift
+@@ -80,9 +80,6 @@ extension Application {
+         )
+         public var gpus: String?
+ 
+-        @Flag(name: .long, help: "Let more than one process in the VM use the GPU's mtlv path (llama.cpp) at once. They share one GPU address space and are not isolated from each other. Requires --gpus")
+-        public var gpuAllowSharedMtlv = false
+-
+         @Argument(help: "Container image reference (e.g., alpine:3.22)")
+         var image: String
+ 
+@@ -93,9 +90,6 @@ extension Application {
+             if let gpus, gpus != "all", gpus != "1" {
+                 throw ContainerizationError(.invalidArgument, message: "`--gpus` accepts `all` or `1`; this host has one GPU")
+             }
+-            if gpuAllowSharedMtlv && gpus == nil {
+-                throw ContainerizationError(.invalidArgument, message: "`--gpu-allow-shared-mtlv` needs `--gpus`")
+-            }
+             let resolvedKernel = try kernel.map { try MachineConfig.validateKernelPath($0) }
+ 
+             let progressConfig = try self.progressFlags.makeConfig(
+@@ -121,7 +115,6 @@ extension Application {
+                     "virtualization": virtualization ? "true" : nil,
+                     "kernel": resolvedKernel?.string,
+                     "gpu": gpus != nil ? "true" : nil,
+-                    "gpu-shared-mtlv": gpuAllowSharedMtlv ? "true" : nil,
+                 ].compactMapValues { $0 }
+             )
+ 
+diff --git a/Sources/ContainerMetalGPU/ExecutorProcess.swift b/Sources/ContainerMetalGPU/ExecutorProcess.swift
+index b00ac4d..231dbc1 100644
+--- a/Sources/ContainerMetalGPU/ExecutorProcess.swift
++++ b/Sources/ContainerMetalGPU/ExecutorProcess.swift
+@@ -24,9 +24,15 @@ final class ExecutorProcess {
+ 
+     // Device queue only.
+     private var nextID: UInt64 = 1
++    private var nextLeaseID: UInt64 = 1
+     private var batches: [UInt64: (Int32, Data) -> Void] = [:]
++    private var mtlvCBs: [UInt64: (seq: UInt32, slot: UInt32, done: (UInt32, UInt32, Int32, String?, UInt32) -> Void)] = [:]
+     private var eventWaits: [UInt64: (UInt32, Data) -> Void] = [:]
+     private(set) var blobsGiven = Set<UInt32>()
++    /// Blob budget leases held by this executor until it reports EXEC_MSG_BLOB_FREED or is reaped.
++    private let leaseLock = NSLock()
++    private var leasedBlobs: [UInt64: BlobLease] = [:]
++    private(set) var mtlvConfigured = false
+     private(set) var stopped: String?
+     /// The executor's sandbox self-check, as its HELLO reported it.
+     private(set) var hello: String?
+@@ -142,13 +148,51 @@ final class ExecutorProcess {
+         return String(cString: real)
+     }
+ 
+-    /// Removes the private directory, once the process is gone.
++    /// Removes the private directory and releases any remaining blob leases, once the process is gone.
+     private func cleanup() {
+         reapLock.lock()
+         let first = !cleaned
+         cleaned = true
+         reapLock.unlock()
+-        if first { try? FileManager.default.removeItem(atPath: privateDir) }
++        if first {
++            leaseLock.lock()
++            leasedBlobs.removeAll()
++            leaseLock.unlock()
++            try? FileManager.default.removeItem(atPath: privateDir)
++        }
++    }
++
++    /// Configures mtlv per-context limits in this executor (once, before its first mtlv work).
++    func configureMtlv(maxObjects: UInt32, maxInFlight: UInt32) {
++        guard !mtlvConfigured else { return }
++        mtlvConfigured = true
++        var w = Writer()
++        w.u32(maxObjects)
++        w.u32(maxInFlight)
++        _ = send(UInt32(EXEC_MSG_MTLV_CONFIG), 0, w.data)
++    }
++
++    /// Runs a ring-1 mtlv query; `done` runs on the device queue with the executor's error and reply.
++    func runMtlvQuery(_ payload: Data, done: @escaping (Int32, Data) -> Void) {
++        if let stopped { return done(-1, Data("executor stopped: \(stopped)".utf8) + Data([0])) }
++        let id = nextID
++        nextID += 1
++        batches[id] = done
++        if !send(UInt32(EXEC_MSG_MTLV_QUERY), id, payload), batches.removeValue(forKey: id) != nil {
++            done(-1, Data("executor unreachable".utf8) + Data([0]))
++        }
++    }
++
++    /// Runs a ring-0 mtlv command buffer; `done` runs on the device queue with (seq, slot, err, msg, dispatches).
++    func runMtlvCB(_ payload: Data, seq: UInt32, slot: UInt32,
++                   done: @escaping (UInt32, UInt32, Int32, String?, UInt32) -> Void) {
++        if let stopped { return done(seq, slot, -1, "executor stopped: \(stopped)", 0) }
++        let id = nextID
++        nextID += 1
++        mtlvCBs[id] = (seq, slot, done)
++        if !send(UInt32(EXEC_MSG_MTLV_CB), id, payload), mtlvCBs.removeValue(forKey: id) != nil {
++            done(seq, slot, -1, "executor unreachable", 0)
++        }
+     }
+ 
+     /// Runs a batch; `done` runs on the device queue with the executor's error and reply.
+@@ -174,13 +218,28 @@ final class ExecutorProcess {
+     }
+ 
+     /// Answers a blob request: its memory if the asking context created it, else a refusal.
+-    func answerBlob(request: UInt64, res: UInt32, fd: Int32?, size: Int) {
++    func answerBlob(request: UInt64, res: UInt32, fd: Int32?, size: Int, lease: BlobLease? = nil) {
++        var leaseID: UInt64 = 0
++        if fd != nil {
++            blobsGiven.insert(res)
++            if let lease {
++                leaseID = nextLeaseID
++                nextLeaseID += 1
++                leaseLock.lock()
++                leasedBlobs[leaseID] = lease
++                leaseLock.unlock()
++            }
++        }
+         var w = Writer()
+         w.u32(res)
+         w.u32(fd != nil ? 1 : 0)
+         w.u64(UInt64(size))
+-        if fd != nil { blobsGiven.insert(res) }
+-        _ = send(UInt32(EXEC_MSG_BLOB), request, w.data, fd: fd ?? -1)
++        w.u64(leaseID)
++        if !send(UInt32(EXEC_MSG_BLOB), request, w.data, fd: fd ?? -1), leaseID != 0 {
++            leaseLock.lock()
++            leasedBlobs.removeValue(forKey: leaseID)
++            leaseLock.unlock()
++        }
+     }
+ 
+     /// The guest freed a blob this executor holds.
+@@ -307,6 +366,21 @@ final class ExecutorProcess {
+             case Int(EXEC_MSG_NEED_BLOB):
+                 let res: UInt32 = data.count >= 4 ? data.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) } : 0
+                 deviceQueue.async { self.owner?.grantBlob(to: self, request: id, res: res) }
++            case Int(EXEC_MSG_MTLV_CB_DONE):
++                let seq: UInt32 = data.count >= 4 ? UInt32(littleEndian: data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self) }) : 0
++                let slot: UInt32 = data.count >= 8 ? UInt32(littleEndian: data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self) }) : 0
++                let err: Int32 = data.count >= 12 ? Int32(littleEndian: data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: Int32.self) }) : -1
++                let dispatches: UInt32 = data.count >= 16 ? UInt32(littleEndian: data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 12, as: UInt32.self) }) : 0
++                let msg: String? = (err != 0 && data.count > 16) ? String(decoding: data.subdata(in: 16..<data.count), as: UTF8.self) : nil
++                deviceQueue.async {
++                    if let entry = self.mtlvCBs.removeValue(forKey: id) {
++                        entry.done(seq, slot, err, msg, dispatches)
++                    }
++                }
++            case Int(EXEC_MSG_BLOB_FREED):
++                leaseLock.lock()
++                leasedBlobs.removeValue(forKey: id)
++                leaseLock.unlock()
+             case Int(EXEC_MSG_HELLO):
+                 let text = String(decoding: data, as: UTF8.self)
+                 log("ctx \(ctxID) executor \(text)")
+@@ -358,6 +432,9 @@ final class ExecutorProcess {
+         let pending = batches
+         batches.removeAll()
+         for (_, done) in pending { done(-1, Data("executor stopped: \(reason)".utf8) + Data([0])) }
++        let cbs = mtlvCBs
++        mtlvCBs.removeAll()
++        for (_, entry) in cbs { entry.done(entry.seq, entry.slot, -1, "executor stopped: \(reason)", 0) }
+         let waits = eventWaits
+         eventWaits.removeAll()
+         for (_, done) in waits { done(0, Data()) }
+diff --git a/Sources/ContainerMetalGPU/Limits.swift b/Sources/ContainerMetalGPU/Limits.swift
+index a0fd84a..be1522b 100644
+--- a/Sources/ContainerMetalGPU/Limits.swift
++++ b/Sources/ContainerMetalGPU/Limits.swift
+@@ -8,7 +8,7 @@ import Metal
+ struct Limits {
+     /// Live contexts (render-node opens) at once.
+     var maxContexts = 64
+-    /// metal-cpp executor processes at once (one per context that sends a metal-cpp batch).
++    /// Per-context executor processes at once (mtlv and metal-cpp).
+     var maxExecutors = 32
+     /// Live blobs; each holds a file descriptor in this process.
+     var maxBlobs = 16_384
+@@ -76,3 +76,17 @@ final class BlobBudget {
+         heldCount -= 1
+     }
+ }
++
++/// Holds one blob's reservation in `BlobBudget` until every owner (the device's Resource and any
++/// executor process that mapped its pages) has released it.
++final class BlobLease {
++    let size: UInt64
++    private let budget: BlobBudget
++
++    init(size: UInt64, budget: BlobBudget) {
++        self.size = size
++        self.budget = budget
++    }
++
++    deinit { budget.release(size) }
++}
+diff --git a/Sources/ContainerMetalGPU/MetalExecutor.swift b/Sources/ContainerMetalGPU/MetalExecutor.swift
+index ed468b5..e4273a8 100644
+--- a/Sources/ContainerMetalGPU/MetalExecutor.swift
++++ b/Sources/ContainerMetalGPU/MetalExecutor.swift
+@@ -2,11 +2,14 @@ import ExecIPC
+ import Foundation
+ import Metal
+ import MsgExec
+-
+-/// Host side of the POC Metal context protocol v2 (see poc/mtlv/mtlv_proto.h).
+-/// All state is touched on the device queue; shader compilation runs on each context's own `compileQueue` and hops
+-/// back. THROWAWAY POC.
+-/// Whether [off, off + len) lies inside a buffer of `size` bytes, without the addition that could
++import MtlvExec
++
++/// Host side of the Metal virtio-gpu context protocol v2 (poc/mtlv/mtlv_proto.h and
++/// poc/mtlcpp/runtime/mtlcpp_wire.h). Owns guest contexts, blobs (shared memory), and limits;
++/// Metal work for both mtlv and metal-cpp runs in per-context sandboxed `mvgpu-exec` processes
++/// (unless MVGPU_EXEC=inprocess is set for debugging).
++///
++/// Whether [off, off + len) lies inside a buffer of `size` bytes, without an addition that could
+ /// overflow (Swift traps on overflow, which would end the device's process).
+ @inline(__always) func fits(_ off: UInt64, _ len: UInt64, in size: Int) -> Bool {
+     let s = UInt64(size)
+@@ -18,14 +21,17 @@ final class MetalExecutor {
+         let id: UInt32
+         let ptr: UnsafeMutableRawPointer
+         let size: Int
+-        let buffer: MTLBuffer
+         /// The context that created it: only that context's executor may have it.
+         let owner: UInt32
+         /// The owning context's generation: Linux reuses context and resource ids after a reset, so ownership
+         /// is the id and the generation together.
+         let ownerGen: UInt64
+-        /// Its shared memory, for handing to that executor (closed when the buffer goes).
++        /// Its shared memory, for handing to that executor.
+         let fd: Int32
++        /// Holds the BlobBudget reservation until this Resource and any executor mapping it are gone.
++        let lease: BlobLease
++        /// Only created in MVGPU_EXEC=inprocess debug mode; its deallocator then owns munmap/close/lease.
++        private var _buffer: MTLBuffer?
+         /// Offset of the live guest mapping (exactly `size` bytes), if any. While this is set the
+         /// pages must not be freed: the guest can still reach them.
+         var mappedOffset: UInt64?
+@@ -34,51 +40,58 @@ final class MetalExecutor {
+         /// Run once the in-flight map or unmap completes.
+         var transitionWaiters: [() -> Void] = []
+ 
+-        init(id: UInt32, ptr: UnsafeMutableRawPointer, size: Int, buffer: MTLBuffer, owner: UInt32, ownerGen: UInt64, fd: Int32) {
++        init(id: UInt32, ptr: UnsafeMutableRawPointer, size: Int, owner: UInt32, ownerGen: UInt64, fd: Int32, lease: BlobLease) {
+             self.id = id
+             self.ptr = ptr
+             self.size = size
+-            self.buffer = buffer
+             self.owner = owner
+             self.ownerGen = ownerGen
+             self.fd = fd
++            self.lease = lease
++        }
++
++        /// Lazily wraps the pages as an MTLBuffer in this process (MVGPU_EXEC=inprocess only).
++        func inProcessBuffer(device: MTLDevice) -> MTLBuffer? {
++            if let b = _buffer { return b }
++            let fd = self.fd
++            let lease = self.lease
++            guard let b = device.makeBuffer(
++                bytesNoCopy: ptr, length: size, options: .storageModeShared,
++                deallocator: { ptr, len in
++                    munmap(ptr, len)
++                    close(fd)
++                    _ = lease
++                })
++            else { return nil }
++            _buffer = b
++            return b
++        }
++
++        deinit {
++            if _buffer == nil {
++                munmap(ptr, size)
++                close(fd)
++            }
+         }
+     }
+ 
+     final class Context {
+         let id: UInt32
+         let name: String
+-        var libraries: [UInt32: MTLLibrary] = [:]
+-        var pipelines: [UInt32: MTLComputePipelineState] = [:]
+-        var events: [UInt32: MTLSharedEvent] = [:]
+         var replyRes: UInt32 = 0
+         var statusRes: UInt32 = 0
+-        /// metal-cpp message executor and the serial queue its batches run on (a batch can block,
+-        /// e.g. waitUntilCompleted, so it stays off the device queue).
++        /// In-process executors and serial queue (MVGPU_EXEC=inprocess debug mode only).
+         var msg: UnsafeMutableRawPointer?
++        var mtlv: UnsafeMutableRawPointer?
+         lazy var msgQueue = DispatchQueue(label: "mvgpu.msg.\(id)", qos: .userInteractive)
+-        /// The context's executor process (metal-cpp contexts, unless MVGPU_EXEC=inprocess).
++        /// The context's sandboxed executor process (for both mtlv and metal-cpp, unless MVGPU_EXEC=inprocess).
+         var exec: ExecutorProcess?
+-        /// What the in-process executor's blob lookups resolve against: this context's blobs only.
++        /// What in-process blob lookups resolve against: this context's blobs only.
+         var blobScope: BlobScope?
+         /// The guest path this context uses, latched on its first path-specific op.
+         var path: Path?
+-        /// This context's own command queue: one context's waiting command buffers never hold up another's.
+-        var queue: MTLCommandQueue?
+-        /// Command buffers committed and not yet completed (device queue only).
++        /// Command buffers submitted to this context and not yet completed (device queue only).
+         var inFlight = 0
+-        /// The events each in-flight command buffer waits on, by submission number (device queue only). They
+-        /// outlive an OBJECT_FREE of the event, so destroy can still release the wait.
+-        var waits: [UInt64: [MTLSharedEvent]] = [:]
+-        var submissions: UInt64 = 0
+-        /// This context's own compile queue: one context's slow (or deliberately huge) compile never
+-        /// holds up another's.
+-        lazy var compileQueue = DispatchQueue(label: "mvgpu.compile.\(id)", qos: .userInitiated)
+-        /// Compiles started and not yet answered (device queue only).
+-        var pendingCompiles = 0
+-        /// Libraries, pipelines and events held, plus compiles in flight: against the per-context cap.
+-        var objectCount: Int { libraries.count + pipelines.count + events.count + pendingCompiles }
+-
+         /// Unique for this device's lifetime: a context recreated with the same id gets a new one.
+         let gen: UInt64
+ 
+@@ -99,41 +112,33 @@ final class MetalExecutor {
+         var hostEncodeNS: UInt64 = 0
+     }
+ 
+-    /// The two guest paths. mtlv replays command buffers and compiles guest MSL in this process, in one GPU
+-    /// address space; metal-cpp runs each context in its own executor process.
++    /// The two guest paths; each context latches to one on its first path-specific op and runs in its own
++    /// sandboxed executor process.
+     enum Path: CustomStringConvertible {
+         case mtlv, metalCpp
+         var description: String { self == .mtlv ? "mtlv" : "metal-cpp" }
+     }
+ 
+-    /// Whether more than one context may use the mtlv path at once (--allow-shared-mtlv). Off by default: a
+-    /// shader can forge a GPU pointer into any buffer of this process, so mtlv tenants are not isolated.
+-    let allowSharedMtlv: Bool
+     let limits: Limits
+-    /// Blob bytes and count, against limits.maxBlobBytes and limits.maxBlobs: held until each blob's buffer
+-    /// is freed, not just until the guest unrefs it.
++    /// Blob bytes and count, against limits.maxBlobBytes and limits.maxBlobs: held until each blob's memory
++    /// is freed in both the device and any executor that mapped it.
+     let budget = BlobBudget()
+     var blobBytes: UInt64 { budget.bytes }
+-    /// The context holding the mtlv path while sharing is off.
+-    private var mtlvOwner: UInt32?
+ 
++    /// Used only for read-only device capability queries (capsData, default limits) and MVGPU_EXEC=inprocess.
+     let device: MTLDevice
+-    let queue: MTLCommandQueue
+     let pageSize = Int(getpagesize())
+     private(set) var resources: [UInt32: Resource] = [:]
+     private(set) var contexts: [UInt32: Context] = [:]
+     private var lastGen: UInt64 = 0
+     var stats = Stats()
+ 
+-    init(limits: Limits? = nil, allowSharedMtlv: Bool = false) throws {
+-        self.allowSharedMtlv = allowSharedMtlv
+-        guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(maxCommandBufferCount: 256)
+-        else { throw ProtocolError("no Metal device") }
++    init(limits: Limits? = nil) throws {
++        guard let device = MTLCreateSystemDefaultDevice() else { throw ProtocolError("no Metal device") }
+         self.device = device
+-        self.queue = queue
+         self.limits = limits ?? Limits.defaults(for: device)
+         if MetalExecutor.executorsInProcess {
+-            log("WARNING: MVGPU_EXEC=inprocess: metal-cpp contexts run in this process, not isolated from each other "
++            log("WARNING: MVGPU_EXEC=inprocess: guest contexts run in this process, not isolated from each other "
+                 + "or from the device; for debugging only, never with untrusted guests")
+         }
+     }
+@@ -172,46 +177,31 @@ final class MetalExecutor {
+ 
+     func createResource(id: UInt32, size: Int, owner: UInt32) throws {
+         guard resources[id] == nil else { throw ProtocolError("resource \(id) exists") }
+-        guard contexts[owner] != nil else { throw ProtocolError("blob \(id) for context \(owner), which does not exist") }
++        guard let ownerCtx = contexts[owner] else { throw ProtocolError("blob \(id) for context \(owner), which does not exist") }
+         guard size > 0, size % pageSize == 0 else { throw ProtocolError("size \(size) not a multiple of \(pageSize)") }
+         if let refused = budget.reserve(UInt64(size), within: limits) { throw ProtocolError(refused) }
+-        let budget = self.budget
++        let lease = BlobLease(size: UInt64(size), budget: budget)
+         // Shared memory rather than anonymous: the owning context's executor process maps the same
+         // pages (handed over by descriptor) while this process maps them into the guest window.
+         let fd = exec_shm_create(size)
+         guard fd >= 0 else {
+-            budget.release(UInt64(size))
+             throw ProtocolError("shared memory of \(size) bytes failed: errno \(errno)")
+         }
+         let p = mmap(nil, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
+         guard let p, p != MAP_FAILED else {
+             close(fd)
+-            budget.release(UInt64(size))
+             throw ProtocolError("mmap \(size) failed: errno \(errno)")
+         }
+-        guard let buffer = device.makeBuffer(
+-            bytesNoCopy: p, length: size, options: .storageModeShared,
+-            deallocator: { ptr, len in
+-                munmap(ptr, len)
+-                close(fd)
+-                budget.release(UInt64(len))
+-            })
+-        else {
+-            munmap(p, size)
+-            close(fd)
+-            budget.release(UInt64(size))
+-            throw ProtocolError("makeBuffer(bytesNoCopy:) failed for \(size) bytes")
+-        }
+         // The owner is live (checked above), so the blob takes its current generation: ids Linux reuses
+         // after a guest reboot don't match.
+-        resources[id] = Resource(id: id, ptr: p, size: size, buffer: buffer, owner: owner, ownerGen: contexts[owner]?.gen ?? 0, fd: fd)
++        resources[id] = Resource(id: id, ptr: p, size: size, owner: owner, ownerGen: ownerCtx.gen, fd: fd, lease: lease)
+         stats.resourcesCreated += 1
+         stats.bytesAllocated += size
+     }
+ 
+     func resource(_ id: UInt32) -> Resource? { resources[id] }
+ 
+-    /// Queue that owns `resources`, for lookups from the metal-cpp executor's queue.
++    /// Queue that owns `resources`, for lookups from an in-process executor's queue.
+     private var lookupQueue: DispatchQueue?
+ 
+     /// One guest wait for metal-cpp callback events (ring 0): where to write them, and the fence.
+@@ -249,37 +239,67 @@ final class MetalExecutor {
+         }
+     }
+ 
+-    /// A metal-cpp batch waiting for its reply: where to write it and the fence to complete.
++    /// An in-process batch or mtlv query waiting for its reply: where to write it and the fence to complete.
+     private final class BatchJob {
+         let exec: MetalExecutor
+         let ctx: Context
+         let seq: UInt32
+         let replyRes: UInt32
++        let label: String
+         let deviceQueue: DispatchQueue
+         let done: () -> Void
+-        init(exec: MetalExecutor, ctx: Context, seq: UInt32, replyRes: UInt32, deviceQueue: DispatchQueue, done: @escaping () -> Void) {
++        init(exec: MetalExecutor, ctx: Context, seq: UInt32, replyRes: UInt32, label: String,
++             deviceQueue: DispatchQueue, done: @escaping () -> Void) {
+             self.exec = exec
+             self.ctx = ctx
+             self.seq = seq
+             self.replyRes = replyRes
++            self.label = label
+             self.deviceQueue = deviceQueue
+             self.done = done
+         }
+     }
+ 
+-    /// The executor finished a batch (possibly after a blocking wait): write the reply, complete the fence.
++    /// The in-process executor finished a batch or mtlv query: write the reply, complete the fence.
+     private static let batchDone: msgexec_done_fn = { user, err, reply, len in
+         guard let user else { return }
+         let job = Unmanaged<BatchJob>.fromOpaque(user).takeRetainedValue()
+         let data = reply.map { Data(bytes: $0, count: len) } ?? Data()
+-        if err != 0 { log("ctx \(job.ctx.id) metal-cpp: \(String(decoding: data.prefix(while: { $0 != 0 }), as: UTF8.self))") }
++        if err != 0 { log("ctx \(job.ctx.id) \(job.label): \(String(decoding: data.prefix(while: { $0 != 0 }), as: UTF8.self))") }
+         job.deviceQueue.async {
+             job.exec.writeReply(job.ctx, res: job.replyRes, seq: job.seq, err: err, data: data)
+             job.done()
+         }
+     }
+ 
+-    /// A context's view of the blobs, for the in-process executor's lookups.
++    /// An in-process mtlv command buffer waiting for completion.
++    private final class MtlvCBJob {
++        let exec: MetalExecutor
++        let ctx: Context
++        let deviceQueue: DispatchQueue
++        let done: () -> Void
++        init(exec: MetalExecutor, ctx: Context, deviceQueue: DispatchQueue, done: @escaping () -> Void) {
++            self.exec = exec
++            self.ctx = ctx
++            self.deviceQueue = deviceQueue
++            self.done = done
++        }
++    }
++
++    private static let mtlvCBDone: mtlvexec_cb_done_fn = { user, seq, slot, err, errMsg, dispatches in
++        guard let user else { return }
++        let job = Unmanaged<MtlvCBJob>.fromOpaque(user).takeRetainedValue()
++        let msg = err != 0 ? (errMsg.map { String(cString: $0) } ?? "error") : nil
++        job.deviceQueue.async {
++            job.ctx.inFlight -= 1
++            job.exec.stats.dispatches += Int(dispatches)
++            if let msg { log("ctx \(job.ctx.id) cb \(seq) failed: \(msg)") }
++            job.exec.writeStatus(job.ctx, seq: seq, slot: slot, failure: msg)
++            job.done()
++        }
++    }
++
++    /// A context's view of the blobs, for in-process executor lookups.
+     final class BlobScope {
+         unowned let exec: MetalExecutor
+         let ctxID: UInt32
+@@ -291,15 +311,16 @@ final class MetalExecutor {
+         }
+     }
+ 
+-    /// The MTLBuffer over a guest blob, unretained (the executor retains it when it binds a handle),
+-    /// if the asking context created it: a guest names blobs by number, and may only use its own.
++    /// The MTLBuffer over a guest blob (in-process debug mode only), unretained, if the asking context created it.
+     private static let blobLookup: msgexec_blob_fn = { user, res in
+         guard let user else { return nil }
+         let scope = Unmanaged<BlobScope>.fromOpaque(user).takeUnretainedValue()
+         let exec = scope.exec
+         var buffer: MTLBuffer?
+         exec.lookupQueue?.sync {
+-            if let r = exec.resources[res], r.owner == scope.ctxID, r.ownerGen == scope.ctxGen { buffer = r.buffer }
++            if let r = exec.resources[res], r.owner == scope.ctxID, r.ownerGen == scope.ctxGen {
++                buffer = r.inProcessBuffer(device: exec.device)
++            }
+         }
+         guard let buffer else { return nil }
+         return Unmanaged.passUnretained(buffer as AnyObject).toOpaque()
+@@ -324,25 +345,29 @@ final class MetalExecutor {
+     static func eventsCapacity(blobSize: Int) -> UInt32 { UInt32(clamping: max(0, blobSize - 16)) }
+ 
+     /// Threadgroup memory indices a compute encoder accepts (Metal's feature-set tables: 31 entries).
+-    /// Release Metal writes at an index-scaled offset without checking it, so the device checks.
+     static let maxThreadgroupMemoryIndex = 31
+     /// MTLFunctionConstantValues asserts on an index of 65,536 or more, in release builds too.
+     static let maxFunctionConstantIndex: UInt32 = 65_536
+ 
+-    /// A preprocessor macro a guest may define: Metal passes each one to the compiler front end, which splits
+-    /// a value on whitespace into further arguments (`-include <file>`), so names are identifiers and values
+-    /// are short, printable and free of spaces, quotes and backslashes.
++    /// A preprocessor macro a guest may define (implemented in MtlvExec).
+     static func macroIsSafe(_ name: String, _ value: String) -> Bool {
+-        let n = Array(name.utf8), v = Array(value.utf8)
+-        guard (1...256).contains(n.count), v.count <= 256 else { return false }
+-        func ident(_ c: UInt8, first: Bool) -> Bool {
+-            (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x5F || (!first && c >= 0x30 && c <= 0x39)
++        name.withCString { np in
++            value.withCString { vp in
++                mtlvexec_macro_is_safe(np, name.utf8.count, vp, value.utf8.count) != 0
++            }
++        }
++    }
++
++    /// Compiler diagnostics as the guest may see them (implemented in MtlvExec).
++    static func guestSafeDiagnostics(_ text: String) -> String {
++        text.withCString { p in
++            guard let out = mtlvexec_guest_safe_diagnostics(p) else { return "" }
++            defer { free(out) }
++            return String(cString: out)
+         }
+-        guard n.enumerated().allSatisfy({ ident($0.element, first: $0.offset == 0) }) else { return false }
+-        return v.allSatisfy { $0 > 0x20 && $0 < 0x7F && $0 != 0x22 && $0 != 0x27 && $0 != 0x5C }
+     }
+ 
+-    /// Where metal-cpp contexts run: in their own sandboxed process unless MVGPU_EXEC=inprocess.
++    /// Where guest contexts run: in their own sandboxed process unless MVGPU_EXEC=inprocess.
+     static let executorsInProcess = ProcessInfo.processInfo.environment["MVGPU_EXEC"] == "inprocess"
+     private static let defaultExecutorPath: String = {
+         let dir = Bundle.main.executableURL?.deletingLastPathComponent() ?? URL(fileURLWithPath: ".")
+@@ -375,13 +400,20 @@ final class MetalExecutor {
+         }
+     }
+ 
++    /// The context's executor process, configured with this VM's mtlv per-context limits.
++    private func mtlvExecutor(_ ctx: Context, deviceQueue: DispatchQueue) -> ExecutorProcess? {
++        guard let ex = executorProcess(ctx, deviceQueue: deviceQueue) else { return nil }
++        ex.configureMtlv(maxObjects: UInt32(limits.maxObjectsPerContext), maxInFlight: UInt32(limits.maxInFlightPerContext))
++        return ex
++    }
++
+     /// An executor asks for a blob: granted only if its own context created it.
+     func grantBlob(to ex: ExecutorProcess, request: UInt64, res: UInt32) {
+         if let ctx = contexts[ex.ctxID], ctx.exec === ex, let r = resources[res], r.owner == ctx.id, r.ownerGen == ctx.gen {
+-            ex.answerBlob(request: request, res: res, fd: r.fd, size: r.size)
++            ex.answerBlob(request: request, res: res, fd: r.fd, size: r.size, lease: r.lease)
+         } else {
+             log("ctx \(ex.ctxID) executor asked for blob \(res), which it does not own: refused")
+-            ex.answerBlob(request: request, res: res, fd: nil, size: 0)
++            ex.answerBlob(request: request, res: res, fd: nil, size: 0, lease: nil)
+         }
+     }
+ 
+@@ -402,44 +434,33 @@ final class MetalExecutor {
+             throw ProtocolError("context limit (\(limits.maxContexts)) reached")
+         }
+         lastGen += 1
+-        let ctx = Context(id: id, name: name, gen: lastGen)
+-        // Room for the cap plus a few: makeCommandBuffer blocks when the queue is full, which would stall
+-        // the device queue; the cap is checked first, so it never fills.
+-        ctx.queue = device.makeCommandQueue(maxCommandBufferCount: limits.maxInFlightPerContext + 8)
+-        contexts[id] = ctx
++        contexts[id] = Context(id: id, name: name, gen: lastGen)
+     }
+ 
+     func context(_ id: UInt32) -> Context? { contexts[id] }
+ 
+-    /// Latches `ctx` to path `p` on its first path-specific op; refuses a context that already uses the other
+-    /// path, and a second mtlv context while another holds it (unless sharing is allowed).
++    /// Latches `ctx` to path `p` on its first path-specific op; refuses a context that already uses the other path.
+     func claim(_ ctx: Context, _ p: Path) throws {
+         if let have = ctx.path {
+             guard have == p else { throw ProtocolError("context \(ctx.id) uses the \(have) path, not \(p)") }
+             return
+         }
+-        if p == .mtlv && !allowSharedMtlv {
+-            if let owner = mtlvOwner, owner != ctx.id, contexts[owner] != nil {
+-                throw ProtocolError("another context already uses the mtlv path (one mtlv tenant per device; --allow-shared-mtlv shares it)")
+-            }
+-            mtlvOwner = ctx.id
+-        }
+         ctx.path = p
+     }
+ 
+     func destroyContext(_ id: UInt32) {
+-        if mtlvOwner == id { mtlvOwner = nil }
+         guard let ctx = contexts.removeValue(forKey: id) else { return }
+         ctx.exec?.terminate()
+-        // Release whatever its command buffers wait on, so they drain instead of staying on the GPU: the
+-        // events it holds, and any its in-flight command buffers wait on that the guest already freed.
+-        for ev in ctx.events.values { ev.signaledValue = .max }
+-        for evs in ctx.waits.values { for ev in evs { ev.signaledValue = .max } }
+-        guard let m = ctx.msg else { return }
+-        // A guest event wait still registered will never be answered; the device drops its fence.
+-        if let user = msgexec_events_cancel(m) { Unmanaged<EventWait>.fromOpaque(user).release() }
+-        ctx.msg = nil
+-        ctx.msgQueue.async { msgexec_free(m) }  // after anything still queued for it
++        if let m = ctx.msg {
++            // A guest event wait still registered will never be answered; the device drops its fence.
++            if let user = msgexec_events_cancel(m) { Unmanaged<EventWait>.fromOpaque(user).release() }
++            ctx.msg = nil
++            ctx.msgQueue.async { msgexec_free(m) }
++        }
++        if let mv = ctx.mtlv {
++            ctx.mtlv = nil
++            ctx.msgQueue.async { mtlvexec_free(mv) }
++        }
+     }
+ 
+     /// The device is stopping (VM stop, process exit): every context ends, and every executor is killed now
+@@ -452,8 +473,7 @@ final class MetalExecutor {
+     /// Drops contexts. Resources are taken separately (takeAllResources) so the device can keep
+     /// any still-mapped memory alive until it is unmapped.
+     func reset() {
+-        mtlvOwner = nil
+-        for id in Array(contexts.keys) { destroyContext(id) }  // executors, event waits and MsgExec contexts end too
++        for id in Array(contexts.keys) { destroyContext(id) }
+     }
+ 
+     // MARK: replies and status
+@@ -481,19 +501,35 @@ final class MetalExecutor {
+         p.storeBytes(of: seq.littleEndian, toByteOffset: 0, as: UInt32.self)
+     }
+ 
+-    // MARK: ring 1 queries
++    // MARK: in-process executors (MVGPU_EXEC=inprocess debug mode only)
+ 
+-    /// The context's metal-cpp executor, made on first use (a batch or an event wait).
+-    private func messageExecutor(_ ctx: Context, deviceQueue: DispatchQueue) -> UnsafeMutableRawPointer {
+-        if let m = ctx.msg { return m }
++    private func ensureBlobScope(_ ctx: Context, deviceQueue: DispatchQueue) -> BlobScope {
+         lookupQueue = deviceQueue
++        if let scope = ctx.blobScope { return scope }
+         let scope = BlobScope(exec: self, ctxID: ctx.id, ctxGen: ctx.gen)
+-        ctx.blobScope = scope  // kept as long as the context, which frees its MsgExec first
++        ctx.blobScope = scope
++        return scope
++    }
++
++    private func messageExecutor(_ ctx: Context, deviceQueue: DispatchQueue) -> UnsafeMutableRawPointer {
++        if let m = ctx.msg { return m }
++        let scope = ensureBlobScope(ctx, deviceQueue: deviceQueue)
+         let m = msgexec_new(MetalExecutor.blobLookup, Unmanaged.passUnretained(scope).toOpaque(), ctx.msgQueue)!
+         ctx.msg = m
+         return m
+     }
+ 
++    private func inProcessMtlvExecutor(_ ctx: Context, deviceQueue: DispatchQueue) -> UnsafeMutableRawPointer {
++        if let mv = ctx.mtlv { return mv }
++        let scope = ensureBlobScope(ctx, deviceQueue: deviceQueue)
++        let mv = mtlvexec_new(MetalExecutor.blobLookup, Unmanaged.passUnretained(scope).toOpaque(), ctx.msgQueue,
++                              UInt32(limits.maxObjectsPerContext), UInt32(limits.maxInFlightPerContext))!
++        ctx.mtlv = mv
++        return mv
++    }
++
++    // MARK: ring 1 queries
++
+     /// Handles one query record. `done` runs on `deviceQueue` after the reply is written.
+     func query(_ ctx: Context, payload: Data, deviceQueue: DispatchQueue, done: @escaping () -> Void) {
+         stats.queries += 1
+@@ -531,7 +567,8 @@ final class MetalExecutor {
+                     return
+                 }
+                 let m = messageExecutor(ctx, deviceQueue: deviceQueue)
+-                let job = BatchJob(exec: self, ctx: ctx, seq: seq, replyRes: res, deviceQueue: deviceQueue, done: done)
++                let job = BatchJob(exec: self, ctx: ctx, seq: seq, replyRes: res, label: "metal-cpp",
++                                   deviceQueue: deviceQueue, done: done)
+                 ctx.msgQueue.async {
+                     body.withUnsafeBytes { raw in
+                         msgexec_run(m, raw.bindMemory(to: UInt8.self).baseAddress!, raw.count, MetalExecutor.batchDone,
+@@ -581,144 +618,28 @@ final class MetalExecutor {
+                 ctx.statusRes = statusRes
+                 reply(0)
+ 
+-            case MV.opLibraryNew:
++            case MV.opLibraryNew, MV.opLibraryNames, MV.opPipelineNew, MV.opEventNew,
++                 MV.opEventQuery, MV.opObjectFree, MV.opMemoryInfo:
+                 try claim(ctx, .mtlv)
+-                let libID = try r.u32()
+-                let lang = try r.u32()
+-                let nMacros = try r.u32()
+-                var macros: [String: NSObject] = [:]
+-                for _ in 0..<nMacros {
+-                    let k = try r.str()
+-                    let v = try r.str()
+-                    guard MetalExecutor.macroIsSafe(k, v) else { return fail("preprocessor macro refused (identifier names; values without spaces, quotes or control characters)") }
+-                    macros[k] = v as NSString
+-                }
+-                let src = try r.str()
+-                guard ctx.objectCount < limits.maxObjectsPerContext else { return fail("object limit (\(limits.maxObjectsPerContext)) reached") }
+-                let device = self.device
+-                ctx.pendingCompiles += 1
+-                ctx.compileQueue.async {
+-                    let opts = MTLCompileOptions()
+-                    opts.preprocessorMacros = macros
+-                    if lang != 0, let lv = MTLLanguageVersion(rawValue: UInt(lang)) { opts.languageVersion = lv }
+-                    let result: Result<MTLLibrary, Error> = Result { try device.makeLibrary(source: src, options: opts) }
+-                    deviceQueue.async {
+-                        ctx.pendingCompiles -= 1
+-                        switch result {
+-                        case .success(let lib):
+-                            ctx.libraries[libID] = lib
+-                            reply(0)
+-                        case .failure(let e):
+-                            fail("library \(libID): \(MetalExecutor.guestSafeDiagnostics("\(e)"))")
+-                        }
++                if !MetalExecutor.executorsInProcess {
++                    guard let ex = mtlvExecutor(ctx, deviceQueue: deviceQueue) else { return fail("no executor process") }
++                    ex.runMtlvQuery(payload) { err, data in
++                        if err != 0 { log("ctx \(ctx.id) query failed: \(String(decoding: data.prefix(while: { $0 != 0 }), as: UTF8.self))") }
++                        self.writeReply(ctx, seq: seq, err: err, data: data)
++                        done()
+                     }
++                    return
+                 }
+-
+-            case MV.opLibraryNames:
+-                try claim(ctx, .mtlv)
+-                let libID = try r.u32()
+-                guard let lib = ctx.libraries[libID] else { return fail("no library \(libID)") }
+-                var d = Data()
+-                for n in lib.functionNames {
+-                    d.append(Data(n.utf8))
+-                    d.append(0)
+-                }
+-                reply(0, d)
+-
+-            case MV.opPipelineNew:
+-                try claim(ctx, .mtlv)
+-                let pipeID = try r.u32()
+-                let libID = try r.u32()
+-                let nConsts = try r.u32()
+-                let name = try r.str()
+-                var consts: [(UInt32, UInt32, UInt32)] = []
+-                for _ in 0..<nConsts { consts.append((try r.u32(), try r.u32(), try r.u32())) }
+-                guard let lib = ctx.libraries[libID] else { return fail("no library \(libID)") }
+-                guard ctx.objectCount < limits.maxObjectsPerContext else { return fail("object limit (\(limits.maxObjectsPerContext)) reached") }
+-                let device = self.device
+-                ctx.pendingCompiles += 1
+-                ctx.compileQueue.async {
+-                    let result: Result<MTLComputePipelineState, Error> = Result {
+-                        let fn: MTLFunction
+-                        if consts.isEmpty {
+-                            guard let f = lib.makeFunction(name: name) else { throw ProtocolError("no function \(name)") }
+-                            fn = f
+-                        } else {
+-                            let cv = MTLFunctionConstantValues()
+-                            for (idx, type, value) in consts {
+-                                // Metal asserts (in release builds too, ending this process) at 65,536.
+-                                guard idx < MetalExecutor.maxFunctionConstantIndex else {
+-                                    throw ProtocolError("function constant index \(idx) out of range")
+-                                }
+-                                switch type {
+-                                case MV.constShort:
+-                                    var v = Int16(truncatingIfNeeded: Int32(bitPattern: value))
+-                                    cv.setConstantValue(&v, type: .short, index: Int(idx))
+-                                case MV.constInt:
+-                                    var v = Int32(bitPattern: value)
+-                                    cv.setConstantValue(&v, type: .int, index: Int(idx))
+-                                case MV.constBool:
+-                                    var v: Bool = value != 0
+-                                    cv.setConstantValue(&v, type: .bool, index: Int(idx))
+-                                default:
+-                                    throw ProtocolError("function constant type \(type) unknown")
+-                                }
+-                            }
+-                            fn = try lib.makeFunction(name: name, constantValues: cv)
+-                        }
+-                        return try device.makeComputePipelineState(function: fn)
+-                    }
+-                    deviceQueue.async {
+-                        ctx.pendingCompiles -= 1
+-                        switch result {
+-                        case .success(let ps):
+-                            ctx.pipelines[pipeID] = ps
+-                            var w = Writer()
+-                            w.u32(UInt32(ps.maxTotalThreadsPerThreadgroup))
+-                            w.u32(UInt32(ps.threadExecutionWidth))
+-                            w.u32(UInt32(ps.staticThreadgroupMemoryLength))
+-                            w.u32(0)
+-                            reply(0, w.data)
+-                        case .failure(let e):
+-                            fail("pipeline \(name): \(MetalExecutor.guestSafeDiagnostics("\(e)"))")
+-                        }
++                let mv = inProcessMtlvExecutor(ctx, deviceQueue: deviceQueue)
++                let job = BatchJob(exec: self, ctx: ctx, seq: seq, replyRes: ctx.replyRes, label: "mtlv",
++                                   deviceQueue: deviceQueue, done: done)
++                ctx.msgQueue.async {
++                    payload.withUnsafeBytes { raw in
++                        mtlvexec_query(mv, raw.bindMemory(to: UInt8.self).baseAddress!, raw.count, MetalExecutor.batchDone,
++                                       Unmanaged.passRetained(job).toOpaque())
+                     }
+                 }
+ 
+-            case MV.opEventNew:
+-                try claim(ctx, .mtlv)
+-                let evID = try r.u32()
+-                guard ctx.objectCount < limits.maxObjectsPerContext else { return fail("object limit (\(limits.maxObjectsPerContext)) reached") }
+-                guard let ev = device.makeSharedEvent() else { return fail("makeSharedEvent failed") }
+-                ctx.events[evID] = ev
+-                reply(0)
+-
+-            case MV.opEventQuery:
+-                try claim(ctx, .mtlv)
+-                let evID = try r.u32()
+-                guard let ev = ctx.events[evID] else { return fail("no event \(evID)") }
+-                var w = Writer()
+-                w.u64(ev.signaledValue)
+-                reply(0, w.data)
+-
+-            case MV.opObjectFree:
+-                try claim(ctx, .mtlv)
+-                let type = try r.u32()
+-                let id = try r.u32()
+-                switch type {
+-                case 1: ctx.libraries.removeValue(forKey: id)
+-                case 2: ctx.pipelines.removeValue(forKey: id)
+-                case 3: ctx.events.removeValue(forKey: id)
+-                default: break
+-                }
+-                reply(0)
+-
+-            case MV.opMemoryInfo:
+-                var w = Writer()
+-                w.u64(UInt64(device.currentAllocatedSize))
+-                w.u64(device.recommendedMaxWorkingSetSize)
+-                reply(0, w.data)
+-
+             default:
+                 fail("unknown query op \(op)")
+             }
+@@ -729,26 +650,6 @@ final class MetalExecutor {
+ 
+     // MARK: ring 0 command buffers
+ 
+-    /// Replays one command buffer. `done` runs on `deviceQueue` after GPU completion and the
+-    /// status slot is written (or immediately on a validation failure).
+-    /// Compiler diagnostics as the guest may see them: only blocks about the guest's own source
+-    /// (program_source). Metal quotes every file a source #includes, so the rest (and the "In file included
+-    /// from" lines) could show the guest host files the compiler service can read.
+-    static func guestSafeDiagnostics(_ text: String) -> String {
+-        let header = try! NSRegularExpression(pattern: #"^(.+?):\d+:\d+: (fatal error|error|warning|note|remark):"#)
+-        var keep = true
+-        var out: [String] = []
+-        for line in text.components(separatedBy: "\n") {
+-            if line.hasPrefix("In file included from") { continue }
+-            let ns = line as NSString
+-            if let m = header.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) {
+-                keep = ns.substring(with: m.range(at: 1)) == "program_source"
+-            }
+-            if keep { out.append(line) }
+-        }
+-        return out.joined(separator: "\n")
+-    }
+-
+     /// The sequence number and status slot a command buffer's CB_BEGIN names (0, 0 if it has none).
+     static func header(of payload: Data) -> (UInt32, UInt32) {
+         guard payload.count >= 16 else { return (0, 0) }
+@@ -759,186 +660,50 @@ final class MetalExecutor {
+         }
+     }
+ 
++    /// Replays one command buffer in the context's sandboxed executor. `done` runs on `deviceQueue`
++    /// after GPU completion and the status slot is written (or immediately on a validation/limit failure).
+     func submitCommandBuffer(_ ctx: Context, payload: Data, deviceQueue: DispatchQueue, done: @escaping () -> Void) {
+         let t0 = DispatchTime.now().uptimeNanoseconds
+         stats.submits += 1
+         stats.commandBytes += payload.count
+-        guard ctx.inFlight < limits.maxInFlightPerContext else {
+-            let (s, sl) = MetalExecutor.header(of: payload)
+-            writeStatus(ctx, seq: s, slot: sl, failure: "too many outstanding command buffers (\(limits.maxInFlightPerContext))")
++        let (seq, slot) = MetalExecutor.header(of: payload)
++        do {
++            try claim(ctx, .mtlv)
++        } catch {
++            let msg = "\(error)"
++            log("ctx \(ctx.id) cb \(seq) rejected: \(msg)")
++            writeStatus(ctx, seq: seq, slot: slot, failure: msg)
+             return done()
+         }
+-        guard let cb = (ctx.queue ?? queue).makeCommandBuffer() else {
+-            log("ctx \(ctx.id): makeCommandBuffer failed")
++        guard ctx.inFlight < limits.maxInFlightPerContext else {
++            writeStatus(ctx, seq: seq, slot: slot, failure: "too many outstanding command buffers (\(limits.maxInFlightPerContext))")
+             return done()
+         }
+-        var seq: UInt32 = 0
+-        var slot: UInt32 = 0
+-        var compute: MTLComputeCommandEncoder?
+-        var blit: MTLBlitCommandEncoder?
+-        var pipe: MTLComputePipelineState?
+-        var dispatches = 0
+-
+-        func endEncoders() {
+-            compute?.endEncoding()
+-            blit?.endEncoding()
+-            compute = nil
+-            blit = nil
+-        }
+-
+-        var waited: [MTLSharedEvent] = []
+-        let failure: String? = payload.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> String? in
+-            let n = raw.count
+-            var off = 0
+-            @inline(__always) func u32(_ at: Int) -> UInt32 { UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: at, as: UInt32.self)) }
+-            @inline(__always) func u64(_ at: Int) -> UInt64 { UInt64(littleEndian: raw.loadUnaligned(fromByteOffset: at, as: UInt64.self)) }
+-            func buffer(_ res: UInt32, _ offset: UInt64) throws -> MTLBuffer {
+-                guard let r = ownedResource(res, by: ctx) else { throw ProtocolError("resource \(res) is not this context's") }
+-                guard offset <= UInt64(r.size) else { throw ProtocolError("offset \(offset) > \(r.size)") }
+-                return r.buffer
++        if !MetalExecutor.executorsInProcess {
++            guard let ex = mtlvExecutor(ctx, deviceQueue: deviceQueue) else {
++                writeStatus(ctx, seq: seq, slot: slot, failure: "no executor process")
++                return done()
+             }
+-            do {
+-                var claimed = false
+-                while off + 8 <= n {
+-                    let op = u32(off)
+-                    if !claimed && op != MV.opCBBegin {
+-                        try claim(ctx, .mtlv)
+-                        claimed = true
+-                    }
+-                    let len = Int(u32(off + 4))
+-                    guard len >= 8, len % 4 == 0, off + len <= n else { throw ProtocolError("bad record len \(len) op \(op)") }
+-                    let b = off + 8
+-                    let body = len - 8
+-                    func need(_ k: Int) throws { if body < k { throw ProtocolError("short op \(op)") } }
+-                    switch op {
+-                    case MV.opCBBegin:
+-                        try need(8)
+-                        seq = u32(b)
+-                        slot = u32(b + 4)
+-                        if !claimed {  // after the header, so a refusal reaches the guest's own status slot
+-                            try claim(ctx, .mtlv)
+-                            claimed = true
+-                        }
+-                    case MV.opEncCompute:
+-                        try need(4)
+-                        endEncoders()
+-                        compute = cb.makeComputeCommandEncoder(dispatchType: u32(b) != 0 ? .concurrent : .serial)
+-                    case MV.opSetPipeline:
+-                        try need(4)
+-                        guard let c = compute else { throw ProtocolError("no compute encoder") }
+-                        guard let p = ctx.pipelines[u32(b)] else { throw ProtocolError("no pipeline \(u32(b))") }
+-                        c.setComputePipelineState(p)
+-                        pipe = p
+-                    case MV.opSetBuffer:
+-                        try need(16)
+-                        guard let c = compute else { throw ProtocolError("no compute encoder") }
+-                        let index = Int(u32(b))
+-                        guard index < Int(MV.maxBuffers) else { throw ProtocolError("buffer index \(index)") }
+-                        let res = u32(b + 4)
+-                        let o = u64(b + 8)
+-                        if res == 0 {
+-                            c.setBuffer(nil, offset: 0, index: index)
+-                        } else {
+-                            c.setBuffer(try buffer(res, o), offset: Int(o), index: index)
+-                        }
+-                    case MV.opSetBytes:
+-                        try need(8)
+-                        guard let c = compute else { throw ProtocolError("no compute encoder") }
+-                        let index = Int(u32(b))
+-                        let l = Int(u32(b + 4))
+-                        guard index < Int(MV.maxBuffers), l <= 4096, 8 + l <= body else { throw ProtocolError("setBytes \(l)") }
+-                        c.setBytes(raw.baseAddress! + b + 8, length: l, index: index)
+-                    case MV.opSetTGMem:
+-                        try need(8)
+-                        guard let c = compute else { throw ProtocolError("no compute encoder") }
+-                        let index = Int(u32(b)), l = Int(u32(b + 4))
+-                        guard index < MetalExecutor.maxThreadgroupMemoryIndex, l % 16 == 0, l <= device.maxThreadgroupMemoryLength else {
+-                            throw ProtocolError("tg mem index \(index) length \(l)")
+-                        }
+-                        c.setThreadgroupMemoryLength(l, index: index)
+-                    case MV.opDispatch:
+-                        try need(24)
+-                        guard let c = compute, let p = pipe else { throw ProtocolError("dispatch without pipeline") }
+-                        let tg = MTLSize(width: Int(u32(b)), height: Int(u32(b + 4)), depth: Int(u32(b + 8)))
+-                        let tp = MTLSize(width: Int(u32(b + 12)), height: Int(u32(b + 16)), depth: Int(u32(b + 20)))
+-                        let maxT = p.maxTotalThreadsPerThreadgroup
+-                        guard (1...maxT).contains(tp.width), (1...maxT).contains(tp.height), (1...maxT).contains(tp.depth),
+-                              tp.width * tp.height * tp.depth <= maxT
+-                        else { throw ProtocolError("threadgroup \(tp.width)x\(tp.height)x\(tp.depth) > \(maxT)") }
+-                        if tg.width > 0 && tg.height > 0 && tg.depth > 0 {
+-                            c.dispatchThreadgroups(tg, threadsPerThreadgroup: tp)
+-                        }
+-                        dispatches += 1
+-                    case MV.opBarrier:
+-                        compute?.memoryBarrier(scope: .buffers)
+-                    case MV.opEncBlit:
+-                        endEncoders()
+-                        blit = cb.makeBlitCommandEncoder()
+-                    case MV.opBlitCopy:
+-                        try need(32)
+-                        guard let bl = blit else { throw ProtocolError("no blit encoder") }
+-                        let src = u32(b), dst = u32(b + 4)
+-                        let so = u64(b + 8), dO = u64(b + 16), sz = u64(b + 24)
+-                        guard let rs = ownedResource(src, by: ctx), let rd = ownedResource(dst, by: ctx) else {
+-                            throw ProtocolError("blit copy: resource \(src) or \(dst) is not this context's")
+-                        }
+-                        guard fits(so, sz, in: rs.size), fits(dO, sz, in: rd.size) else { throw ProtocolError("blit copy out of range") }
+-                        if sz > 0 {
+-                            bl.copy(from: rs.buffer, sourceOffset: Int(so), to: rd.buffer, destinationOffset: Int(dO), size: Int(sz))
+-                        }
+-                    case MV.opBlitFill:
+-                        try need(24)
+-                        guard let bl = blit else { throw ProtocolError("no blit encoder") }
+-                        let res = u32(b), value = UInt8(truncatingIfNeeded: u32(b + 4))
+-                        let o = u64(b + 8), l = u64(b + 16)
+-                        guard let rr = ownedResource(res, by: ctx) else { throw ProtocolError("blit fill: resource \(res) is not this context's") }
+-                        guard fits(o, l, in: rr.size) else { throw ProtocolError("fill out of range") }
+-                        if l > 0 { bl.fill(buffer: rr.buffer, range: Int(o)..<Int(o + l), value: value) }
+-                    case MV.opEncEnd:
+-                        endEncoders()
+-                    case MV.opEventSignal, MV.opEventWait:
+-                        try need(16)
+-                        guard let ev = ctx.events[u32(b)] else { throw ProtocolError("no event \(u32(b))") }
+-                        endEncoders()
+-                        if op == MV.opEventSignal {
+-                            cb.encodeSignalEvent(ev, value: u64(b + 8))
+-                        } else {
+-                            cb.encodeWaitForEvent(ev, value: u64(b + 8))
+-                            waited.append(ev)
+-                        }
+-                    default:
+-                        throw ProtocolError("unknown op \(op)")
+-                    }
+-                    off += len
+-                }
+-                return nil
+-            } catch {
+-                return "\(error)"
++            ctx.inFlight += 1
++            ex.runMtlvCB(payload, seq: seq, slot: slot) { [weak self] cbSeq, cbSlot, err, msg, dispatches in
++                ctx.inFlight -= 1
++                self?.stats.dispatches += Int(dispatches)
++                if err != 0, let msg { log("ctx \(ctx.id) cb \(cbSeq) failed: \(msg)") }
++                self?.writeStatus(ctx, seq: cbSeq, slot: cbSlot, failure: err == 0 ? nil : (msg ?? "error"))
++                done()
+             }
++            stats.hostEncodeNS += DispatchTime.now().uptimeNanoseconds - t0
++            return
+         }
+-        endEncoders()
+-        stats.dispatches += dispatches
+-        stats.hostEncodeNS += DispatchTime.now().uptimeNanoseconds - t0
+-
+-        if let failure {
+-            log("ctx \(ctx.id) cb \(seq) rejected: \(failure)")
+-            writeStatus(ctx, seq: seq, slot: slot, failure: failure)
+-            return done()
+-        }
++        let mv = inProcessMtlvExecutor(ctx, deviceQueue: deviceQueue)
+         ctx.inFlight += 1
+-        ctx.submissions += 1
+-        let n = ctx.submissions
+-        if !waited.isEmpty { ctx.waits[n] = waited }
+-        cb.addCompletedHandler { [weak self] cb in
+-            let err = cb.error.map { "\($0.localizedDescription)" }
+-            deviceQueue.async {
+-                ctx.inFlight -= 1
+-                ctx.waits[n] = nil
+-                if let err { log("ctx \(ctx.id) cb \(seq) GPU error: \(err)") }
+-                self?.writeStatus(ctx, seq: seq, slot: slot, failure: err)
+-                done()
++        let job = MtlvCBJob(exec: self, ctx: ctx, deviceQueue: deviceQueue, done: done)
++        ctx.msgQueue.async {
++            payload.withUnsafeBytes { raw in
++                mtlvexec_submit_cb(mv, raw.bindMemory(to: UInt8.self).baseAddress!, raw.count, MetalExecutor.mtlvCBDone,
++                                   Unmanaged.passRetained(job).toOpaque())
+             }
+         }
+-        cb.commit()
++        stats.hostEncodeNS += DispatchTime.now().uptimeNanoseconds - t0
+     }
+ }
+diff --git a/Sources/ContainerMetalGPU/MetalGPUExtension.swift b/Sources/ContainerMetalGPU/MetalGPUExtension.swift
+index 2c53589..f246899 100644
+--- a/Sources/ContainerMetalGPU/MetalGPUExtension.swift
++++ b/Sources/ContainerMetalGPU/MetalGPUExtension.swift
+@@ -19,12 +19,12 @@ public final class MetalGPUExtension: VZInstanceExtension, @unchecked Sendable {
+ 
+     let gpu: MetalVirtioGPU
+ 
+-    public init(sharedMemoryBytes: UInt64 = MetalGPUExtension.defaultSharedMemoryBytes, allowSharedMtlv: Bool = false) throws {
++    public init(sharedMemoryBytes: UInt64 = MetalGPUExtension.defaultSharedMemoryBytes) throws {
+         guard let device = MTLCreateSystemDefaultDevice() else { throw ProtocolError("no Metal device") }
+         let limits = Limits.defaults(for: device)
+         // launchd starts the runtime helper with 256 open files; every blob and executor holds one.
+         try raiseFileLimit(for: limits)
+-        self.gpu = try MetalVirtioGPU(shmSize: sharedMemoryBytes, limits: limits, allowSharedMtlv: allowSharedMtlv)
++        self.gpu = try MetalVirtioGPU(shmSize: sharedMemoryBytes, limits: limits)
+     }
+ 
+     public func configureVZ(
+@@ -49,17 +49,14 @@ public final class MetalGPUExtension: VZInstanceExtension, @unchecked Sendable {
+ public struct MetalGPUVirtualMachineManager: VirtualMachineManager {
+     let base: VZVirtualMachineManager
+     let sharedMemoryBytes: UInt64
+-    let allowSharedMtlv: Bool
+ 
+     public init(
+         base: VZVirtualMachineManager,
+         sharedMemoryBytes: UInt64 = MetalGPUExtension.defaultSharedMemoryBytes,
+-        allowSharedMtlv: Bool = false,
+         logger: Logger? = nil
+     ) {
+         self.base = base
+         self.sharedMemoryBytes = sharedMemoryBytes
+-        self.allowSharedMtlv = allowSharedMtlv
+         if let logger {
+             metalGPULogSink = { line in logger.info("\(line)") }
+         }
+@@ -67,7 +64,7 @@ public struct MetalGPUVirtualMachineManager: VirtualMachineManager {
+ 
+     public func create(config: some VMCreationConfig) async throws -> any VirtualMachineInstance {
+         var vmConfig = config.configuration
+-        vmConfig.extensions.append(try MetalGPUExtension(sharedMemoryBytes: sharedMemoryBytes, allowSharedMtlv: allowSharedMtlv))
++        vmConfig.extensions.append(try MetalGPUExtension(sharedMemoryBytes: sharedMemoryBytes))
+         return try base.create(config: StandardVMConfig(configuration: vmConfig))
+     }
+ }
+diff --git a/Sources/ContainerMetalGPU/VirtioGPU.swift b/Sources/ContainerMetalGPU/VirtioGPU.swift
+index 59457a3..9aeba9e 100644
+--- a/Sources/ContainerMetalGPU/VirtioGPU.swift
++++ b/Sources/ContainerMetalGPU/VirtioGPU.swift
+@@ -13,9 +13,9 @@ final class MetalVirtioGPU: NSObject, VZCustomVirtioDeviceConfigurationDelegate,
+     private var device: VZCustomVirtioDevice?
+     private var commands = 0
+ 
+-    init(shmSize: UInt64, limits: Limits? = nil, allowSharedMtlv: Bool = false) throws {
++    init(shmSize: UInt64, limits: Limits? = nil) throws {
+         self.shmSize = shmSize
+-        self.exec = try MetalExecutor(limits: limits, allowSharedMtlv: allowSharedMtlv)
++        self.exec = try MetalExecutor(limits: limits)
+         super.init()
+     }
+ 
+diff --git a/Sources/ContainerPersistence/MachineConfig.swift b/Sources/ContainerPersistence/MachineConfig.swift
+index a980475..dd60050 100644
+--- a/Sources/ContainerPersistence/MachineConfig.swift
++++ b/Sources/ContainerPersistence/MachineConfig.swift
+@@ -58,8 +58,6 @@ public struct MachineConfig: Codable, Sendable {
+     public let kernelPath: FilePath?
+     /// Whether to attach the Metal virtio-gpu device to the container machine (macOS 27+).
+     public let gpu: Bool
+-    /// Whether more than one mtlv context may share the device (not isolated from each other).
+-    public let gpuSharedMtlv: Bool
+     /// Size of the GPU's host-visible shared-memory region, in GiB (1, 2, 4, 8 or 16).
+     public let gpuShmGiB: Int
+ 
+@@ -73,7 +71,6 @@ public struct MachineConfig: Codable, Sendable {
+         case virtualization
+         case kernelPath
+         case gpu
+-        case gpuSharedMtlv
+         case gpuShmGiB
+     }
+ 
+@@ -85,7 +82,6 @@ public struct MachineConfig: Codable, Sendable {
+         ("virtualization", "<bool>", "Enable nested virtualization (true|false). Requires Apple Silicon M3+ and macOS 15+ and kernel with CONFIG_KVM=y."),
+         ("kernel", "<path>", "Path to a custom kernel binary. Empty value resets to the system default."),
+         ("gpu", "<bool>", "Attach the host GPU through the Metal virtio-gpu device (true|false). Requires macOS 27 and a kernel with CONFIG_DRM_VIRTIO_GPU."),
+-        ("gpu-shared-mtlv", "<bool>", "Let more than one mtlv context (llama.cpp) share the device (true|false). They are not isolated from each other. Default: false"),
+         ("gpu-shm", "<GiB>", "Size of the GPU's shared-memory region in GiB (1, 2, 4, 8 or 16). 16 needs memory whose size plus 2G is a multiple of 16G (14G and 30G tested). Default: 8"),
+     ]
+ 
+@@ -96,7 +92,6 @@ public struct MachineConfig: Codable, Sendable {
+         virtualization: Bool?,
+         kernelPath: FilePath?,
+         gpu: Bool? = nil,
+-        gpuSharedMtlv: Bool? = nil,
+         gpuShmGiB: Int? = nil
+     ) throws {
+         self.cpus = cpus ?? Self.defaultCPUs
+@@ -105,7 +100,6 @@ public struct MachineConfig: Codable, Sendable {
+         self.virtualization = virtualization ?? false
+         self.kernelPath = kernelPath
+         self.gpu = gpu ?? false
+-        self.gpuSharedMtlv = gpuSharedMtlv ?? false
+         self.gpuShmGiB = gpuShmGiB ?? Self.defaultGPUShmGiB
+ 
+         try self.validate()
+@@ -123,7 +117,6 @@ public struct MachineConfig: Codable, Sendable {
+         // and lift to FilePath in memory.
+         let kernelPath = try container.decodeIfPresent(String.self, forKey: .kernelPath).map { FilePath($0) }
+         let gpu = try container.decodeIfPresent(Bool.self, forKey: .gpu)
+-        let gpuSharedMtlv = try container.decodeIfPresent(Bool.self, forKey: .gpuSharedMtlv)
+         let gpuShmGiB = try container.decodeIfPresent(Int.self, forKey: .gpuShmGiB)
+ 
+         try self.init(
+@@ -133,7 +126,6 @@ public struct MachineConfig: Codable, Sendable {
+             virtualization: virtualization,
+             kernelPath: kernelPath,
+             gpu: gpu,
+-            gpuSharedMtlv: gpuSharedMtlv,
+             gpuShmGiB: gpuShmGiB)
+     }
+ 
+@@ -145,7 +137,6 @@ public struct MachineConfig: Codable, Sendable {
+         try container.encode(virtualization, forKey: .virtualization)
+         try container.encodeIfPresent(kernelPath?.string, forKey: .kernelPath)
+         try container.encode(gpu, forKey: .gpu)
+-        try container.encode(gpuSharedMtlv, forKey: .gpuSharedMtlv)
+         try container.encode(gpuShmGiB, forKey: .gpuShmGiB)
+     }
+ 
+@@ -214,7 +205,6 @@ extension MachineConfig {
+         let homeMount = try kwargs["home-mount"].map { try Self.parseHomeMount($0) }
+         let virtualization = try kwargs["virtualization"].map { try Self.parseBool($0, for: "virtualization") }
+         let gpu = try kwargs["gpu"].map { try Self.parseBool($0, for: "gpu") }
+-        let gpuSharedMtlv = try kwargs["gpu-shared-mtlv"].map { try Self.parseBool($0, for: "gpu-shared-mtlv") }
+         let gpuShmGiB = try kwargs["gpu-shm"].map { try Self.parseInt($0, for: "gpu-shm") }
+         // Empty string explicitly clears the kernel override; absent key leaves it unchanged.
+         let kernelPath: FilePath?
+@@ -231,7 +221,6 @@ extension MachineConfig {
+             virtualization: virtualization ?? self.virtualization,
+             kernelPath: kernelPath,
+             gpu: gpu ?? self.gpu,
+-            gpuSharedMtlv: gpuSharedMtlv ?? self.gpuSharedMtlv,
+             gpuShmGiB: gpuShmGiB ?? self.gpuShmGiB
+         )
+     }
+diff --git a/Sources/ContainerResource/Container/ContainerConfiguration.swift b/Sources/ContainerResource/Container/ContainerConfiguration.swift
+index bc9141d..743efd7 100644
+--- a/Sources/ContainerResource/Container/ContainerConfiguration.swift
++++ b/Sources/ContainerResource/Container/ContainerConfiguration.swift
+@@ -50,8 +50,6 @@ public struct ContainerConfiguration: Sendable, Codable {
+     public var virtualization: Bool = false
+     /// Attach the Metal virtio-gpu device to the container's VM (macOS 27+).
+     public var gpu: Bool = false
+-    /// Let more than one mtlv context share the device; they are not isolated from each other.
+-    public var gpuSharedMtlv: Bool = false
+     /// Size of the GPU's host-visible shared-memory region, in GiB.
+     public var gpuShmGiB: Int = 8
+     /// Enable SSH agent socket forwarding from host to container.
+@@ -96,7 +94,6 @@ public struct ContainerConfiguration: Sendable, Codable {
+         case runtimeHandler
+         case virtualization
+         case gpu
+-        case gpuSharedMtlv
+         case gpuShmGiB
+         case ssh
+         case readOnly
+@@ -137,7 +134,6 @@ public struct ContainerConfiguration: Sendable, Codable {
+         runtimeHandler = try container.decodeIfPresent(String.self, forKey: .runtimeHandler) ?? "container-runtime-linux"
+         virtualization = try container.decodeIfPresent(Bool.self, forKey: .virtualization) ?? false
+         gpu = try container.decodeIfPresent(Bool.self, forKey: .gpu) ?? false
+-        gpuSharedMtlv = try container.decodeIfPresent(Bool.self, forKey: .gpuSharedMtlv) ?? false
+         gpuShmGiB = try container.decodeIfPresent(Int.self, forKey: .gpuShmGiB) ?? 8
+         ssh = try container.decodeIfPresent(Bool.self, forKey: .ssh) ?? false
+         readOnly = try container.decodeIfPresent(Bool.self, forKey: .readOnly) ?? false
+diff --git a/Sources/ExecIPC/include/ExecIPC.h b/Sources/ExecIPC/include/ExecIPC.h
+index 03ad117..1edb4aa 100644
+--- a/Sources/ExecIPC/include/ExecIPC.h
++++ b/Sources/ExecIPC/include/ExecIPC.h
+@@ -17,13 +17,18 @@ enum {
+     // VM process -> executor
+     EXEC_MSG_BATCH = 1,       // id: batch; payload: an MTLV_OP_MSG_BATCH body (mtlcpp_wire.h)
+     EXEC_MSG_EVENTS_WAIT = 2, // id: wait; payload: u32 capacity (bytes the event records may take)
+-    EXEC_MSG_BLOB = 3,        // id: the request; payload: u32 res, u32 ok, u64 size; fd: its memory if ok
++    EXEC_MSG_BLOB = 3,        // id: the request; payload: u32 res, u32 ok, u64 size, u64 lease_id; fd: its memory if ok
+     EXEC_MSG_BLOB_GONE = 4,   // payload: u32 res (the guest freed it)
++    EXEC_MSG_MTLV_CONFIG = 5, // payload: u32 max_objects, u32 max_in_flight
++    EXEC_MSG_MTLV_QUERY = 6,  // id: query; payload: raw ring-1 mtlv query record
++    EXEC_MSG_MTLV_CB = 7,     // id: cb; payload: raw ring-0 mtlv command buffer records
+     // executor -> VM process
+-    EXEC_MSG_REPLY = 10,      // id: batch; payload: i32 err, then the reply (mtlcpp_wire.h)
++    EXEC_MSG_REPLY = 10,      // id: batch or query; payload: i32 err, then the reply bytes
+     EXEC_MSG_EVENTS = 11,     // id: wait; payload: u32 count, then the event records
+     EXEC_MSG_NEED_BLOB = 12,  // id: a request; payload: u32 res
+     EXEC_MSG_HELLO = 13,      // payload: text (the sandbox self-check), logged by the VM process
++    EXEC_MSG_MTLV_CB_DONE = 14, // id: cb; payload: u32 seq, u32 slot, i32 err, u32 dispatches, err_msg bytes
++    EXEC_MSG_BLOB_FREED = 15,   // id: lease_id; payload: u32 res (MTLBuffer deallocator ran)
+ };
+ 
+ // The largest message either side accepts. A batch is at most one control request (64 MiB, the device's
+diff --git a/Sources/MtlvExec/MtlvExec.m b/Sources/MtlvExec/MtlvExec.m
+new file mode 100644
+index 0000000..d37fd13
+--- /dev/null
++++ b/Sources/MtlvExec/MtlvExec.m
+@@ -0,0 +1,783 @@
++// Host-side Metal executor for the mtlv protocol v2 (poc/mtlv/mtlv_proto.h).
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++
++#include "MtlvExec.h"
++
++#include <stdlib.h>
++#include <string.h>
++
++// Wire constants mirroring poc/mtlv/mtlv_proto.h and host/Sources/mvgpu-host/Protocol.swift.
++enum {
++    MTLV_OP_LIBRARY_NEW   = 2,
++    MTLV_OP_LIBRARY_NAMES = 3,
++    MTLV_OP_PIPELINE_NEW  = 4,
++    MTLV_OP_EVENT_NEW     = 5,
++    MTLV_OP_EVENT_QUERY   = 6,
++    MTLV_OP_OBJECT_FREE   = 7,
++    MTLV_OP_MEMORY_INFO   = 8,
++
++    MTLV_OP_CB_BEGIN      = 16,
++    MTLV_OP_ENC_COMPUTE   = 17,
++    MTLV_OP_SET_PIPELINE  = 18,
++    MTLV_OP_SET_BUFFER    = 19,
++    MTLV_OP_SET_BYTES     = 20,
++    MTLV_OP_SET_TG_MEM    = 21,
++    MTLV_OP_DISPATCH      = 22,
++    MTLV_OP_BARRIER       = 23,
++    MTLV_OP_ENC_BLIT      = 24,
++    MTLV_OP_BLIT_COPY     = 25,
++    MTLV_OP_BLIT_FILL     = 26,
++    MTLV_OP_ENC_END       = 27,
++    MTLV_OP_EVENT_SIGNAL  = 28,
++    MTLV_OP_EVENT_WAIT    = 29,
++
++    MTLV_CONST_SHORT      = 1,
++    MTLV_CONST_INT        = 2,
++    MTLV_CONST_BOOL       = 3,
++
++    MTLV_MAX_BUFFERS      = 31,
++    MTLV_MAX_TGMEM_INDEX  = 31,
++    MTLV_MAX_CONST_INDEX  = 65536,
++};
++
++@interface MtlvCtx : NSObject {
++@public
++    id<MTLDevice>           device;
++    id<MTLCommandQueue>     cmdQueue;
++    mtlvexec_blob_fn        blob;
++    void*                   blobUser;
++    dispatch_queue_t        queue;         // serial context queue (owns all mutable state)
++    dispatch_queue_t        compileQueue;  // serial shader/pipeline compilation queue
++    NSMutableDictionary*    libraries;     // NSNumber(u32) -> id<MTLLibrary>
++    NSMutableDictionary*    pipelines;     // NSNumber(u32) -> id<MTLComputePipelineState>
++    NSMutableDictionary*    events;        // NSNumber(u32) -> id<MTLSharedEvent>
++    NSMutableDictionary*    waits;         // NSNumber(u64 sub) -> NSArray<id<MTLSharedEvent>>*
++    uint32_t                maxObjects;
++    uint32_t                maxInFlight;
++    uint32_t                inFlight;
++    uint32_t                pendingCompiles;
++    uint64_t                submissions;
++    BOOL                    alive;
++}
++@end
++
++@implementation MtlvCtx
++@end
++
++static uint32_t object_count(MtlvCtx* c) {
++    return (uint32_t)c->libraries.count + (uint32_t)c->pipelines.count
++           + (uint32_t)c->events.count + c->pendingCompiles;
++}
++
++static inline BOOL fits(uint64_t off, uint64_t len, uint64_t size) {
++    return off <= size && len <= size - off;
++}
++
++// ---- little-endian bounds-checked reader -----------------------------------------------------------
++
++typedef struct {
++    const uint8_t* p;
++    size_t         len;
++    size_t         off;
++} Reader;
++
++static inline uint32_t load_u32(const uint8_t* p) {
++    uint32_t v;
++    memcpy(&v, p, 4);
++    return v;
++}
++
++static inline uint64_t load_u64(const uint8_t* p) {
++    uint64_t v;
++    memcpy(&v, p, 8);
++    return v;
++}
++
++static BOOL r_u32(Reader* r, uint32_t* out) {
++    if (r->len - r->off < 4) return NO;
++    *out = load_u32(r->p + r->off);
++    r->off += 4;
++    return YES;
++}
++
++// Reads a u32 length, UTF-8 bytes, and 4-byte padding. Returns nil on short read.
++static NSString* r_str(Reader* r, const uint8_t** rawOut, size_t* lenOut) {
++    uint32_t n = 0;
++    if (!r_u32(r, &n)) return nil;
++    size_t pad = (4 - (n % 4)) % 4;
++    if ((size_t)n > r->len - r->off) return nil;
++    const uint8_t* bytes = r->p + r->off;
++    r->off += n;
++    if (pad > r->len - r->off) return nil;
++    r->off += pad;
++    if (rawOut) *rawOut = bytes;
++    if (lenOut) *lenOut = n;
++    NSString* s = [[NSString alloc] initWithBytes:bytes length:n encoding:NSUTF8StringEncoding];
++    if (!s) {
++        s = [[NSString alloc] initWithBytes:bytes length:n encoding:NSISOLatin1StringEncoding];
++    }
++    return s;
++}
++
++// ---- validation helpers ----------------------------------------------------------------------------
++
++static BOOL is_ident_byte(uint8_t c, BOOL first) {
++    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || (!first && c >= '0' && c <= '9');
++}
++
++int mtlvexec_macro_is_safe(const char* name, size_t name_len, const char* value, size_t value_len) {
++    if (name_len < 1 || name_len > 256 || value_len > 256) return 0;
++    for (size_t i = 0; i < name_len; i++) {
++        if (!is_ident_byte((uint8_t)name[i], i == 0)) return 0;
++    }
++    for (size_t i = 0; i < value_len; i++) {
++        uint8_t c = (uint8_t)value[i];
++        if (!(c > 0x20 && c < 0x7F && c != '"' && c != '\'' && c != '\\')) return 0;
++    }
++    return 1;
++}
++
++static NSString* guest_safe_diagnostics(NSString* text) {
++    static NSRegularExpression* headerRegex = nil;
++    static dispatch_once_t      once;
++    dispatch_once(&once, ^{
++        headerRegex = [NSRegularExpression
++            regularExpressionWithPattern:@"^(.+?):\\d+:\\d+: (fatal error|error|warning|note|remark):"
++                                 options:0
++                                   error:nil];
++    });
++    BOOL            keep = YES;
++    NSMutableArray* out = [NSMutableArray array];
++    for (NSString* line in [text componentsSeparatedByString:@"\n"]) {
++        if ([line hasPrefix:@"In file included from"]) continue;
++        NSTextCheckingResult* m = [headerRegex firstMatchInString:line options:0 range:NSMakeRange(0, line.length)];
++        if (m) {
++            NSString* file = [line substringWithRange:[m rangeAtIndex:1]];
++            keep = [file isEqualToString:@"program_source"];
++        }
++        if (keep) [out addObject:line];
++    }
++    return [out componentsJoinedByString:@"\n"];
++}
++
++char* mtlvexec_guest_safe_diagnostics(const char* text) {
++    @autoreleasepool {
++        NSString*   s = text ? [NSString stringWithUTF8String:text] : @"";
++        NSString*   filtered = guest_safe_diagnostics(s ?: @"");
++        const char* u = filtered.UTF8String ?: "";
++        return strdup(u);
++    }
++}
++
++static void fail_query(mtlvexec_query_done_fn done, void* user, NSString* msg) {
++    const char* u = msg.UTF8String ?: "error";
++    done(user, -1, (const uint8_t*)u, strlen(u) + 1);
++}
++
++// ---- lifecycle -------------------------------------------------------------------------------------
++
++void* mtlvexec_new(mtlvexec_blob_fn blob, void* user, dispatch_queue_t queue,
++                   uint32_t max_objects, uint32_t max_in_flight) {
++    @autoreleasepool {
++        MtlvCtx* c = [[MtlvCtx alloc] init];
++        c->device = MTLCreateSystemDefaultDevice();
++        c->blob = blob;
++        c->blobUser = user;
++        c->queue = queue;
++        c->compileQueue = dispatch_queue_create(
++            "mvgpu.mtlv.compile",
++            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
++        c->libraries = [NSMutableDictionary dictionary];
++        c->pipelines = [NSMutableDictionary dictionary];
++        c->events = [NSMutableDictionary dictionary];
++        c->waits = [NSMutableDictionary dictionary];
++        c->maxObjects = max_objects ? max_objects : 4096;
++        c->maxInFlight = max_in_flight ? max_in_flight : 32;
++        c->alive = YES;
++        return (void*)CFBridgingRetain(c);
++    }
++}
++
++void mtlvexec_configure(void* ctx, uint32_t max_objects, uint32_t max_in_flight) {
++    if (!ctx) return;
++    MtlvCtx* c = (__bridge MtlvCtx*)ctx;
++    if (max_objects) c->maxObjects = max_objects;
++    if (max_in_flight) c->maxInFlight = max_in_flight;
++}
++
++void mtlvexec_free(void* ctx) {
++    if (!ctx) return;
++    @autoreleasepool {
++        MtlvCtx* c = CFBridgingRelease(ctx);
++        c->alive = NO;
++        // Release whatever in-flight command buffers wait on, so they drain instead of staying on the GPU.
++        for (id<MTLSharedEvent> ev in c->events.allValues) ev.signaledValue = UINT64_MAX;
++        for (NSArray* evs in c->waits.allValues) {
++            for (id<MTLSharedEvent> ev in evs) ev.signaledValue = UINT64_MAX;
++        }
++        [c->events removeAllObjects];
++        [c->pipelines removeAllObjects];
++        [c->libraries removeAllObjects];
++    }
++}
++
++// ---- ring 1 queries --------------------------------------------------------------------------------
++
++void mtlvexec_query(void* ctx, const uint8_t* payload, size_t len,
++                    mtlvexec_query_done_fn done, void* user) {
++    @autoreleasepool {
++        MtlvCtx* c = (__bridge MtlvCtx*)ctx;
++        if (!c || !c->device) {
++            fail_query(done, user, @"no Metal device");
++            return;
++        }
++        Reader   r = {payload, len, 0};
++        uint32_t op = 0, recLen = 0, seq = 0;
++        if (!r_u32(&r, &op) || !r_u32(&r, &recLen) || !r_u32(&r, &seq)) {
++            fail_query(done, user, @"malformed query: short header");
++            return;
++        }
++        (void)recLen;
++        (void)seq;
++
++        switch (op) {
++        case MTLV_OP_LIBRARY_NEW: {
++            uint32_t libID = 0, lang = 0, nMacros = 0;
++            if (!r_u32(&r, &libID) || !r_u32(&r, &lang) || !r_u32(&r, &nMacros)) {
++                fail_query(done, user, @"malformed query: short LIBRARY_NEW");
++                return;
++            }
++            NSMutableDictionary* macros = [NSMutableDictionary dictionary];
++            for (uint32_t i = 0; i < nMacros; i++) {
++                const uint8_t *kRaw = NULL, *vRaw = NULL;
++                size_t         kLen = 0, vLen = 0;
++                NSString*      k = r_str(&r, &kRaw, &kLen);
++                NSString*      v = k ? r_str(&r, &vRaw, &vLen) : nil;
++                if (!k || !v) {
++                    fail_query(done, user, @"malformed query: short macro");
++                    return;
++                }
++                if (!mtlvexec_macro_is_safe((const char*)kRaw, kLen, (const char*)vRaw, vLen)) {
++                    fail_query(done, user,
++                               @"preprocessor macro refused (identifier names; values without spaces, quotes or control characters)");
++                    return;
++                }
++                macros[k] = v;
++            }
++            NSString* src = r_str(&r, NULL, NULL);
++            if (!src) {
++                fail_query(done, user, @"malformed query: short library source");
++                return;
++            }
++            if (object_count(c) >= c->maxObjects) {
++                fail_query(done, user, [NSString stringWithFormat:@"object limit (%u) reached", c->maxObjects]);
++                return;
++            }
++            c->pendingCompiles++;
++            id<MTLDevice> dev = c->device;
++            dispatch_async(c->compileQueue, ^{
++                @autoreleasepool {
++                    MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
++                    opts.preprocessorMacros = macros;
++                    if (lang != 0) {
++                        uint32_t maj = lang >> 16, min = lang & 0xFFFF;
++                        if (maj >= 1 && maj <= 4 && min <= 4) {
++                            opts.languageVersion = (MTLLanguageVersion)lang;
++                        }
++                    }
++                    NSError*       err = nil;
++                    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:opts error:&err];
++                    NSString*      errText = err ? err.localizedDescription : nil;
++                    dispatch_async(c->queue, ^{
++                        @autoreleasepool {
++                            c->pendingCompiles--;
++                            if (!c->alive) {
++                                fail_query(done, user, @"context closed");
++                                return;
++                            }
++                            if (lib) {
++                                c->libraries[@(libID)] = lib;
++                                done(user, 0, NULL, 0);
++                            } else {
++                                NSString* safe = guest_safe_diagnostics(errText ?: @"compile failed");
++                                fail_query(done, user,
++                                           [NSString stringWithFormat:@"library %u: %@", libID, safe]);
++                            }
++                        }
++                    });
++                }
++            });
++            return;
++        }
++
++        case MTLV_OP_LIBRARY_NAMES: {
++            uint32_t libID = 0;
++            if (!r_u32(&r, &libID)) {
++                fail_query(done, user, @"malformed query: short LIBRARY_NAMES");
++                return;
++            }
++            id<MTLLibrary> lib = c->libraries[@(libID)];
++            if (!lib) {
++                fail_query(done, user, [NSString stringWithFormat:@"no library %u", libID]);
++                return;
++            }
++            NSMutableData* d = [NSMutableData data];
++            for (NSString* n in lib.functionNames) {
++                const char* u = n.UTF8String ?: "";
++                [d appendBytes:u length:strlen(u) + 1];
++            }
++            done(user, 0, d.bytes, d.length);
++            return;
++        }
++
++        case MTLV_OP_PIPELINE_NEW: {
++            uint32_t pipeID = 0, libID = 0, nConsts = 0;
++            if (!r_u32(&r, &pipeID) || !r_u32(&r, &libID) || !r_u32(&r, &nConsts)) {
++                fail_query(done, user, @"malformed query: short PIPELINE_NEW");
++                return;
++            }
++            NSString* name = r_str(&r, NULL, NULL);
++            if (!name) {
++                fail_query(done, user, @"malformed query: short function name");
++                return;
++            }
++            if ((size_t)nConsts > (r.len - r.off) / 12) {
++                fail_query(done, user, @"malformed query: short function constants");
++                return;
++            }
++            NSData* constData = nConsts
++                ? [NSData dataWithBytes:r.p + r.off length:(size_t)nConsts * 12]
++                : nil;
++            id<MTLLibrary> lib = c->libraries[@(libID)];
++            if (!lib) {
++                fail_query(done, user, [NSString stringWithFormat:@"no library %u", libID]);
++                return;
++            }
++            if (object_count(c) >= c->maxObjects) {
++                fail_query(done, user, [NSString stringWithFormat:@"object limit (%u) reached", c->maxObjects]);
++                return;
++            }
++            c->pendingCompiles++;
++            id<MTLDevice> dev = c->device;
++            dispatch_async(c->compileQueue, ^{
++                @autoreleasepool {
++                    id<MTLComputePipelineState> ps = nil;
++                    NSString*                   errText = nil;
++                    id<MTLFunction>             fn = nil;
++                    NSError*                    err = nil;
++                    if (nConsts == 0) {
++                        fn = [lib newFunctionWithName:name];
++                        if (!fn) errText = [NSString stringWithFormat:@"no function %@", name];
++                    } else {
++                        const uint8_t*             cb = constData.bytes;
++                        MTLFunctionConstantValues* cv = [[MTLFunctionConstantValues alloc] init];
++                        BOOL                       ok = YES;
++                        for (uint32_t i = 0; i < nConsts && ok; i++) {
++                            uint32_t idx = load_u32(cb + i * 12 + 0);
++                            uint32_t type = load_u32(cb + i * 12 + 4);
++                            uint32_t val = load_u32(cb + i * 12 + 8);
++                            // Metal asserts (in release builds too) at 65,536.
++                            if (idx >= MTLV_MAX_CONST_INDEX) {
++                                errText = [NSString stringWithFormat:@"function constant index %u out of range", idx];
++                                ok = NO;
++                                break;
++                            }
++                            switch (type) {
++                            case MTLV_CONST_SHORT: {
++                                int16_t v = (int16_t)(int32_t)val;
++                                [cv setConstantValue:&v type:MTLDataTypeShort atIndex:idx];
++                                break;
++                            }
++                            case MTLV_CONST_INT: {
++                                int32_t v = (int32_t)val;
++                                [cv setConstantValue:&v type:MTLDataTypeInt atIndex:idx];
++                                break;
++                            }
++                            case MTLV_CONST_BOOL: {
++                                bool v = val != 0;
++                                [cv setConstantValue:&v type:MTLDataTypeBool atIndex:idx];
++                                break;
++                            }
++                            default:
++                                errText = [NSString stringWithFormat:@"function constant type %u unknown", type];
++                                ok = NO;
++                                break;
++                            }
++                        }
++                        if (ok) {
++                            fn = [lib newFunctionWithName:name constantValues:cv error:&err];
++                            if (!fn) errText = err ? err.localizedDescription : @"newFunction failed";
++                        }
++                    }
++                    if (fn) {
++                        ps = [dev newComputePipelineStateWithFunction:fn error:&err];
++                        if (!ps) errText = err ? err.localizedDescription : @"newComputePipelineState failed";
++                    }
++                    dispatch_async(c->queue, ^{
++                        @autoreleasepool {
++                            c->pendingCompiles--;
++                            if (!c->alive) {
++                                fail_query(done, user, @"context closed");
++                                return;
++                            }
++                            if (ps) {
++                                c->pipelines[@(pipeID)] = ps;
++                                uint32_t info[4] = {
++                                    (uint32_t)ps.maxTotalThreadsPerThreadgroup,
++                                    (uint32_t)ps.threadExecutionWidth,
++                                    (uint32_t)ps.staticThreadgroupMemoryLength,
++                                    0,
++                                };
++                                done(user, 0, (const uint8_t*)info, sizeof info);
++                            } else {
++                                NSString* safe = guest_safe_diagnostics(errText ?: @"pipeline failed");
++                                fail_query(done, user,
++                                           [NSString stringWithFormat:@"pipeline %@: %@", name, safe]);
++                            }
++                        }
++                    });
++                }
++            });
++            return;
++        }
++
++        case MTLV_OP_EVENT_NEW: {
++            uint32_t evID = 0;
++            if (!r_u32(&r, &evID)) {
++                fail_query(done, user, @"malformed query: short EVENT_NEW");
++                return;
++            }
++            if (object_count(c) >= c->maxObjects) {
++                fail_query(done, user, [NSString stringWithFormat:@"object limit (%u) reached", c->maxObjects]);
++                return;
++            }
++            id<MTLSharedEvent> ev = [c->device newSharedEvent];
++            if (!ev) {
++                fail_query(done, user, @"makeSharedEvent failed");
++                return;
++            }
++            c->events[@(evID)] = ev;
++            done(user, 0, NULL, 0);
++            return;
++        }
++
++        case MTLV_OP_EVENT_QUERY: {
++            uint32_t evID = 0;
++            if (!r_u32(&r, &evID)) {
++                fail_query(done, user, @"malformed query: short EVENT_QUERY");
++                return;
++            }
++            id<MTLSharedEvent> ev = c->events[@(evID)];
++            if (!ev) {
++                fail_query(done, user, [NSString stringWithFormat:@"no event %u", evID]);
++                return;
++            }
++            uint64_t val = ev.signaledValue;
++            done(user, 0, (const uint8_t*)&val, sizeof val);
++            return;
++        }
++
++        case MTLV_OP_OBJECT_FREE: {
++            uint32_t type = 0, objID = 0;
++            if (!r_u32(&r, &type) || !r_u32(&r, &objID)) {
++                fail_query(done, user, @"malformed query: short OBJECT_FREE");
++                return;
++            }
++            switch (type) {
++            case 1: [c->libraries removeObjectForKey:@(objID)]; break;
++            case 2: [c->pipelines removeObjectForKey:@(objID)]; break;
++            case 3: [c->events removeObjectForKey:@(objID)]; break;
++            default: break;
++            }
++            done(user, 0, NULL, 0);
++            return;
++        }
++
++        case MTLV_OP_MEMORY_INFO: {
++            uint64_t info[2] = {
++                (uint64_t)c->device.currentAllocatedSize,
++                (uint64_t)c->device.recommendedMaxWorkingSetSize,
++            };
++            done(user, 0, (const uint8_t*)info, sizeof info);
++            return;
++        }
++
++        default:
++            fail_query(done, user, [NSString stringWithFormat:@"unknown query op %u", op]);
++            return;
++        }
++    }
++}
++
++// ---- ring 0 command buffers ------------------------------------------------------------------------
++
++static void cb_header(const uint8_t* p, size_t len, uint32_t* seq, uint32_t* slot) {
++    *seq = 0;
++    *slot = 0;
++    if (len >= 16 && load_u32(p) == MTLV_OP_CB_BEGIN) {
++        *seq = load_u32(p + 8);
++        *slot = load_u32(p + 12);
++    }
++}
++
++void mtlvexec_submit_cb(void* ctx, const uint8_t* payload, size_t len,
++                        mtlvexec_cb_done_fn done, void* user) {
++    @autoreleasepool {
++        MtlvCtx* c = (__bridge MtlvCtx*)ctx;
++        uint32_t seq = 0, slot = 0;
++        cb_header(payload, len, &seq, &slot);
++        if (!c || !c->device) {
++            done(user, seq, slot, -1, "no Metal device", 0);
++            return;
++        }
++        if (c->inFlight >= c->maxInFlight) {
++            char msg[96];
++            snprintf(msg, sizeof msg, "too many outstanding command buffers (%u)", c->maxInFlight);
++            done(user, seq, slot, -1, msg, 0);
++            return;
++        }
++        if (!c->cmdQueue) {
++            // Room for the cap plus a few so commandBuffer never blocks on a full queue.
++            c->cmdQueue = [c->device newCommandQueueWithMaxCommandBufferCount:c->maxInFlight + 8];
++            if (!c->cmdQueue) {
++                done(user, seq, slot, -1, "makeCommandQueue failed", 0);
++                return;
++            }
++        }
++        id<MTLCommandBuffer> cb = [c->cmdQueue commandBuffer];
++        if (!cb) {
++            done(user, seq, slot, -1, "makeCommandBuffer failed", 0);
++            return;
++        }
++
++        __block id<MTLComputeCommandEncoder> compute = nil;
++        __block id<MTLBlitCommandEncoder>    blit = nil;
++        id<MTLComputePipelineState>          pipe = nil;
++        NSMutableArray*                      waited = [NSMutableArray array];
++        uint32_t                             dispatches = 0;
++        NSString*                            failure = nil;
++        seq = 0;
++        slot = 0;
++
++        void (^endEncoders)(void) = ^{
++            if (compute) { [compute endEncoding]; compute = nil; }
++            if (blit) { [blit endEncoding]; blit = nil; }
++        };
++
++        size_t off = 0;
++        while (!failure && off + 8 <= len) {
++            uint32_t op = load_u32(payload + off);
++            uint32_t recLen = load_u32(payload + off + 4);
++            if (recLen < 8 || (recLen % 4) != 0 || (size_t)recLen > len - off) {
++                failure = [NSString stringWithFormat:@"bad record len %u op %u", recLen, op];
++                break;
++            }
++            const uint8_t* b = payload + off + 8;
++            size_t         body = recLen - 8;
++
++            switch (op) {
++            case MTLV_OP_CB_BEGIN:
++                if (body < 8) { failure = @"short op 16"; break; }
++                seq = load_u32(b);
++                slot = load_u32(b + 4);
++                break;
++
++            case MTLV_OP_ENC_COMPUTE:
++                if (body < 4) { failure = @"short op 17"; break; }
++                endEncoders();
++                compute = [cb computeCommandEncoderWithDispatchType:
++                                  load_u32(b) != 0 ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial];
++                break;
++
++            case MTLV_OP_SET_PIPELINE: {
++                if (body < 4) { failure = @"short op 18"; break; }
++                if (!compute) { failure = @"no compute encoder"; break; }
++                uint32_t                    pid = load_u32(b);
++                id<MTLComputePipelineState> p = c->pipelines[@(pid)];
++                if (!p) { failure = [NSString stringWithFormat:@"no pipeline %u", pid]; break; }
++                [compute setComputePipelineState:p];
++                pipe = p;
++                break;
++            }
++
++            case MTLV_OP_SET_BUFFER: {
++                if (body < 16) { failure = @"short op 19"; break; }
++                if (!compute) { failure = @"no compute encoder"; break; }
++                uint32_t index = load_u32(b);
++                if (index >= MTLV_MAX_BUFFERS) {
++                    failure = [NSString stringWithFormat:@"buffer index %u", index];
++                    break;
++                }
++                uint32_t res = load_u32(b + 4);
++                uint64_t boff = load_u64(b + 8);
++                if (res == 0) {
++                    [compute setBuffer:nil offset:0 atIndex:index];
++                } else {
++                    id<MTLBuffer> buf = (__bridge id<MTLBuffer>)c->blob(c->blobUser, res);
++                    if (!buf) {
++                        failure = [NSString stringWithFormat:@"resource %u is not this context's", res];
++                        break;
++                    }
++                    if (boff > (uint64_t)buf.length) {
++                        failure = [NSString stringWithFormat:@"offset %llu > %lu", boff, (unsigned long)buf.length];
++                        break;
++                    }
++                    [compute setBuffer:buf offset:(NSUInteger)boff atIndex:index];
++                }
++                break;
++            }
++
++            case MTLV_OP_SET_BYTES: {
++                if (body < 8) { failure = @"short op 20"; break; }
++                if (!compute) { failure = @"no compute encoder"; break; }
++                uint32_t index = load_u32(b);
++                uint32_t l = load_u32(b + 4);
++                if (index >= MTLV_MAX_BUFFERS || l > 4096 || (size_t)l > body - 8) {
++                    failure = [NSString stringWithFormat:@"setBytes %u", l];
++                    break;
++                }
++                [compute setBytes:b + 8 length:l atIndex:index];
++                break;
++            }
++
++            case MTLV_OP_SET_TG_MEM: {
++                if (body < 8) { failure = @"short op 21"; break; }
++                if (!compute) { failure = @"no compute encoder"; break; }
++                uint32_t index = load_u32(b);
++                uint32_t l = load_u32(b + 4);
++                if (index >= MTLV_MAX_TGMEM_INDEX || (l % 16) != 0 || l > c->device.maxThreadgroupMemoryLength) {
++                    failure = [NSString stringWithFormat:@"tg mem index %u length %u", index, l];
++                    break;
++                }
++                [compute setThreadgroupMemoryLength:l atIndex:index];
++                break;
++            }
++
++            case MTLV_OP_DISPATCH: {
++                if (body < 24) { failure = @"short op 22"; break; }
++                if (!compute || !pipe) { failure = @"dispatch without pipeline"; break; }
++                uint32_t tgw = load_u32(b), tgh = load_u32(b + 4), tgd = load_u32(b + 8);
++                uint32_t tpw = load_u32(b + 12), tph = load_u32(b + 16), tpd = load_u32(b + 20);
++                uint64_t maxT = (uint64_t)pipe.maxTotalThreadsPerThreadgroup;
++                if (tpw < 1 || tph < 1 || tpd < 1 || tpw > maxT || tph > maxT || tpd > maxT
++                    || (uint64_t)tph > maxT / (uint64_t)tpw
++                    || (uint64_t)tpd > maxT / ((uint64_t)tpw * (uint64_t)tph)) {
++                    failure = [NSString stringWithFormat:@"threadgroup %ux%ux%u > %llu", tpw, tph, tpd, maxT];
++                    break;
++                }
++                if (tgw > 0 && tgh > 0 && tgd > 0) {
++                    [compute dispatchThreadgroups:MTLSizeMake(tgw, tgh, tgd)
++                            threadsPerThreadgroup:MTLSizeMake(tpw, tph, tpd)];
++                }
++                dispatches++;
++                break;
++            }
++
++            case MTLV_OP_BARRIER:
++                if (compute) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers];
++                break;
++
++            case MTLV_OP_ENC_BLIT:
++                endEncoders();
++                blit = [cb blitCommandEncoder];
++                break;
++
++            case MTLV_OP_BLIT_COPY: {
++                if (body < 32) { failure = @"short op 25"; break; }
++                if (!blit) { failure = @"no blit encoder"; break; }
++                uint32_t      src = load_u32(b), dst = load_u32(b + 4);
++                uint64_t      so = load_u64(b + 8), dO = load_u64(b + 16), sz = load_u64(b + 24);
++                id<MTLBuffer> rs = (__bridge id<MTLBuffer>)c->blob(c->blobUser, src);
++                id<MTLBuffer> rd = (__bridge id<MTLBuffer>)c->blob(c->blobUser, dst);
++                if (!rs || !rd) {
++                    failure = [NSString stringWithFormat:@"blit copy: resource %u or %u is not this context's", src, dst];
++                    break;
++                }
++                if (!fits(so, sz, (uint64_t)rs.length) || !fits(dO, sz, (uint64_t)rd.length)) {
++                    failure = @"blit copy out of range";
++                    break;
++                }
++                if (sz > 0) {
++                    [blit copyFromBuffer:rs sourceOffset:(NSUInteger)so
++                                toBuffer:rd destinationOffset:(NSUInteger)dO
++                                    size:(NSUInteger)sz];
++                }
++                break;
++            }
++
++            case MTLV_OP_BLIT_FILL: {
++                if (body < 24) { failure = @"short op 26"; break; }
++                if (!blit) { failure = @"no blit encoder"; break; }
++                uint32_t      res = load_u32(b);
++                uint8_t       val = (uint8_t)load_u32(b + 4);
++                uint64_t      fo = load_u64(b + 8), fl = load_u64(b + 16);
++                id<MTLBuffer> rr = (__bridge id<MTLBuffer>)c->blob(c->blobUser, res);
++                if (!rr) {
++                    failure = [NSString stringWithFormat:@"blit fill: resource %u is not this context's", res];
++                    break;
++                }
++                if (!fits(fo, fl, (uint64_t)rr.length)) {
++                    failure = @"fill out of range";
++                    break;
++                }
++                if (fl > 0) {
++                    [blit fillBuffer:rr range:NSMakeRange((NSUInteger)fo, (NSUInteger)fl) value:val];
++                }
++                break;
++            }
++
++            case MTLV_OP_ENC_END:
++                endEncoders();
++                break;
++
++            case MTLV_OP_EVENT_SIGNAL:
++            case MTLV_OP_EVENT_WAIT: {
++                if (body < 16) { failure = [NSString stringWithFormat:@"short op %u", op]; break; }
++                uint32_t           evID = load_u32(b);
++                uint64_t           val = load_u64(b + 8);
++                id<MTLSharedEvent> ev = c->events[@(evID)];
++                if (!ev) { failure = [NSString stringWithFormat:@"no event %u", evID]; break; }
++                endEncoders();
++                if (op == MTLV_OP_EVENT_SIGNAL) {
++                    [cb encodeSignalEvent:ev value:val];
++                } else {
++                    [cb encodeWaitForEvent:ev value:val];
++                    [waited addObject:ev];
++                }
++                break;
++            }
++
++            default:
++                failure = [NSString stringWithFormat:@"unknown op %u", op];
++                break;
++            }
++            off += recLen;
++        }
++        endEncoders();
++
++        if (failure) {
++            done(user, seq, slot, -1, failure.UTF8String, dispatches);
++            return;
++        }
++
++        c->inFlight++;
++        uint64_t sub = ++c->submissions;
++        if (waited.count > 0) c->waits[@(sub)] = waited;
++        uint32_t cbSeq = seq, cbSlot = slot, cbDispatches = dispatches;
++        [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
++            @autoreleasepool {
++                NSError*  e = completed.error;
++                NSString* errStr = e ? e.localizedDescription : nil;
++                dispatch_async(c->queue, ^{
++                    @autoreleasepool {
++                        c->inFlight--;
++                        [c->waits removeObjectForKey:@(sub)];
++                        done(user, cbSeq, cbSlot, errStr ? -1 : 0, errStr ? errStr.UTF8String : NULL, cbDispatches);
++                    }
++                });
++            }
++        }];
++        [cb commit];
++    }
++}
+diff --git a/Sources/MtlvExec/include/MtlvExec.h b/Sources/MtlvExec/include/MtlvExec.h
+new file mode 100644
+index 0000000..5fc4acd
+--- /dev/null
++++ b/Sources/MtlvExec/include/MtlvExec.h
+@@ -0,0 +1,56 @@
++// Objective-C executor for the mtlv guest path (poc/mtlv/mtlv_proto.h). Runs inside each
++// context's sandboxed mvgpu-exec process (or in-process under MVGPU_EXEC=inprocess).
++#pragma once
++#include <dispatch/dispatch.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// Returns the MTLBuffer over a guest blob resource (unretained), or NULL if the context does not
++// own it. Called on the context's serial queue.
++typedef void* (*mtlvexec_blob_fn)(void* user, uint32_t res);
++
++// Ring-1 query reply callback. `err` is 0 on success or nonzero with a NUL-terminated error message.
++// Runs on the context's serial queue.
++typedef void (*mtlvexec_query_done_fn)(void* user, int32_t err, const uint8_t* reply, size_t len);
++
++// Ring-0 command buffer completion callback. `seq` and `slot` come from CB_BEGIN; `err` is 0 or -1;
++// `err_msg` is NULL on success or a NUL-terminated string on failure. Runs on the context's serial
++// queue.
++typedef void (*mtlvexec_cb_done_fn)(void* user, uint32_t seq, uint32_t slot, int32_t err,
++                                    const char* err_msg, uint32_t dispatches);
++
++// Creates an mtlv executor on `queue` (serial). `max_objects` caps libraries + pipelines + events +
++// pending compiles; `max_in_flight` caps outstanding command buffers.
++void* mtlvexec_new(mtlvexec_blob_fn blob, void* user, dispatch_queue_t queue,
++                   uint32_t max_objects, uint32_t max_in_flight);
++
++// Updates per-context limits before work runs. Call on `queue`.
++void mtlvexec_configure(void* ctx, uint32_t max_objects, uint32_t max_in_flight);
++
++// Signals every event any in-flight command buffer waits on and marks the context dead (frees once
++// pending async work finishes). Call on `queue`.
++void mtlvexec_free(void* ctx);
++
++// Handles one ring-1 query record (LIBRARY_NEW, LIBRARY_NAMES, PIPELINE_NEW, EVENT_NEW,
++// EVENT_QUERY, OBJECT_FREE, MEMORY_INFO). Call on `queue`.
++void mtlvexec_query(void* ctx, const uint8_t* payload, size_t len,
++                    mtlvexec_query_done_fn done, void* user);
++
++// Encodes and commits one ring-0 command buffer. Call on `queue`.
++void mtlvexec_submit_cb(void* ctx, const uint8_t* payload, size_t len,
++                        mtlvexec_cb_done_fn done, void* user);
++
++// Filters Metal compiler diagnostics to keep only blocks about the guest's own source
++// (program_source), dropping #included host files. Caller must free() the returned string.
++char* mtlvexec_guest_safe_diagnostics(const char* text);
++
++// Checks whether a preprocessor macro name/value is safe to pass to MTLCompileOptions.
++int mtlvexec_macro_is_safe(const char* name, size_t name_len, const char* value, size_t value_len);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/Sources/Services/ContainerAPIService/Client/Flags.swift b/Sources/Services/ContainerAPIService/Client/Flags.swift
+index 8ac2565..a928a4f 100644
+--- a/Sources/Services/ContainerAPIService/Client/Flags.swift
++++ b/Sources/Services/ContainerAPIService/Client/Flags.swift
+@@ -385,9 +385,6 @@ public struct Flags {
+         )
+         public var gpus: String?
+ 
+-        @Flag(name: .long, help: "Let more than one process in the VM use the GPU's mtlv path (llama.cpp) at once. They share one GPU address space and are not isolated from each other. Requires --gpus")
+-        public var gpuAllowSharedMtlv = false
+-
+         @Option(name: [.customLong("volume"), .short], help: "Bind mount a volume into the container")
+         public var volumes: [String] = []
+ 
+@@ -395,9 +392,6 @@ public struct Flags {
+             if let gpus, gpus != "all", gpus != "1" {
+                 throw ValidationError("`--gpus` accepts `all` or `1`; this host has one GPU")
+             }
+-            if gpuAllowSharedMtlv && gpus == nil {
+-                throw ValidationError("`--gpu-allow-shared-mtlv` needs `--gpus`")
+-            }
+             if dnsDisabled {
+                 let hasDNSConfig =
+                     !dns.nameservers.isEmpty
+diff --git a/Sources/Services/ContainerAPIService/Client/Utility.swift b/Sources/Services/ContainerAPIService/Client/Utility.swift
+index 57aa263..0d32f07 100644
+--- a/Sources/Services/ContainerAPIService/Client/Utility.swift
++++ b/Sources/Services/ContainerAPIService/Client/Utility.swift
+@@ -202,7 +202,6 @@ public struct Utility {
+ 
+         config.virtualization = management.virtualization
+         config.gpu = management.gpus != nil
+-        config.gpuSharedMtlv = management.gpuAllowSharedMtlv
+ 
+         // Parse network specifications with properties
+         let parsedNetworks = try management.networks.map { try Parser.network($0) }
+diff --git a/Sources/Services/MachineAPIService/Server/MachinesService.swift b/Sources/Services/MachineAPIService/Server/MachinesService.swift
+index d4d4ef1..c390102 100644
+--- a/Sources/Services/MachineAPIService/Server/MachinesService.swift
++++ b/Sources/Services/MachineAPIService/Server/MachinesService.swift
+@@ -366,7 +366,6 @@ public actor MachinesService {
+             )
+ 
+             config.gpu = bootConfig.gpu
+-            config.gpuSharedMtlv = bootConfig.gpuSharedMtlv
+             config.gpuShmGiB = bootConfig.gpuShmGiB
+             config.resources.cpus = bootConfig.cpus
+             config.resources.cpuOverhead = 0
+diff --git a/Sources/Services/RuntimeLinux/Server/RuntimeService.swift b/Sources/Services/RuntimeLinux/Server/RuntimeService.swift
+index 3e91734..9e15767 100644
+--- a/Sources/Services/RuntimeLinux/Server/RuntimeService.swift
++++ b/Sources/Services/RuntimeLinux/Server/RuntimeService.swift
+@@ -203,7 +203,6 @@ public actor RuntimeService {
+                 vmm = MetalGPUVirtualMachineManager(
+                     base: baseVMM,
+                     sharedMemoryBytes: UInt64(config.gpuShmGiB) << 30,
+-                    allowSharedMtlv: config.gpuSharedMtlv,
+                     logger: self.log)
+             } else {
+                 vmm = baseVMM
+diff --git a/Sources/mvgpu-exec/main.m b/Sources/mvgpu-exec/main.m
+index 8b00967..2b9519b 100644
+--- a/Sources/mvgpu-exec/main.m
++++ b/Sources/mvgpu-exec/main.m
+@@ -33,6 +33,7 @@
+ 
+ #include "ExecIPC.h"
+ #include "MsgExec.h"
++#include "MtlvExec.h"
+ 
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+@@ -116,27 +117,37 @@ static void send_msg(uint32_t type, uint64_t id, const void* p, size_t n, int fd
+ 
+ static void blob_answer(uint64_t req, const uint8_t* p, size_t n, int fd) {
+     uint32_t res = 0, ok = 0;
+-    uint64_t size = 0;
++    uint64_t size = 0, lease_id = 0;
+     if (n >= 16) {
+         memcpy(&res, p, 4);
+         memcpy(&ok, p + 4, 4);
+         memcpy(&size, p + 8, 8);
+     }
++    if (n >= 24) memcpy(&lease_id, p + 16, 8);
+     id<MTLBuffer> buf = nil;
+     if (ok && fd >= 0 && size) {
+         void* m = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+         if (m != MAP_FAILED) {
++            uint64_t lid = lease_id;
++            uint32_t r = res;
+             buf = [gDevice newBufferWithBytesNoCopy:m length:size options:MTLResourceStorageModeShared
+                                         deallocator:^(void* ptr, NSUInteger len) {
+                                             munmap(ptr, len);
+                                             close(fd);
++                                            if (lid) send_msg(EXEC_MSG_BLOB_FREED, lid, &r, 4, -1);
+                                         }];
+-            if (!buf) munmap(m, size), close(fd);
++            if (!buf) {
++                munmap(m, size);
++                close(fd);
++                if (lease_id) send_msg(EXEC_MSG_BLOB_FREED, lease_id, &res, 4, -1);
++            }
+         } else {
+             close(fd);
++            if (lease_id) send_msg(EXEC_MSG_BLOB_FREED, lease_id, &res, 4, -1);
+         }
+-    } else if (fd >= 0) {
+-        close(fd);
++    } else {
++        if (fd >= 0) close(fd);
++        if (ok && lease_id) send_msg(EXEC_MSG_BLOB_FREED, lease_id, &res, 4, -1);
+     }
+     pthread_mutex_lock(&gBlobLock);
+     if (buf) gBlobs[@(res)] = buf;
+@@ -157,8 +168,14 @@ static void blob_gone(const uint8_t* p, size_t n) {
+ // ---- batches and events -------------------------------------------------------------------------------
+ 
+ static void*            gCtx;
++static void*            gMtlvCtx;
+ static dispatch_queue_t gQueue;
+ 
++static void* ensure_mtlv(void) {
++    if (!gMtlvCtx) gMtlvCtx = mtlvexec_new(blob_lookup, NULL, gQueue, 4096, 32);
++    return gMtlvCtx;
++}
++
+ static void batch_done(void* user, int32_t err, const uint8_t* reply, size_t len) {
+     uint8_t* p = malloc(4 + len);
+     memcpy(p, &err, 4);
+@@ -167,6 +184,19 @@ static void batch_done(void* user, int32_t err, const uint8_t* reply, size_t len
+     free(p);
+ }
+ 
++static void mtlv_cb_done(void* user, uint32_t seq, uint32_t slot, int32_t err,
++                         const char* err_msg, uint32_t dispatches) {
++    size_t   mlen = err_msg ? strlen(err_msg) : 0;
++    uint8_t* p = malloc(16 + mlen);
++    memcpy(p + 0, &seq, 4);
++    memcpy(p + 4, &slot, 4);
++    memcpy(p + 8, &err, 4);
++    memcpy(p + 12, &dispatches, 4);
++    if (mlen) memcpy(p + 16, err_msg, mlen);
++    send_msg(EXEC_MSG_MTLV_CB_DONE, (uint64_t)(uintptr_t)user, p, 16 + mlen, -1);
++    free(p);
++}
++
+ typedef struct {
+     uint64_t id;
+     uint32_t cap;
+@@ -315,6 +345,29 @@ int main(int argc, char** argv) {
+         case EXEC_MSG_BLOB_GONE:
+             blob_gone(p, n);
+             break;
++        case EXEC_MSG_MTLV_CONFIG: {
++            uint32_t max_obj = 0, max_if = 0;
++            if (n >= 8) {
++                memcpy(&max_obj, p, 4);
++                memcpy(&max_if, (const uint8_t*)p + 4, 4);
++            }
++            dispatch_async(gQueue, ^{
++                mtlvexec_configure(ensure_mtlv(), max_obj, max_if);
++            });
++            break;
++        }
++        case EXEC_MSG_MTLV_QUERY:
++            dispatch_async(gQueue, ^{
++                mtlvexec_query(ensure_mtlv(), p, n, batch_done, (void*)(uintptr_t)id);
++                free(p);
++            });
++            continue;
++        case EXEC_MSG_MTLV_CB:
++            dispatch_async(gQueue, ^{
++                mtlvexec_submit_cb(ensure_mtlv(), p, n, mtlv_cb_done, (void*)(uintptr_t)id);
++                free(p);
++            });
++            continue;
+         default:
+             break;
+         }
+-- 
+2.54.0 (Apple Git-157)
+
