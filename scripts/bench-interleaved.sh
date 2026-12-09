@@ -2,12 +2,13 @@
 # Native vs VM llama-bench, three interleaved rounds per model, after a warm-up of each.
 # Run from the repo root on the host with the VM up (scripts/run.sh --shm-gb 8 ...). Models in poc/models.
 set -uo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit
 OUT=${OUT:-vm/bench}
 mkdir -p "$OUT"
 MODELS=${MODELS:-"Qwen3-8B-Q4_K_M google_gemma-3-12b-it-Q5_K_M"}
 ROUNDS=${ROUNDS:-3}
 NATIVE=poc/llama.cpp-native/build/bin/llama-bench
+# shellcheck disable=SC2088
 GUEST='~/llama-build/bin/llama-bench'
 
 { date; sysctl -n vm.loadavg; memory_pressure | tail -1; } > "$OUT/conditions-start.txt"

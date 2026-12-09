@@ -8,6 +8,7 @@ mk() { "$C" machine run -n "$NODE" -- sudo /snap/bin/microk8s kubectl "$@"; }
 NODE_IP=$(mk get node "$NODE" -o json | jq -r '[.status.addresses[] | select(.type=="InternalIP")][0].address')
 # Lifecycle: 10 short --gpus containers back to back (leaks?), delete the 27B pod, restart the node machine.
 set -u
+# shellcheck disable=SC2034
 S=$1
 mk() { "$C" machine run -n "$NODE" -- sudo /snap/bin/microk8s kubectl "$@"; }
 memfree() { vm_stat | awk '/Pages free|Pages inactive|Pages speculative/{s+=$NF} END{printf "%.1f", s*16384/1073741824}'; }

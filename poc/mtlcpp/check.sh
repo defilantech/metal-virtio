@@ -19,7 +19,9 @@ main() {
     for t in $tests; do
         clang++ -std=c++17 -O2 -Ipoc/mtlcpp/metal-cpp "poc/mtlcpp/tests/$t.cpp" -framework Metal -framework Foundation \
             -o "$out/$t-native" || return 1
-        "$out/$t-native" $( [ "$t" = metallib ] && echo "$lib") > "$out/$t-native.txt" 2>&1
+        local extra=()
+        [ "$t" = metallib ] && extra=("$lib")
+        "$out/$t-native" "${extra[@]}" > "$out/$t-native.txt" 2>&1
     done
     scripts/ssh.sh "cd /mnt/spike/poc/mtlcpp && make -s OUT=$G clean && make -s OUT=$G all 2>&1 | grep -E 'error|warning' | sort -u | head" > "$out/build.txt" 2>&1
     [ -s "$out/build.txt" ] && { echo "build: $(head -3 "$out/build.txt")"; fail=1; }
