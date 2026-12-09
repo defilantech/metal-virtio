@@ -1,0 +1,5 @@
+# GitHub Actions GA macOS 27 / Xcode 27 runner label (actions/runner-images#15397),
+# not yet in actionlint 1.7.12's built-in label table.
+self-hosted-runner:
+  labels:
+    - xcode-27
