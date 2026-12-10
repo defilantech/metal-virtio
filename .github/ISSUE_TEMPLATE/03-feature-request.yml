@@ -1,0 +1,28 @@
+name: Feature request
+description: Propose a new capability, upstream integration seam, or improvement.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For open-ended design questions or early ideas, please start in [Discussions](https://github.com/defilantech/metal-virtio/discussions) first.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to run or build, and what blocks it today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed approach
+      description: How you think this should work, including any guest, host, or security implications.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Optional. Other ways you looked at solving this.

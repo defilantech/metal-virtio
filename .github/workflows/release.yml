@@ -3,17 +3,23 @@
 #     ghcr.io/<owner>/llmkube-llama-mtlv:<llama.cpp commit, 7 chars>
 #   - the guest kernels (apple/containerization 0.54.0's config-arm64 + kernel/*.fragment, no source
 #     patches), attached to the release with SHA256SUMS
-# Runs by hand, for an existing (draft) release, before it is published (publishing creates the tag;
-# a tag-triggered rebuild would replace assets people may already have):
+# Called automatically by release-please.yml when a release is cut, or by hand:
 #   gh workflow run release.yml -f tag=v0.1.0
 name: release
 
 on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag to attach the kernels to
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       tag:
         description: Release to attach the kernels to (it may be a draft)
         required: true
+        type: string
 
 permissions:
   contents: read
