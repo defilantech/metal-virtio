@@ -52,7 +52,7 @@ in [SECURITY.md](SECURITY.md).
 - **Apple Silicon Mac on macOS 27+** with Swift / Xcode 27 toolchain (for
   building `host/` and running VMs or patched `apple/container`)
 - **`shellcheck`** (if editing `.sh` scripts)
-- **Xcode Metal Toolchain** (`xcodebuild -downloadComponent MetalToolchain`) —
+- **Xcode Metal Toolchain** (`xcodebuild -downloadComponent MetalToolchain`):
   needed only for `poc/mtlcpp/` and `poc/mlx/`, not for `host/` or `llama.cpp`
 
 ### Building and Checking Locally
@@ -79,7 +79,7 @@ scripts/check-vendored.sh /tmp/container-check
 (`VirtioGPU.swift`, `MetalExecutor.swift`, `ExecutorProcess.swift`,
 `Protocol.swift`, `Limits.swift`, `ExecIPC`, `MsgExec`, `MtlvExec`, and
 `mvgpu-exec`). Whenever you modify any of those files in `host/`, add or update
-a patch in `container/` and verify parity with `scripts/check-vendored.sh` — CI
+a patch in `container/` and verify parity with `scripts/check-vendored.sh`. CI
 enforces this on every pull request.
 
 ### Security Bar for Device and Executor Changes
@@ -116,11 +116,11 @@ automated changelogs and releases via `release-please`:
 ```
 
 Common types:
-- `feat:` — new user-facing capability (bumps minor version pre-1.0)
-- `fix:` — bug fix (bumps patch version)
-- `perf:` — performance improvement
-- `docs:` — documentation changes
-- `ci:`, `chore:`, `test:`, `refactor:`, `build:` — maintenance (hidden from changelog)
+- `feat:` new user-facing capability (bumps minor version pre-1.0)
+- `fix:` bug fix (bumps patch version)
+- `perf:` performance improvement
+- `docs:` documentation changes
+- `ci:`, `chore:`, `test:`, `refactor:`, `build:` maintenance (hidden from changelog)
 
 ### Developer Certificate of Origin (DCO)
 
@@ -169,7 +169,7 @@ generated or substantially assisted by an AI tool:
 - Tests must exercise real behavior and fail if the fix is reverted.
 - Keep the diff tightly scoped to the issue: no unrelated edits or unverified
   claims.
-- For hardware numbers or benchmarks, never fabricate measurements — report
+- For hardware numbers or benchmarks, never fabricate measurements; report
   only what you actually ran, with your Mac model and OS build.
 
 **Unsolicited and drive-by PRs.**
@@ -183,11 +183,11 @@ generated or substantially assisted by an AI tool:
 
 Every pull request targeting `main` runs the following required checks:
 
-- **`Developer Certificate of Origin`** (`dco.yml`) — every commit has a valid `Signed-off-by`
-- **`lint`** (`ci.yml`) — `actionlint` on `.github/workflows/*.yml` and `shellcheck -S warning` on `.sh` scripts
-- **`container-patches`** (`ci.yml`) — clean `git am` of `container/*.patch` onto `apple/container 1.7.1` + `scripts/check-vendored.sh`
-- **`llama-guest`** (`ci.yml`) — applies `poc/llama.cpp-mtlv.patch` and builds `llama-server` on `linux/arm64`
-- **`host-swift`** (`ci.yml`) — builds `host/` on macOS 27 (`xcode-27`)
+- **`Developer Certificate of Origin`** (`dco.yml`): every commit has a valid `Signed-off-by`
+- **`lint`** (`ci.yml`): `actionlint` on `.github/workflows/*.yml` and `shellcheck -S warning` on `.sh` scripts
+- **`container-patches`** (`ci.yml`): clean `git am` of `container/*.patch` onto `apple/container 1.7.1` + `scripts/check-vendored.sh`
+- **`llama-guest`** (`ci.yml`): applies `poc/llama.cpp-mtlv.patch` and builds `llama-server` on `linux/arm64`
+- **`host-swift`** (`ci.yml`): builds `host/` on macOS 27 (`xcode-27`)
 
 PRs are reviewed by a maintainer ([MAINTAINERS.md](MAINTAINERS.md)) and
 squash-merged into `main` using the PR title as the commit subject (so keep the
