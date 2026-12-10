@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build, ad-hoc sign (Virtualization entitlement), and boot the spike VM in the foreground.
-# Extra args go to `mvgpu-host run` (e.g. --shm-gb 64 --mem-gb 12).
+# Extra args go to `mvgpu-host run` (e.g. --shm-gb 8 --mem-gb 16 --cpus 8).
 #
 # The guest sees the repo read-only at /mnt/spike and vm/work read-write at /mnt/work (its build output
 # and logs; the host only reads them). The host tool and its executor are built outside the repo, so

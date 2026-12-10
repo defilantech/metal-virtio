@@ -13,7 +13,7 @@ struct RunOptions {
     var mac = "52:54:00:4d:56:47"
     var cpus = 6
     var memGB: UInt64 = 12
-    var shmGB: UInt64 = 32
+    var shmGB: UInt64 = 8
     var validateOnly = false
     var noGPU = false
     var maxContexts: Int?
@@ -87,7 +87,14 @@ func makeVMConfiguration(_ o: RunOptions, gpu: MetalVirtioGPU) throws -> VZVirtu
         return fs
     }
 
-    if !o.noGPU { c.customVirtioDevices = [gpu.makeConfiguration()] }
+    if !o.noGPU {
+        try MetalVirtioGPU.validateSharedMemory(
+            shmBytes: gpu.shmSize,
+            memoryBytes: c.memorySize,
+            efiBoot: c.bootLoader is VZEFIBootLoader
+        )
+        c.customVirtioDevices = [gpu.makeConfiguration()]
+    }
     log("vm: custom virtio max shm regions = \(VZCustomVirtioDeviceConfiguration.maximumAllowedSharedMemoryRegionCount), "
         + "max memory = \(VZVirtualMachineConfiguration.maximumAllowedMemorySize >> 30) GiB")
     try c.validate()
@@ -114,6 +121,21 @@ var keepAlive: [AnyObject] = []
 var signalSources: [DispatchSourceSignal] = []
 
 func runVM(_ o: RunOptions) throws {
+    if !o.noGPU {
+        let (shmBytes, shmOverflow) = o.shmGB.multipliedReportingOverflow(by: 1 << 30)
+        if shmOverflow {
+            throw ProtocolError(
+                "shared-memory region of \(o.shmGB) GiB cannot map under EFI boot "
+                + "(any size over 8 GiB stops the VM right after start); "
+                + "working sizes are 1, 2, 4 or 8 GiB (or 0 to disable)"
+            )
+        }
+        let (memBytes, memOverflow) = o.memGB.multipliedReportingOverflow(by: 1 << 30)
+        if memOverflow {
+            throw ProtocolError("guest memory size of \(o.memGB) GiB overflows 64-bit byte count")
+        }
+        try MetalVirtioGPU.validateSharedMemory(shmBytes: shmBytes, memoryBytes: memBytes, efiBoot: true)
+    }
     guard let metal = MTLCreateSystemDefaultDevice() else { fatalError("no Metal device") }
     var limits = Limits.defaults(for: metal)
     if let n = o.maxContexts { limits.maxContexts = n }

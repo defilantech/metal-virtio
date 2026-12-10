@@ -1,7 +1,7 @@
 # apple/container with `--gpus`
 
 The metal-virtio device running inside apple/container instead of the standalone VZ host in
-`host/`. Five patches against apple/container **1.7.1** (`a15b4609`, which pins containerization
+`host/`. Six patches against apple/container **1.7.1** (`a15b4609`, which pins containerization
 **0.54.0**). Prototype.
 
 ## What the patches do
@@ -64,6 +64,14 @@ The metal-virtio device running inside apple/container instead of the standalone
   an executor stay counted until freed or the executor exits.
 - Removes the single-tenant `mtlv` limit and `--gpu-allow-shared-mtlv` / `gpu-shared-mtlv`: multiple
   `mtlv` contexts now run concurrently in separate GPU address spaces.
+
+`0006` validates the shared-memory region across every path before boot:
+
+- Adds `--gpu-shm <GiB>` to `container run/create` and `container machine create` (default 8),
+  refusing sizes that can't map before fetching the image.
+- Syncs `VirtioGPU.swift` with `host/` (`MetalVirtioGPU.validateSharedMemory`), validates in
+  `MetalGPUExtension.configureVZ` against the actual `VZVirtualMachineConfiguration`, and reuses the
+  same helper from `RuntimeService` so every path names the working region and memory sizes.
 
 The guest needs a kernel with `CONFIG_DRM_VIRTIO_GPU`; container's default kernel (Kata's) doesn't
 have it. See [../kernel](../kernel).
