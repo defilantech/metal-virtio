@@ -18,6 +18,61 @@ final class MetalVirtioGPU: NSObject, VZCustomVirtioDeviceConfigurationDelegate,
         super.init()
     }
 
+    /// Check that the shared-memory region can be mapped as a PCI BAR in the guest's 64-bit MMIO window
+    /// (docs/window-and-page-size.md). The window is 16 GiB and starts at guest memory + 2 GiB (for whole
+    /// multiples of 2 GiB); a BAR must be a power of two aligned to its size. Under EFI boot, any region
+    /// over 8 GiB passes VZ validation and stops the VM ~55 ms after start; under direct kernel boot, a
+    /// region that does not fit leaves virtio-gpu without host-visible memory and reports no error.
+    static func validateSharedMemory(
+        shmBytes: UInt64,
+        memoryBytes: UInt64,
+        efiBoot: Bool,
+        allowDisabled: Bool = true
+    ) throws {
+        let gib: UInt64 = 1 << 30
+        if shmBytes == 0 {
+            if allowDisabled { return }
+            let working = efiBoot ? "1, 2, 4 or 8 GiB" : "1, 2, 4, 8 or 16 GiB"
+            throw ProtocolError("shared-memory region cannot be 0 GiB; working sizes are \(working)")
+        }
+
+        func formatSize(_ bytes: UInt64) -> String {
+            if bytes % gib == 0 { return "\(bytes / gib) GiB" }
+            if bytes % (1 << 20) == 0 { return "\(bytes >> 20) MiB" }
+            return "\(bytes) bytes"
+        }
+
+        let zeroHint = allowDisabled ? " (or 0 to disable)" : ""
+        let allowedGiB: [UInt64] = efiBoot ? [1, 2, 4, 8] : [1, 2, 4, 8, 16]
+        guard shmBytes % gib == 0, allowedGiB.contains(shmBytes / gib) else {
+            if efiBoot {
+                throw ProtocolError(
+                    "shared-memory region of \(formatSize(shmBytes)) cannot map under EFI boot "
+                    + "(any size over 8 GiB stops the VM right after start); "
+                    + "working sizes are 1, 2, 4 or 8 GiB\(zeroHint)"
+                )
+            } else {
+                throw ProtocolError(
+                    "shared-memory region of \(formatSize(shmBytes)) cannot map "
+                    + "(the 64-bit PCI window is 16 GiB and BAR sizes must be a power of two); "
+                    + "working sizes are 1, 2, 4, 8 or 16 GiB\(zeroHint)"
+                )
+            }
+        }
+
+        let shmGiB = shmBytes / gib
+        if shmGiB > 8 {
+            guard memoryBytes % (2 * gib) == 0, (memoryBytes / gib + 2) % 16 == 0 else {
+                throw ProtocolError(
+                    "shared-memory region of \(shmGiB) GiB cannot map with \(formatSize(memoryBytes)) of guest memory "
+                    + "(the 64-bit PCI window starts at memory + 2 GiB and must be 16 GiB-aligned); "
+                    + "working memory sizes for 16 GiB are 14G, 30G, 46G... (memory + 2G a multiple of 16G), "
+                    + "or use a shared-memory size of 1, 2, 4 or 8 GiB"
+                )
+            }
+        }
+    }
+
     private var region: VZVirtioSharedMemoryRegion? {
         device?.sharedMemoryRegions.first { $0.regionID == VGPU.shmIDHostVisible }
     }

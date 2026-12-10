@@ -183,10 +183,12 @@ bin/container run --rm --gpus all --kernel /path/to/vmlinux-arm64-gpu \
   RAM sizes I measured, starts at the guest RAM size plus 2 GiB. A BAR is a power of two and starts on
   a multiple of its size, so 8 GiB always fits and more fits only when the window starts on a 16 GiB
   boundary: under direct kernel boot, a 16 GiB region worked with 14 or 30 GiB of guest RAM and failed
-  with 2, 16 or 48. In apple/container, `container machine set gpu-shm=16` (patch `0004`) asks for
-  16 GiB and refuses any memory size that can't map it. Under EFI boot (the standalone VM), any region
-  over 8 GiB passes `validate()` and the VM stops about 55 ms after start; under direct boot, a region
-  that doesn't fit leaves virtio-gpu without it and nothing reports an error. The guest page size
+  with 2, 16 or 48. Both `mvgpu-host` and apple/container (`container run/create --gpus --gpu-shm`,
+  `container machine create --gpus --gpu-shm`, `container machine set gpu-shm=...`) refuse
+  combinations that can't map before boot, with a message naming the sizes that work. Without that
+  check, EFI boot (the standalone VM) passes `validate()` over 8 GiB and stops about 55 ms after
+  start, and direct boot brings virtio-gpu up without the region and reports no error. The guest
+  page size
   makes no difference. Weights stay out of the region, but the KV cache doesn't: with 8 GiB,
   Qwen3.8-27B serves at a 98,304 context and fails cleanly at 131,072; with 16 GiB, Qwen4-35B-A3B
   serves at 524,288.
@@ -261,7 +263,7 @@ not done, and how to report a problem privately. In short:
 | `poc/mlx/` | MLX on the metal-cpp runtime: the Linux patch, the guest build script, check and model programs. |
 | `scripts/`, `poc/memcheck.c`, `poc/execcheck.c` | Set up, run and reach the VM, probe region sizes, interleaved native vs VM `llama-bench`, the host-swap harness and its memory checkers. |
 | `.github/workflows/release.yml` | Builds a release's llama.cpp image (pushed to ghcr.io) and guest kernels (attached to the release) on GitHub's arm64 runners, with build provenance. |
-| `container/` | Five patches for apple/container 1.7.1: the device as a `VZInstanceExtension` and `--gpus`; the sandboxed executor; the security hardening; the `gpu-shm` region size; per-context sandboxed executors for `mtlv`. |
+| `container/` | Six patches for apple/container 1.7.1: the device as a `VZInstanceExtension` and `--gpus`; the sandboxed executor; the security hardening; the `gpu-shm` region size; per-context sandboxed executors for `mtlv`; shared-memory region validation. |
 | `kernel/` | Guest kernels for container VMs: apple/containerization's `config-arm64` plus `CONFIG_DRM_VIRTIO_GPU`, and a Kubernetes-node fragment. |
 | `k8s/` | LLMKube on a Mac node: images, manifests, benchmarks, and joining an existing cluster. |
 | `docs/` | Design, results and raw outputs. |

@@ -1,0 +1,357 @@
+From d6f1352b08ee885b10054c3b4bb8fd9d9d69336c Mon Sep 17 00:00:00 2001
+From: Christopher Maher <7034124+Defilan@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 22:33:49 -0800
+Subject: [PATCH] Validate the GPU shared-memory region before boot
+
+The shared-memory region becomes a PCI BAR in the guest's 64-bit MMIO
+window (16 GiB starting at guest memory + 2 GiB). When a region does not
+fit, direct kernel boot brings virtio-gpu up without host-visible memory
+and reports no error, and EFI boot stops the VM right after start.
+
+- Sync VirtioGPU.swift with metal-virtio (MetalVirtioGPU.validateSharedMemory).
+- Validate in MetalGPUExtension.configureVZ against the actual
+  VZVirtualMachineConfiguration and reuse the helper from RuntimeService.
+- Add --gpu-shm to container run/create and container machine create,
+  validating size and memory alignment before fetching the image.
+- Ensure every path names the working region sizes (1, 2, 4, 8 or 16 GiB)
+  and working memory sizes for 16 GiB (14G, 30G, 46G...).
+---
+ .../Machine/MachineCreate.swift               | 10 ++++
+ .../ContainerMetalGPU/MetalGPUExtension.swift | 35 ++++++++++++
+ Sources/ContainerMetalGPU/VirtioGPU.swift     | 55 +++++++++++++++++++
+ .../ContainerPersistence/MachineConfig.swift  | 36 ++++++++----
+ .../ContainerAPIService/Client/Flags.swift    | 14 +++++
+ .../ContainerAPIService/Client/Utility.swift  | 21 +++++--
+ .../RuntimeLinux/Server/RuntimeService.swift  | 23 +++-----
+ 7 files changed, 161 insertions(+), 33 deletions(-)
+
+diff --git a/Sources/ContainerCommands/Machine/MachineCreate.swift b/Sources/ContainerCommands/Machine/MachineCreate.swift
+index 943541b..f5ff6dc 100644
+--- a/Sources/ContainerCommands/Machine/MachineCreate.swift
++++ b/Sources/ContainerCommands/Machine/MachineCreate.swift
+@@ -80,6 +80,12 @@ extension Application {
+         )
+         public var gpus: String?
+ 
++        @Option(
++            name: .long,
++            help: "Size of the GPU's shared-memory region in GiB (1, 2, 4, 8 or 16). 16 needs memory whose size plus 2G is a multiple of 16G (14G, 30G, 46G...). Default: 8"
++        )
++        public var gpuShm: Int?
++
+         @Argument(help: "Container image reference (e.g., alpine:3.22)")
+         var image: String
+ 
+@@ -90,6 +96,9 @@ extension Application {
+             if let gpus, gpus != "all", gpus != "1" {
+                 throw ContainerizationError(.invalidArgument, message: "`--gpus` accepts `all` or `1`; this host has one GPU")
+             }
++            if gpuShm != nil && gpus == nil {
++                throw ContainerizationError(.invalidArgument, message: "`--gpu-shm` requires `--gpus`")
++            }
+             let resolvedKernel = try kernel.map { try MachineConfig.validateKernelPath($0) }
+ 
+             let progressConfig = try self.progressFlags.makeConfig(
+@@ -115,6 +124,7 @@ extension Application {
+                     "virtualization": virtualization ? "true" : nil,
+                     "kernel": resolvedKernel?.string,
+                     "gpu": gpus != nil ? "true" : nil,
++                    "gpu-shm": gpuShm.map { "\($0)" },
+                 ].compactMapValues { $0 }
+             )
+ 
+diff --git a/Sources/ContainerMetalGPU/MetalGPUExtension.swift b/Sources/ContainerMetalGPU/MetalGPUExtension.swift
+index f246899..66147d2 100644
+--- a/Sources/ContainerMetalGPU/MetalGPUExtension.swift
++++ b/Sources/ContainerMetalGPU/MetalGPUExtension.swift
+@@ -3,6 +3,7 @@
+ // VZInstanceExtension hook. PROTOTYPE.
+ 
+ import Containerization
++import ContainerizationError
+ import ContainerizationExtras
+ import Foundation
+ import Logging
+@@ -17,6 +18,30 @@ public final class MetalGPUExtension: VZInstanceExtension, @unchecked Sendable {
+     /// the M5 Max the spike ran on; KV cache and compute buffers live in it.
+     public static let defaultSharedMemoryBytes: UInt64 = 8 << 30
+ 
++    /// Check that a shared-memory region size can be mapped as a PCI BAR for the given guest memory
++    /// and boot mode. Throws `ContainerizationError(.invalidArgument)` naming the sizes that work.
++    public static func validateSharedMemory(shmGiB: Int, memoryBytes: UInt64, efiBoot: Bool = false) throws {
++        guard shmGiB >= 0 else {
++            let working = efiBoot ? "1, 2, 4 or 8 GiB" : "1, 2, 4, 8 or 16 GiB"
++            throw ContainerizationError(.invalidArgument, message: "invalid gpu-shm '\(shmGiB)': working sizes are \(working)")
++        }
++        let (shmBytes, overflow) = UInt64(shmGiB).multipliedReportingOverflow(by: 1 << 30)
++        if overflow {
++            let working = efiBoot ? "1, 2, 4 or 8 GiB" : "1, 2, 4, 8 or 16 GiB"
++            throw ContainerizationError(.invalidArgument, message: "invalid gpu-shm '\(shmGiB)': working sizes are \(working)")
++        }
++        do {
++            try MetalVirtioGPU.validateSharedMemory(
++                shmBytes: shmBytes,
++                memoryBytes: memoryBytes,
++                efiBoot: efiBoot,
++                allowDisabled: false
++            )
++        } catch {
++            throw ContainerizationError(.invalidArgument, message: "\(error)")
++        }
++    }
++
+     let gpu: MetalVirtioGPU
+ 
+     public init(sharedMemoryBytes: UInt64 = MetalGPUExtension.defaultSharedMemoryBytes) throws {
+@@ -33,6 +58,16 @@ public final class MetalGPUExtension: VZInstanceExtension, @unchecked Sendable {
+         storageDeviceCount: Int,
+         mountsByID: [String: [Mount]]
+     ) throws {
++        do {
++            try MetalVirtioGPU.validateSharedMemory(
++                shmBytes: gpu.shmSize,
++                memoryBytes: config.memorySize,
++                efiBoot: config.bootLoader is VZEFIBootLoader,
++                allowDisabled: false
++            )
++        } catch {
++            throw ContainerizationError(.invalidArgument, message: "\(error)")
++        }
+         config.customVirtioDevices.append(gpu.makeConfiguration())
+         log("gpu: attached Metal virtio-gpu device (shm=\(gpu.shmSize >> 30)GiB, metal=\(gpu.exec.device.name))")
+     }
+diff --git a/Sources/ContainerMetalGPU/VirtioGPU.swift b/Sources/ContainerMetalGPU/VirtioGPU.swift
+index 9aeba9e..df57f93 100644
+--- a/Sources/ContainerMetalGPU/VirtioGPU.swift
++++ b/Sources/ContainerMetalGPU/VirtioGPU.swift
+@@ -19,6 +19,61 @@ final class MetalVirtioGPU: NSObject, VZCustomVirtioDeviceConfigurationDelegate,
+         super.init()
+     }
+ 
++    /// Check that the shared-memory region can be mapped as a PCI BAR in the guest's 64-bit MMIO window
++    /// (docs/window-and-page-size.md). The window is 16 GiB and starts at guest memory + 2 GiB (for whole
++    /// multiples of 2 GiB); a BAR must be a power of two aligned to its size. Under EFI boot, any region
++    /// over 8 GiB passes VZ validation and stops the VM ~55 ms after start; under direct kernel boot, a
++    /// region that does not fit leaves virtio-gpu without host-visible memory and reports no error.
++    static func validateSharedMemory(
++        shmBytes: UInt64,
++        memoryBytes: UInt64,
++        efiBoot: Bool,
++        allowDisabled: Bool = true
++    ) throws {
++        let gib: UInt64 = 1 << 30
++        if shmBytes == 0 {
++            if allowDisabled { return }
++            let working = efiBoot ? "1, 2, 4 or 8 GiB" : "1, 2, 4, 8 or 16 GiB"
++            throw ProtocolError("shared-memory region cannot be 0 GiB; working sizes are \(working)")
++        }
++
++        func formatSize(_ bytes: UInt64) -> String {
++            if bytes % gib == 0 { return "\(bytes / gib) GiB" }
++            if bytes % (1 << 20) == 0 { return "\(bytes >> 20) MiB" }
++            return "\(bytes) bytes"
++        }
++
++        let zeroHint = allowDisabled ? " (or 0 to disable)" : ""
++        let allowedGiB: [UInt64] = efiBoot ? [1, 2, 4, 8] : [1, 2, 4, 8, 16]
++        guard shmBytes % gib == 0, allowedGiB.contains(shmBytes / gib) else {
++            if efiBoot {
++                throw ProtocolError(
++                    "shared-memory region of \(formatSize(shmBytes)) cannot map under EFI boot "
++                    + "(any size over 8 GiB stops the VM right after start); "
++                    + "working sizes are 1, 2, 4 or 8 GiB\(zeroHint)"
++                )
++            } else {
++                throw ProtocolError(
++                    "shared-memory region of \(formatSize(shmBytes)) cannot map "
++                    + "(the 64-bit PCI window is 16 GiB and BAR sizes must be a power of two); "
++                    + "working sizes are 1, 2, 4, 8 or 16 GiB\(zeroHint)"
++                )
++            }
++        }
++
++        let shmGiB = shmBytes / gib
++        if shmGiB > 8 {
++            guard memoryBytes % (2 * gib) == 0, (memoryBytes / gib + 2) % 16 == 0 else {
++                throw ProtocolError(
++                    "shared-memory region of \(shmGiB) GiB cannot map with \(formatSize(memoryBytes)) of guest memory "
++                    + "(the 64-bit PCI window starts at memory + 2 GiB and must be 16 GiB-aligned); "
++                    + "working memory sizes for 16 GiB are 14G, 30G, 46G... (memory + 2G a multiple of 16G), "
++                    + "or use a shared-memory size of 1, 2, 4 or 8 GiB"
++                )
++            }
++        }
++    }
++
+     private var region: VZVirtioSharedMemoryRegion? {
+         device?.sharedMemoryRegions.first { $0.regionID == VGPU.shmIDHostVisible }
+     }
+diff --git a/Sources/ContainerPersistence/MachineConfig.swift b/Sources/ContainerPersistence/MachineConfig.swift
+index dd60050..cd16d18 100644
+--- a/Sources/ContainerPersistence/MachineConfig.swift
++++ b/Sources/ContainerPersistence/MachineConfig.swift
+@@ -155,24 +155,38 @@ public struct MachineConfig: Codable, Sendable {
+             )
+         }
+ 
+-        guard [1, 2, 4, 8, 16].contains(self.gpuShmGiB) else {
++        if self.gpu {
++            try Self.validateGPUShm(shmGiB: self.gpuShmGiB, memoryBytes: self.memory.toUInt64(unit: .bytes))
++        } else {
++            guard [1, 2, 4, 8, 16].contains(self.gpuShmGiB) else {
++                throw ContainerizationError(
++                    .invalidArgument,
++                    message: "invalid gpu-shm '\(self.gpuShmGiB)': working sizes are 1, 2, 4, 8 or 16 GiB."
++                )
++            }
++        }
++    }
++
++    /// Validate that a GPU shared-memory region size can map in the guest's 64-bit PCI MMIO window
++    /// under direct kernel boot. The window is 16 GiB starting at guest memory + 2 GiB (for whole
++    /// multiples of 2 GiB); a BAR must be a power of two aligned to its size, so 1, 2, 4 and 8 GiB
++    /// always fit and 16 GiB fits only when (memory + 2 GiB) is a multiple of 16 GiB.
++    public static func validateGPUShm(shmGiB: Int, memoryBytes: UInt64) throws {
++        guard [1, 2, 4, 8, 16].contains(shmGiB) else {
+             throw ContainerizationError(
+                 .invalidArgument,
+-                message: "invalid gpu-shm '\(self.gpuShmGiB)'. Must be 1, 2, 4, 8 or 16 (GiB)."
++                message: "invalid gpu-shm '\(shmGiB)': working sizes are 1, 2, 4, 8 or 16 GiB."
+             )
+         }
+-
+-        // The region becomes a PCI BAR in the guest's 64-bit MMIO window, which is 16 GiB and, for
+-        // every memory size measured, starts at the memory size plus 2 GiB. Up to 8 GiB always fits;
+-        // 16 GiB fits only when the window starts on a 16 GiB boundary. A region that doesn't fit
+-        // leaves virtio-gpu without it and reports no error, so refuse the combination here.
+-        if self.gpu && self.gpuShmGiB > 8 {
+-            let bytes = self.memory.toUInt64(unit: .bytes)
++        if shmGiB > 8 {
+             let gib: UInt64 = 1 << 30
+-            guard bytes % (2 * gib) == 0, (bytes / gib + 2) % 16 == 0 else {
++            guard memoryBytes % (2 * gib) == 0, (memoryBytes / gib + 2) % 16 == 0 else {
++                let memDesc = memoryBytes % gib == 0 ? "\(memoryBytes / gib)G" : "\(memoryBytes >> 20)M"
+                 throw ContainerizationError(
+                     .invalidArgument,
+-                    message: "gpu-shm=\(self.gpuShmGiB) needs memory whose size plus 2G is a multiple of 16G (14G, 30G, 46G...); memory is \(self.memory)."
++                    message: "gpu-shm=\(shmGiB) cannot map with \(memDesc) of memory "
++                        + "(needs memory whose size plus 2G is a multiple of 16G: 14G, 30G, 46G...; "
++                        + "or use gpu-shm of 1, 2, 4 or 8 GiB)."
+                 )
+             }
+         }
+diff --git a/Sources/Services/ContainerAPIService/Client/Flags.swift b/Sources/Services/ContainerAPIService/Client/Flags.swift
+index a928a4f..1104c14 100644
+--- a/Sources/Services/ContainerAPIService/Client/Flags.swift
++++ b/Sources/Services/ContainerAPIService/Client/Flags.swift
+@@ -385,6 +385,12 @@ public struct Flags {
+         )
+         public var gpus: String?
+ 
++        @Option(
++            name: .long,
++            help: "Size of the GPU's shared-memory region in GiB (1, 2, 4, 8 or 16). 16 needs memory whose size plus 2G is a multiple of 16G (14G, 30G, 46G...). Default: 8"
++        )
++        public var gpuShm: Int?
++
+         @Option(name: [.customLong("volume"), .short], help: "Bind mount a volume into the container")
+         public var volumes: [String] = []
+ 
+@@ -392,6 +398,14 @@ public struct Flags {
+             if let gpus, gpus != "all", gpus != "1" {
+                 throw ValidationError("`--gpus` accepts `all` or `1`; this host has one GPU")
+             }
++            if let gpuShm {
++                if gpus == nil {
++                    throw ValidationError("`--gpu-shm` requires `--gpus`")
++                }
++                guard [1, 2, 4, 8, 16].contains(gpuShm) else {
++                    throw ValidationError("invalid `--gpu-shm` '\(gpuShm)': working sizes are 1, 2, 4, 8 or 16 GiB")
++                }
++            }
+             if dnsDisabled {
+                 let hasDNSConfig =
+                     !dns.nameservers.isEmpty
+diff --git a/Sources/Services/ContainerAPIService/Client/Utility.swift b/Sources/Services/ContainerAPIService/Client/Utility.swift
+index 0d32f07..30221c5 100644
+--- a/Sources/Services/ContainerAPIService/Client/Utility.swift
++++ b/Sources/Services/ContainerAPIService/Client/Utility.swift
+@@ -79,6 +79,19 @@ public struct Utility {
+         progressUpdate: @escaping ProgressUpdateHandler,
+         log: Logger
+     ) async throws -> (ContainerConfiguration, Kernel, String?) {
++        let resources = try Parser.resources(
++            cpus: resource.cpus,
++            memory: resource.memory,
++            defaultCPUs: containerSystemConfig.container.cpus,
++            defaultMemory: containerSystemConfig.container.memory
++        )
++        if management.gpus != nil {
++            try MachineConfig.validateGPUShm(
++                shmGiB: management.gpuShm ?? MachineConfig.defaultGPUShmGiB,
++                memoryBytes: resources.memoryInBytes
++            )
++        }
++
+         let scheme = try RequestScheme(registry.scheme)
+         let candidates = try await ClientImage.platforms(reference: image, scheme: scheme, containerSystemConfig: containerSystemConfig)
+         let platform = try management.platform.map(Parser.platform(from:))
+@@ -160,12 +173,7 @@ public struct Utility {
+         var config = ContainerConfiguration(id: id, image: description, process: pc)
+         config.platform = requestedPlatform
+ 
+-        config.resources = try Parser.resources(
+-            cpus: resource.cpus,
+-            memory: resource.memory,
+-            defaultCPUs: containerSystemConfig.container.cpus,
+-            defaultMemory: containerSystemConfig.container.memory
+-        )
++        config.resources = resources
+ 
+         let tmpfs = try Parser.tmpfsMounts(management.tmpFs)
+         let volumesOrFs = try Parser.volumes(management.volumes)
+@@ -202,6 +210,7 @@ public struct Utility {
+ 
+         config.virtualization = management.virtualization
+         config.gpu = management.gpus != nil
++        config.gpuShmGiB = management.gpuShm ?? MachineConfig.defaultGPUShmGiB
+ 
+         // Parse network specifications with properties
+         let parsedNetworks = try management.networks.map { try Parser.network($0) }
+diff --git a/Sources/Services/RuntimeLinux/Server/RuntimeService.swift b/Sources/Services/RuntimeLinux/Server/RuntimeService.swift
+index 9e15767..6d0323c 100644
+--- a/Sources/Services/RuntimeLinux/Server/RuntimeService.swift
++++ b/Sources/Services/RuntimeLinux/Server/RuntimeService.swift
+@@ -184,22 +184,13 @@ public actor RuntimeService {
+                 guard #available(macOS 27, *) else {
+                     throw ContainerizationError(.unsupported, message: "--gpus requires macOS 27 or later")
+                 }
+-                // MachineConfig validates gpu-shm, but a configuration can arrive without passing
+-                // through it (another build, a hand-written file). A region that can't map leaves
+-                // virtio-gpu without it and reports nothing, so refuse here as well.
+-                guard [1, 2, 4, 8, 16].contains(config.gpuShmGiB) else {
+-                    throw ContainerizationError(
+-                        .invalidArgument, message: "invalid gpu-shm \(config.gpuShmGiB): must be 1, 2, 4, 8 or 16 (GiB)")
+-                }
+-                if config.gpuShmGiB > 8 {
+-                    let gib: UInt64 = 1 << 30
+-                    let memory = config.resources.memoryInBytes
+-                    guard memory % (2 * gib) == 0, (memory / gib + 2) % 16 == 0 else {
+-                        throw ContainerizationError(
+-                            .invalidArgument,
+-                            message: "gpu-shm=\(config.gpuShmGiB) needs memory whose size plus 2G is a multiple of 16G; memory is \(memory / gib)G")
+-                    }
+-                }
++                // MachineConfig and CLI flags validate gpu-shm, but a configuration can arrive without
++                // passing through them (another build, a hand-written file). A region that can't map
++                // leaves virtio-gpu without it and reports nothing, so refuse here as well.
++                try MetalGPUExtension.validateSharedMemory(
++                    shmGiB: config.gpuShmGiB,
++                    memoryBytes: config.resources.memoryInBytes
++                )
+                 vmm = MetalGPUVirtualMachineManager(
+                     base: baseVMM,
+                     sharedMemoryBytes: UInt64(config.gpuShmGiB) << 30,
+-- 
+2.54.0 (Apple Git-157)
+
