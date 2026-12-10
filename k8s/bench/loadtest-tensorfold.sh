@@ -1,6 +1,8 @@
 #!/bin/bash
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
+# shellcheck disable=SC2034
 C=${CONTAINER:-container}                                   # container CLI built from ../../container
+# shellcheck disable=SC2034
 MD=${MODELS:-$REPO/poc/models}
 NODE=${NODE:-macnode}                                       # container machine running the microk8s node
 TF=${TENSORFOLD:-tensorfold}

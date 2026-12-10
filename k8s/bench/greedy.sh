@@ -27,7 +27,7 @@ cat > "$REQ" <<'J'
 J
 "$NB/llama-server" --model "$MD/Qwen3.8-27B-Q4_K_M.gguf" --port 18080 --host 127.0.0.1 --n-gpu-layers 99 --ctx-size 8192 > "$S/greedy-native-server.log" 2>&1 &
 PID=$!
-for i in $(seq 1 120); do curl -sf http://127.0.0.1:18080/health >/dev/null && break; sleep 1; done
+for _ in $(seq 1 120); do curl -sf http://127.0.0.1:18080/health >/dev/null && break; sleep 1; done
 curl -s http://127.0.0.1:18080/v1/chat/completions -H 'Content-Type: application/json' -d @"$REQ" | jq -r '.choices[0].message.content' > "$S/greedy-chat-native.txt"
 kill $PID; wait $PID 2>/dev/null
 curl -s http://$NODE_IP:30827/v1/chat/completions -H 'Content-Type: application/json' -d @"$REQ" | jq -r '.choices[0].message.content' > "$S/greedy-chat-pod.txt"

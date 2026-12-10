@@ -1,0 +1,93 @@
+# Pull request and main-branch checks:
+#   - actionlint on workflows and shellcheck on scripts
+#   - git am of container/*.patch onto apple/container 1.7.1 + vendored-file parity
+#   - poc/llama.cpp-mtlv.patch applying at poc/LLAMA_CPP_BASE_COMMIT and building llama-server on linux/arm64
+#   - host Swift package building on macOS 27
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: actionlint on workflows
+        run: |
+          ver=1.7.12
+          sha=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
+          curl -fsSLo actionlint.tgz "https://github.com/rhysd/actionlint/releases/download/v${ver}/actionlint_${ver}_linux_amd64.tar.gz"
+          echo "${sha}  actionlint.tgz" | sha256sum -c -
+          tar -xzf actionlint.tgz actionlint
+          ./actionlint
+
+      - name: shellcheck on scripts
+        run: |
+          mapfile -t scripts < <(find . -name '*.sh' -not -path './.git/*' -not -path './docs/results/*' | sort)
+          shellcheck -S warning "${scripts[@]}"
+
+  container-patches:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Apply container/*.patch onto apple/container 1.7.1 and check vendored files
+        run: |
+          git clone --depth 1 --branch 1.7.1 https://github.com/apple/container.git container-src
+          git -C container-src -c user.name=ci -c user.email=ci@invalid am "$PWD"/container/*.patch
+          scripts/check-vendored.sh container-src
+
+  llama-guest:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++ cmake make
+
+      - name: Apply llama.cpp mtlv patch and build llama-server
+        run: |
+          SKIP_NATIVE=1 poc/setup-llama.sh
+          cmake -S poc/llama.cpp -B build-llama \
+            -DCMAKE_BUILD_TYPE=Release -DGGML_METAL=ON -DGGML_METAL_MTLV_DIR="$PWD/poc/mtlv" \
+            -DLLAMA_CURL=OFF -DLLAMA_BUILD_SERVER=ON -DLLAMA_BUILD_TESTS=OFF \
+            -DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8.2-a+dotprod+fp16
+          cmake --build build-llama -j"$(nproc)" --target llama-server
+
+  host-swift:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build host Swift package
+        run: |
+          sw_vers
+          xcode-select -p
+          swift --version
+          swift build --package-path host

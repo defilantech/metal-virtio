@@ -12,7 +12,7 @@
 # share (vm/work/memtest/<name>). The host never writes into vm/work: guest root could plant symlinks there.
 set -uo pipefail
 main() {
-  cd "$(dirname "$0")/.."
+  cd "$(dirname "$0")/.." || exit
   local name=$1 mode=$2 work=$3 prehog=$4 hog=$5 dur=$6 shm=${7:-8}
   local D=vm/memtest/$name G=/mnt/work/memtest/$name  # host logs; guest logs (vm/work/memtest/$name)
   if pgrep -x hog >/dev/null || pgrep -x mvgpu-host >/dev/null; then
@@ -29,7 +29,7 @@ main() {
   local extra=; [ "$mode" = nogpu ] && extra=--no-gpu
   scripts/run.sh --shm-gb "$shm" --mem-gb 12 --cpus 8 $extra > "$D/host.log" 2>&1 &
   local vm=$!
-  local i; for i in $(seq 1 60); do scripts/ssh.sh true >/dev/null 2>&1 && break; sleep 5; done
+  local _; for _ in $(seq 1 60); do scripts/ssh.sh true >/dev/null 2>&1 && break; sleep 5; done
   scripts/mount-work.sh > "$D/mount-work.log" 2>&1 || { echo "the guest could not mount /mnt/work"; return 1; }
   scripts/ssh.sh "mkdir -p $G" > /dev/null 2>&1 || { echo "the guest could not make $G"; return 1; }
   local vz; vz=$(pgrep -n -x com.apple.Virtualization.VirtualMachine)

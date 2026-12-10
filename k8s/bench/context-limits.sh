@@ -11,7 +11,7 @@ for ctx in 65536 98304; do
   "$C" rm -f $name >/dev/null 2>&1
   "$C" run -d --name $name --gpus all --kernel "$K" --cpus 8 --memory 16g -v "$MD:/models:ro" -v "$O:/req:ro" \
     llmkube-llama-mtlv:test /app/llama-server -m /models/Qwen3.8-27B-Q4_K_M.gguf --host 0.0.0.0 --port 8080 -ngl 99 --ctx-size $ctx --parallel 1 >/dev/null
-  for i in $(seq 1 90); do "$C" logs $name > "$log" 2>&1; grep -q 'listening on' "$log" && break; sleep 1; done
+  for _ in $(seq 1 90); do "$C" logs $name > "$log" 2>&1; grep -q 'listening on' "$log" && break; sleep 1; done
   short=$("$C" exec $name curl -s -m 60 http://127.0.0.1:8080/v1/chat/completions -H Content-Type:application/json -d @/req/short-req.json | jq -r '.choices[0].message.content' | tr '\n' ' ')
   long=$("$C" exec $name curl -s -m 600 http://127.0.0.1:8080/v1/chat/completions -H Content-Type:application/json -d @/req/long-req.json | jq -c '{prompt_tokens: .usage.prompt_tokens, prompt_tps: (.timings.prompt_per_second|floor), gen_tps: (.timings.predicted_per_second*10|floor/10), reply: (.choices[0].message.content[0:80])}')
   echo "ctx=$ctx short=[$short] long=$long"

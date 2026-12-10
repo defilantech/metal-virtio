@@ -5,7 +5,7 @@
 # Run on the Mac from the repo root with the VM up and MLX built (build-guest.sh).
 #   poc/mlx/repeat.sh [n]
 set -uo pipefail
-cd "$(dirname "$0")/../.."
+cd "$(dirname "$0")/../.." || exit
 source poc/mtlcpp/check.sh --functions-only
 n=${1:-30} ref=vm/mlx/ref out=vm/mlx/repeat ok=0 bad=0  # native reference: host-only, not in vm/work
 [ -f "$ref/native.txt" ] || { echo "record MLX's native output in $ref/native.txt first"; exit 1; }

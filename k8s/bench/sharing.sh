@@ -9,6 +9,7 @@ NODE_IP=$(mk get node "$NODE" -o json | jq -r '[.status.addresses[] | select(.ty
 # A) two --gpus containers at once (two VMs, two devices, one host GPU)
 # B) two LLMKube pods in one node VM sharing its device (device plugin count 2)
 set -u
+# shellcheck disable=SC2034
 S=$1; O=$2
 mk() { "$C" machine run -n "$NODE" -- sudo /snap/bin/microk8s kubectl "$@"; }
 echo "== A: two concurrent GPU containers, Qwen3-8B llama-bench -p 512 -n 128 -r 3"
@@ -23,11 +24,11 @@ echo "== B: two pods (8B + 27B) sharing the node VM's GPU"
 sed 's/count: 1/count: 2/' "$REPO/k8s/manifests/10-device-plugin.yaml" > "$O/device-plugin-count2.yaml"
 mk apply -f "$O/device-plugin-count2.yaml" | tail -1
 mk -n kube-system rollout status ds/metal-gpu-device-plugin --timeout=120s | tail -1
-for i in $(seq 1 30); do a=$(mk get node "$NODE" -o json | jq -r '.status.allocatable["devic.es/metal-gpu"]'); [ "$a" = 2 ] && break; sleep 2; done
+for _ in $(seq 1 30); do a=$(mk get node "$NODE" -o json | jq -r '.status.allocatable["devic.es/metal-gpu"]'); [ "$a" = 2 ] && break; sleep 2; done
 echo "allocatable devic.es/metal-gpu=$a"
 echo '{"spec":{"replicas":1}}' > "$O/scale1.json"
 mk -n metal-virtio patch inferenceservice qwen3-8b-mtlv --type=merge --patch-file "$O/scale1.json" | tail -1
-for i in $(seq 1 60); do p=$(mk -n metal-virtio get inferenceservice qwen3-8b-mtlv -o json | jq -r .status.phase); [ "$p" = Ready ] && break; sleep 3; done
+for _ in $(seq 1 60); do p=$(mk -n metal-virtio get inferenceservice qwen3-8b-mtlv -o json | jq -r .status.phase); [ "$p" = Ready ] && break; sleep 3; done
 echo "8B phase=$p; 27B phase=$(mk -n metal-virtio get inferenceservice qwen38-27b-mtlv -o json | jq -r .status.phase)"
 IP8=$(mk -n metal-virtio get svc qwen3-8b-mtlv -o json | jq -r .spec.clusterIP)
 cat > "$O/share8.json" <<'J'

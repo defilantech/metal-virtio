@@ -17,7 +17,7 @@ for round in 1 2 3; do
       echo "round=$round model=$m mode=$mode start=$(date -u +%T)" >> "$OUT"
       case $mode in
         native) "$NATIVE" -m "$MD/$m.gguf" $ARGS 2>/dev/null ;;
-        vm) (cd "$REPO" && scripts/ssh.sh "~/llama-build/bin/llama-bench -m /mnt/spike/poc/models/$m.gguf $ARGS 2>/dev/null") ;;
+        vm) (cd "$REPO" && scripts/ssh.sh "\$HOME/llama-build/bin/llama-bench -m /mnt/spike/poc/models/$m.gguf $ARGS 2>/dev/null") ;;
         container) "$C" run --rm --name qbench --gpus all --kernel "$K" --cpus 8 --memory 16g -v "$MD:/models:ro" --entrypoint /app/llama-bench llmkube-llama-mtlv:dev -m "/models/$m.gguf" $ARGS 2>/dev/null ;;
         pod) mk -n metal-virtio exec deploy/qwen38-27b-mtlv -c llama-server -- /app/llama-bench -m "/model-source/$m.gguf" $ARGS 2>/dev/null ;;
       esac | grep -E '^\| [a-z]' | grep -v '^| model' >> "$OUT"

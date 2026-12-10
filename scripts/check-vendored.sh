@@ -5,7 +5,7 @@
 #   scripts/check-vendored.sh <container fork checkout>
 set -uo pipefail
 fork=${1:?container fork checkout}
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit
 pairs="
 Sources/ContainerMetalGPU/ExecutorProcess.swift host/Sources/mvgpu-host/ExecutorProcess.swift
 Sources/ContainerMetalGPU/MetalExecutor.swift host/Sources/mvgpu-host/MetalExecutor.swift
