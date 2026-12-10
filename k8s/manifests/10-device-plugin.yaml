@@ -32,7 +32,7 @@ spec:
             - |
               name: metal-gpu
               groups:
-                - count: 1  # one mtlv tenant per device; 2 needs --gpu-allow-shared-mtlv, without isolation
+                - count: 1  # raise to share one node VM's GPU across pods (each context gets its own sandboxed executor)
                   paths:
                     - path: /dev/dri/renderD128
           securityContext:

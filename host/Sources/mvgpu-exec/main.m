@@ -33,6 +33,7 @@
 
 #include "ExecIPC.h"
 #include "MsgExec.h"
+#include "MtlvExec.h"
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
@@ -116,27 +117,37 @@ static void* blob_lookup(void* user, uint32_t res) {
 
 static void blob_answer(uint64_t req, const uint8_t* p, size_t n, int fd) {
     uint32_t res = 0, ok = 0;
-    uint64_t size = 0;
+    uint64_t size = 0, lease_id = 0;
     if (n >= 16) {
         memcpy(&res, p, 4);
         memcpy(&ok, p + 4, 4);
         memcpy(&size, p + 8, 8);
     }
+    if (n >= 24) memcpy(&lease_id, p + 16, 8);
     id<MTLBuffer> buf = nil;
     if (ok && fd >= 0 && size) {
         void* m = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         if (m != MAP_FAILED) {
+            uint64_t lid = lease_id;
+            uint32_t r = res;
             buf = [gDevice newBufferWithBytesNoCopy:m length:size options:MTLResourceStorageModeShared
                                         deallocator:^(void* ptr, NSUInteger len) {
                                             munmap(ptr, len);
                                             close(fd);
+                                            if (lid) send_msg(EXEC_MSG_BLOB_FREED, lid, &r, 4, -1);
                                         }];
-            if (!buf) munmap(m, size), close(fd);
+            if (!buf) {
+                munmap(m, size);
+                close(fd);
+                if (lease_id) send_msg(EXEC_MSG_BLOB_FREED, lease_id, &res, 4, -1);
+            }
         } else {
             close(fd);
+            if (lease_id) send_msg(EXEC_MSG_BLOB_FREED, lease_id, &res, 4, -1);
         }
-    } else if (fd >= 0) {
-        close(fd);
+    } else {
+        if (fd >= 0) close(fd);
+        if (ok && lease_id) send_msg(EXEC_MSG_BLOB_FREED, lease_id, &res, 4, -1);
     }
     pthread_mutex_lock(&gBlobLock);
     if (buf) gBlobs[@(res)] = buf;
@@ -157,13 +168,32 @@ static void blob_gone(const uint8_t* p, size_t n) {
 // ---- batches and events -------------------------------------------------------------------------------
 
 static void*            gCtx;
+static void*            gMtlvCtx;
 static dispatch_queue_t gQueue;
+
+static void* ensure_mtlv(void) {
+    if (!gMtlvCtx) gMtlvCtx = mtlvexec_new(blob_lookup, NULL, gQueue, 4096, 32);
+    return gMtlvCtx;
+}
 
 static void batch_done(void* user, int32_t err, const uint8_t* reply, size_t len) {
     uint8_t* p = malloc(4 + len);
     memcpy(p, &err, 4);
     if (len) memcpy(p + 4, reply, len);
     send_msg(EXEC_MSG_REPLY, (uint64_t)(uintptr_t)user, p, 4 + len, -1);
+    free(p);
+}
+
+static void mtlv_cb_done(void* user, uint32_t seq, uint32_t slot, int32_t err,
+                         const char* err_msg, uint32_t dispatches) {
+    size_t   mlen = err_msg ? strlen(err_msg) : 0;
+    uint8_t* p = malloc(16 + mlen);
+    memcpy(p + 0, &seq, 4);
+    memcpy(p + 4, &slot, 4);
+    memcpy(p + 8, &err, 4);
+    memcpy(p + 12, &dispatches, 4);
+    if (mlen) memcpy(p + 16, err_msg, mlen);
+    send_msg(EXEC_MSG_MTLV_CB_DONE, (uint64_t)(uintptr_t)user, p, 16 + mlen, -1);
     free(p);
 }
 
@@ -315,6 +345,29 @@ int main(int argc, char** argv) {
         case EXEC_MSG_BLOB_GONE:
             blob_gone(p, n);
             break;
+        case EXEC_MSG_MTLV_CONFIG: {
+            uint32_t max_obj = 0, max_if = 0;
+            if (n >= 8) {
+                memcpy(&max_obj, p, 4);
+                memcpy(&max_if, (const uint8_t*)p + 4, 4);
+            }
+            dispatch_async(gQueue, ^{
+                mtlvexec_configure(ensure_mtlv(), max_obj, max_if);
+            });
+            break;
+        }
+        case EXEC_MSG_MTLV_QUERY:
+            dispatch_async(gQueue, ^{
+                mtlvexec_query(ensure_mtlv(), p, n, batch_done, (void*)(uintptr_t)id);
+                free(p);
+            });
+            continue;
+        case EXEC_MSG_MTLV_CB:
+            dispatch_async(gQueue, ^{
+                mtlvexec_submit_cb(ensure_mtlv(), p, n, mtlv_cb_done, (void*)(uintptr_t)id);
+                free(p);
+            });
+            continue;
         default:
             break;
         }

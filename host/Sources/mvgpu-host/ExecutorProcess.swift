@@ -24,9 +24,15 @@ final class ExecutorProcess {
 
     // Device queue only.
     private var nextID: UInt64 = 1
+    private var nextLeaseID: UInt64 = 1
     private var batches: [UInt64: (Int32, Data) -> Void] = [:]
+    private var mtlvCBs: [UInt64: (seq: UInt32, slot: UInt32, done: (UInt32, UInt32, Int32, String?, UInt32) -> Void)] = [:]
     private var eventWaits: [UInt64: (UInt32, Data) -> Void] = [:]
     private(set) var blobsGiven = Set<UInt32>()
+    /// Blob budget leases held by this executor until it reports EXEC_MSG_BLOB_FREED or is reaped.
+    private let leaseLock = NSLock()
+    private var leasedBlobs: [UInt64: BlobLease] = [:]
+    private(set) var mtlvConfigured = false
     private(set) var stopped: String?
     /// The executor's sandbox self-check, as its HELLO reported it.
     private(set) var hello: String?
@@ -142,13 +148,51 @@ final class ExecutorProcess {
         return String(cString: real)
     }
 
-    /// Removes the private directory, once the process is gone.
+    /// Removes the private directory and releases any remaining blob leases, once the process is gone.
     private func cleanup() {
         reapLock.lock()
         let first = !cleaned
         cleaned = true
         reapLock.unlock()
-        if first { try? FileManager.default.removeItem(atPath: privateDir) }
+        if first {
+            leaseLock.lock()
+            leasedBlobs.removeAll()
+            leaseLock.unlock()
+            try? FileManager.default.removeItem(atPath: privateDir)
+        }
+    }
+
+    /// Configures mtlv per-context limits in this executor (once, before its first mtlv work).
+    func configureMtlv(maxObjects: UInt32, maxInFlight: UInt32) {
+        guard !mtlvConfigured else { return }
+        mtlvConfigured = true
+        var w = Writer()
+        w.u32(maxObjects)
+        w.u32(maxInFlight)
+        _ = send(UInt32(EXEC_MSG_MTLV_CONFIG), 0, w.data)
+    }
+
+    /// Runs a ring-1 mtlv query; `done` runs on the device queue with the executor's error and reply.
+    func runMtlvQuery(_ payload: Data, done: @escaping (Int32, Data) -> Void) {
+        if let stopped { return done(-1, Data("executor stopped: \(stopped)".utf8) + Data([0])) }
+        let id = nextID
+        nextID += 1
+        batches[id] = done
+        if !send(UInt32(EXEC_MSG_MTLV_QUERY), id, payload), batches.removeValue(forKey: id) != nil {
+            done(-1, Data("executor unreachable".utf8) + Data([0]))
+        }
+    }
+
+    /// Runs a ring-0 mtlv command buffer; `done` runs on the device queue with (seq, slot, err, msg, dispatches).
+    func runMtlvCB(_ payload: Data, seq: UInt32, slot: UInt32,
+                   done: @escaping (UInt32, UInt32, Int32, String?, UInt32) -> Void) {
+        if let stopped { return done(seq, slot, -1, "executor stopped: \(stopped)", 0) }
+        let id = nextID
+        nextID += 1
+        mtlvCBs[id] = (seq, slot, done)
+        if !send(UInt32(EXEC_MSG_MTLV_CB), id, payload), mtlvCBs.removeValue(forKey: id) != nil {
+            done(seq, slot, -1, "executor unreachable", 0)
+        }
     }
 
     /// Runs a batch; `done` runs on the device queue with the executor's error and reply.
@@ -174,13 +218,28 @@ final class ExecutorProcess {
     }
 
     /// Answers a blob request: its memory if the asking context created it, else a refusal.
-    func answerBlob(request: UInt64, res: UInt32, fd: Int32?, size: Int) {
+    func answerBlob(request: UInt64, res: UInt32, fd: Int32?, size: Int, lease: BlobLease? = nil) {
+        var leaseID: UInt64 = 0
+        if fd != nil {
+            blobsGiven.insert(res)
+            if let lease {
+                leaseID = nextLeaseID
+                nextLeaseID += 1
+                leaseLock.lock()
+                leasedBlobs[leaseID] = lease
+                leaseLock.unlock()
+            }
+        }
         var w = Writer()
         w.u32(res)
         w.u32(fd != nil ? 1 : 0)
         w.u64(UInt64(size))
-        if fd != nil { blobsGiven.insert(res) }
-        _ = send(UInt32(EXEC_MSG_BLOB), request, w.data, fd: fd ?? -1)
+        w.u64(leaseID)
+        if !send(UInt32(EXEC_MSG_BLOB), request, w.data, fd: fd ?? -1), leaseID != 0 {
+            leaseLock.lock()
+            leasedBlobs.removeValue(forKey: leaseID)
+            leaseLock.unlock()
+        }
     }
 
     /// The guest freed a blob this executor holds.
@@ -307,6 +366,21 @@ final class ExecutorProcess {
             case Int(EXEC_MSG_NEED_BLOB):
                 let res: UInt32 = data.count >= 4 ? data.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) } : 0
                 deviceQueue.async { self.owner?.grantBlob(to: self, request: id, res: res) }
+            case Int(EXEC_MSG_MTLV_CB_DONE):
+                let seq: UInt32 = data.count >= 4 ? UInt32(littleEndian: data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self) }) : 0
+                let slot: UInt32 = data.count >= 8 ? UInt32(littleEndian: data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt32.self) }) : 0
+                let err: Int32 = data.count >= 12 ? Int32(littleEndian: data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 8, as: Int32.self) }) : -1
+                let dispatches: UInt32 = data.count >= 16 ? UInt32(littleEndian: data.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 12, as: UInt32.self) }) : 0
+                let msg: String? = (err != 0 && data.count > 16) ? String(decoding: data.subdata(in: 16..<data.count), as: UTF8.self) : nil
+                deviceQueue.async {
+                    if let entry = self.mtlvCBs.removeValue(forKey: id) {
+                        entry.done(seq, slot, err, msg, dispatches)
+                    }
+                }
+            case Int(EXEC_MSG_BLOB_FREED):
+                leaseLock.lock()
+                leasedBlobs.removeValue(forKey: id)
+                leaseLock.unlock()
             case Int(EXEC_MSG_HELLO):
                 let text = String(decoding: data, as: UTF8.self)
                 log("ctx \(ctxID) executor \(text)")
@@ -358,6 +432,9 @@ final class ExecutorProcess {
         let pending = batches
         batches.removeAll()
         for (_, done) in pending { done(-1, Data("executor stopped: \(reason)".utf8) + Data([0])) }
+        let cbs = mtlvCBs
+        mtlvCBs.removeAll()
+        for (_, entry) in cbs { entry.done(entry.seq, entry.slot, -1, "executor stopped: \(reason)", 0) }
         let waits = eventWaits
         eventWaits.removeAll()
         for (_, done) in waits { done(0, Data()) }

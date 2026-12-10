@@ -13,26 +13,31 @@ let package = Package(
             cSettings: [.unsafeFlags(["-fno-objc-arc"])],
             linkerSettings: [.linkedFramework("Foundation"), .linkedFramework("Metal"), .linkedLibrary("ffi")]
         ),
+        // Objective-C executor for the mtlv guest path (llama.cpp).
+        .target(
+            name: "MtlvExec",
+            linkerSettings: [.linkedFramework("Foundation"), .linkedFramework("Metal")]
+        ),
         // Plumbing between mvgpu-host and its per-context executors: shared memory, framed
         // messages over a socket pair, spawning.
         .target(name: "ExecIPC"),
         // The Metal executor for one guest context, as its own sandboxed process (design.md 7.2).
         .executableTarget(
             name: "mvgpu-exec",
-            dependencies: ["MsgExec", "ExecIPC"],
+            dependencies: ["MsgExec", "MtlvExec", "ExecIPC"],
             cSettings: [.unsafeFlags(["-fno-objc-arc"])],
             linkerSettings: [.linkedFramework("Foundation"), .linkedFramework("Metal")]
         ),
         .executableTarget(
             name: "mvgpu-host",
-            dependencies: ["MsgExec", "ExecIPC"],
+            dependencies: ["MsgExec", "MtlvExec", "ExecIPC"],
             linkerSettings: [
                 .linkedFramework("Virtualization"),
                 .linkedFramework("Metal"),
             ]
         ),
         // Host-only tests of the device's rules, on this Mac's own Metal device (no VM).
-        .testTarget(name: "mvgpu-hostTests", dependencies: ["mvgpu-host", "MsgExec"])
+        .testTarget(name: "mvgpu-hostTests", dependencies: ["mvgpu-host", "MsgExec", "MtlvExec"])
     ],
     swiftLanguageModes: [.v5]
 )

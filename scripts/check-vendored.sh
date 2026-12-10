@@ -19,6 +19,8 @@ Sources/MsgExec/include/MsgExec.h host/Sources/MsgExec/include/MsgExec.h
 Sources/MsgExec/mtlcpp_allowlist.inc host/Sources/MsgExec/mtlcpp_allowlist.inc
 Sources/MsgExec/mtlcpp_arrays.inc poc/mtlcpp/runtime/mtlcpp_arrays.inc
 Sources/MsgExec/mtlcpp_wire.h poc/mtlcpp/runtime/mtlcpp_wire.h
+Sources/MtlvExec/MtlvExec.m host/Sources/MtlvExec/MtlvExec.m
+Sources/MtlvExec/include/MtlvExec.h host/Sources/MtlvExec/include/MtlvExec.h
 Sources/mvgpu-exec/main.m host/Sources/mvgpu-exec/main.m
 "
 bad=0

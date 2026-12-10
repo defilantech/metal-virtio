@@ -71,11 +71,10 @@ Full tables in [docs/poc-results.md](../docs/poc-results.md#overnight-run-2026-1
   `llama-server` are indistinguishable (44.4 vs 44.1 aggregate t/s at 4 concurrent) and return the
   same greedy output.
 - `test-backend-ops` in a `--gpus` container: identical to native (19,206 OK, 0 failed).
-- Two pods can share one node's device (device plugin `count: 2`), but only with
-  `--gpu-allow-shared-mtlv` on the machine, and they are then not isolated from each other: both use
-  the `mtlv` path, whose contexts share one GPU address space. The default is one mtlv tenant per
-  device (`count: 1`). An inference pod needs little guest CPU or RAM because weights live in host
-  memory outside the guest.
+- Multiple pods can share one node's device (set `count: 2` or higher on the device plugin): each
+  pod's `mtlv` context runs in its own sandboxed `mvgpu-exec` process with its own GPU address
+  space. An inference pod needs little guest CPU or RAM because weights live in host memory outside
+  the guest.
 - Context up to 98304 fits the 8 GiB window for the 27B; 131072 fails cleanly at startup.
 
 Operational notes:

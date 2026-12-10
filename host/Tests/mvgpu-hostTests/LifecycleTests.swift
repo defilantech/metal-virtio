@@ -14,16 +14,13 @@ final class LifecycleTests: XCTestCase {
     private let q = DispatchQueue(label: "test.device")
 
     override func setUpWithError() throws {
-        let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().appendingPathComponent(".build/debug/mvgpu-exec").path
-        guard FileManager.default.isExecutableFile(atPath: dir) else {
-            throw XCTSkip("mvgpu-exec is not built at \(dir)")
-        }
-        MetalExecutor.executorPathOverride = dir
+        MetalExecutor.executorPathOverride = try builtExecutorPath()
         exec = try MetalExecutor()
         try exec.createContext(id: 2, capset: MV.capsetID, name: "b")
         try exec.createResource(id: 21, size: exec.pageSize, owner: 2)
+        try exec.createResource(id: 22, size: exec.pageSize, owner: 2)
         exec.context(2)!.statusRes = 21
+        exec.context(2)!.replyRes = 22
     }
 
     override func tearDown() {
@@ -48,14 +45,15 @@ final class LifecycleTests: XCTestCase {
         return try XCTUnwrap(ex, "executor did not start")
     }
 
-    /// Submits a command buffer from context 2 that waits on event 1 (value 1); returns the event.
-    private func submitWaiting() -> MTLSharedEvent {
-        let ev = exec.device.makeSharedEvent()!
-        exec.context(2)!.events[1] = ev
+    /// Submits a command buffer from context 2 that waits on event 1 (value 1).
+    private func submitWaiting() {
+        let evDone = expectation(description: "event new")
+        let evPayload = Data(le32(MV.opEventNew) + le32(16) + le32(1) + le32(1))
+        q.async { self.exec.query(self.exec.context(2)!, payload: evPayload, deviceQueue: self.q) { evDone.fulfill() } }
+        wait(for: [evDone], timeout: 20)
         var p = le32(MV.opCBBegin) + le32(16) + le32(9) + le32(0)
         p += le32(MV.opEventWait) + le32(24) + le32(1) + le32(0) + le64(1)
-        exec.submitCommandBuffer(exec.context(2)!, payload: Data(p), deviceQueue: q) {}
-        return ev
+        q.sync { exec.submitCommandBuffer(exec.context(2)!, payload: Data(p), deviceQueue: q) {} }
     }
 
     private func statusSeq(_ res: UInt32) -> UInt32 {
@@ -122,13 +120,12 @@ final class LifecycleTests: XCTestCase {
     // MARK: completions that outlive their context
 
     func testCompletionAfterDestroyIsDropped() throws {
-        let ev = submitWaiting()
-        exec.destroyContext(2)
+        submitWaiting()
+        q.sync { exec.destroyContext(2) }
         try exec.createContext(id: 2, capset: MV.capsetID, name: "b, reused id")
         _ = exec.removeResource(21)
         try exec.createResource(id: 21, size: exec.pageSize, owner: 2)
         exec.context(2)!.statusRes = 21
-        ev.signaledValue = 1
         q.sync {}
         usleep(300_000)
         q.sync {}
@@ -136,13 +133,12 @@ final class LifecycleTests: XCTestCase {
     }
 
     func testCompletionAfterResetIsDropped() throws {
-        let ev = submitWaiting()
-        exec.reset()
+        submitWaiting()
+        q.sync { exec.reset() }
         _ = exec.takeAllResources()
         try exec.createContext(id: 2, capset: MV.capsetID, name: "b, next boot")
         try exec.createResource(id: 21, size: exec.pageSize, owner: 2)
         exec.context(2)!.statusRes = 21
-        ev.signaledValue = 1
         q.sync {}
         usleep(300_000)
         q.sync {}
