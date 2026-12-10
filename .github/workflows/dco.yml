@@ -1,0 +1,47 @@
+name: DCO Check
+
+on:
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  dco:
+    name: Developer Certificate of Origin
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Check DCO
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          echo "Checking commits from ${BASE_SHA} to ${HEAD_SHA} for DCO sign-off..."
+          mapfile -t commits < <(git rev-list "${BASE_SHA}..${HEAD_SHA}")
+          failed=0
+          for sha in "${commits[@]}"; do
+            if ! git log -1 --format='%B' "$sha" | grep -q "^Signed-off-by: .* <.*@.*>"; then
+              echo "Commit ${sha} is missing DCO sign-off"
+              git log -1 --format='  Author: %an <%ae>%n  Message: %s' "$sha"
+              failed=1
+            else
+              echo "Commit ${sha} has DCO sign-off"
+            fi
+          done
+          if [ "$failed" -eq 1 ]; then
+            echo ""
+            echo "DCO check failed. Please sign off your commits with: git commit -s"
+            echo "To fix existing commits: git rebase -i HEAD~N --signoff"
+            exit 1
+          fi
+          echo "All commits have valid DCO sign-off."
