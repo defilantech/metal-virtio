@@ -54,6 +54,12 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/
 bin/container system logs --last 5m | grep 'gpu: ctx'   # the device's log of the guest's GPU contexts
 ```
 
+To run llama.cpp's `test-backend-ops` correctness suite without building the image yourself:
+
+```sh
+bin/container run --rm --gpus all --kernel ./vmlinux-arm64-gpu --cpus 4 --memory 8g --entrypoint /app/test-backend-ops ghcr.io/defilantech/llmkube-llama-mtlv:e339c7d-test -b MTL0
+```
+
 If curl's connection is reset rather than refused, macOS may be asking for, or have denied, Local
 Network access for the container tools: check System Settings, Privacy & Security, Local Network.
 To go back to the stock tools: `bin/container system stop`, then start your usual `container`.

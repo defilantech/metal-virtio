@@ -1,6 +1,7 @@
 # Builds what a release ships, on GitHub's arm64 runners, with build provenance:
 #   - the llama.cpp image (llama.cpp at poc/LLAMA_CPP_BASE_COMMIT + the mtlv patch), pushed to
-#     ghcr.io/<owner>/llmkube-llama-mtlv:<llama.cpp commit, 7 chars>
+#     ghcr.io/<owner>/llmkube-llama-mtlv:<llama.cpp commit, 7 chars> (and :<commit>-test for the
+#     test target with test-backend-ops)
 #   - the guest kernels (apple/containerization 0.54.0's config-arm64 + kernel/*.fragment, no source
 #     patches), attached to the release with SHA256SUMS
 # Called automatically by release-please.yml when a release is cut, or by hand:
@@ -51,9 +52,11 @@ jobs:
         run: |
           SKIP_NATIVE=1 poc/setup-llama.sh
           llama=$(cut -c1-7 poc/LLAMA_CPP_BASE_COMMIT)
-          # the README's quickstart names this tag; fail rather than publish a tag it doesn't name
+          # the README's quickstart names these tags; fail rather than publish a tag it doesn't name
           grep -q "llmkube-llama-mtlv:${llama}" README.md ||
             { echo "README.md's quickstart doesn't name llmkube-llama-mtlv:${llama}" >&2; exit 1; }
+          grep -q "llmkube-llama-mtlv:${llama}-test" README.md ||
+            { echo "README.md's quickstart doesn't name llmkube-llama-mtlv:${llama}-test" >&2; exit 1; }
           echo "LLAMA=${llama}" >> "$GITHUB_ENV"
 
       - name: Stage the build context (as k8s/image/build.sh does)
@@ -86,6 +89,23 @@ jobs:
         with:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Build and push linux/arm64 test image
+        id: build-test
+        run: |
+          docker buildx build ctx -f k8s/image/Dockerfile --platform linux/arm64 --target test \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.description=llama.cpp mtlv test image with test-backend-ops (llama.cpp ${LLAMA})" \
+            --tag "${IMAGE}:${LLAMA}-test" --push --metadata-file meta-test.json
+          echo "digest=$(jq -r '."containerimage.digest"' meta-test.json)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        continue-on-error: true
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.build-test.outputs.digest }}
           push-to-registry: true
 
   kernels:
