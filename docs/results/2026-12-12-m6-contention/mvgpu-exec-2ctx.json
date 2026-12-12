@@ -1,0 +1,75 @@
+{
+  "device" : "Apple M6",
+  "interactiveIters" : 1512,
+  "noisy25msIters" : 25343,
+  "noisy5msIters" : 4903,
+  "results" : [
+    {
+      "label" : "exec-solo",
+      "maxMs" : 1.309375,
+      "meanMs" : 0.4051691799999995,
+      "noisyCompletedCBs" : 0,
+      "noisyPeakActiveCBs" : 0,
+      "p50Ms" : 0.361208,
+      "p95Ms" : 0.914459,
+      "p99Ms" : 0.996167,
+      "samples" : 300
+    },
+    {
+      "label" : "exec-2ctx-5ms-depth8-unshaped",
+      "maxMs" : 1.697334,
+      "meanMs" : 0.7660602833333333,
+      "noisyCompletedCBs" : 67,
+      "noisyPeakActiveCBs" : 8,
+      "p50Ms" : 0.708208,
+      "p95Ms" : 1.076958,
+      "p99Ms" : 1.288875,
+      "samples" : 300
+    },
+    {
+      "label" : "exec-2ctx-5ms-depth8-cap2",
+      "maxMs" : 1.442625,
+      "meanMs" : 0.7465886633333335,
+      "noisyCompletedCBs" : 67,
+      "noisyPeakActiveCBs" : 2,
+      "p50Ms" : 0.706958,
+      "p95Ms" : 1.053834,
+      "p99Ms" : 1.133667,
+      "samples" : 300
+    },
+    {
+      "label" : "exec-2ctx-5ms-depth8-cap1",
+      "maxMs" : 1.608375,
+      "meanMs" : 0.7801758099999998,
+      "noisyCompletedCBs" : 67,
+      "noisyPeakActiveCBs" : 1,
+      "p50Ms" : 0.716459,
+      "p95Ms" : 1.083,
+      "p99Ms" : 1.430333,
+      "samples" : 300
+    },
+    {
+      "label" : "exec-2ctx-25ms-depth8-unshaped",
+      "maxMs" : 7.938917,
+      "meanMs" : 2.613697243333334,
+      "noisyCompletedCBs" : 41,
+      "noisyPeakActiveCBs" : 8,
+      "p50Ms" : 2.549292,
+      "p95Ms" : 4.899167,
+      "p99Ms" : 6.171958,
+      "samples" : 300
+    },
+    {
+      "label" : "exec-2ctx-25ms-depth8-cap1",
+      "maxMs" : 8.9895,
+      "meanMs" : 2.6067203866666664,
+      "noisyCompletedCBs" : 41,
+      "noisyPeakActiveCBs" : 1,
+      "p50Ms" : 2.547333,
+      "p95Ms" : 4.283958,
+      "p99Ms" : 6.997334,
+      "samples" : 300
+    }
+  ],
+  "samples" : 300
+}

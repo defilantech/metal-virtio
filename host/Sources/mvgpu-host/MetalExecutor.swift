@@ -92,8 +92,23 @@ final class MetalExecutor {
         var blobScope: BlobScope?
         /// The guest path this context uses, latched on its first path-specific op.
         var path: Path?
-        /// Command buffers submitted to this context and not yet completed (device queue only).
+        /// A command buffer waiting in the host shaping queue until an active slot opens.
+        struct QueuedCommandBuffer {
+            let payload: Data
+            let seq: UInt32
+            let slot: UInt32
+            let deviceQueue: DispatchQueue
+            let done: () -> Void
+        }
+
+        /// Command buffers submitted to this context and not yet completed (active + queued, device queue only).
         var inFlight = 0
+        /// Command buffers currently dispatched to the executor/Metal (device queue only).
+        var activeCBs = 0
+        /// High-water mark of `activeCBs` observed for this context (device queue only).
+        var peakActiveCBs = 0
+        /// FIFO shaping queue when `limits.maxActiveCommandBuffersPerContext` is reached (device queue only).
+        var pendingCBs: [QueuedCommandBuffer] = []
         /// Unique for this device's lifetime: a context recreated with the same id gets a new one.
         let gen: UInt64
         /// Optional pod-level quota group this context attached to via MTLV_OP_QUOTA_ATTACH.
@@ -422,11 +437,13 @@ final class MetalExecutor {
         let job = Unmanaged<MtlvCBJob>.fromOpaque(user).takeRetainedValue()
         let msg = err != 0 ? (errMsg.map { String(cString: $0) } ?? "error") : nil
         job.deviceQueue.async {
+            job.ctx.activeCBs -= 1
             job.ctx.inFlight -= 1
             job.exec.stats.dispatches += Int(dispatches)
             if let msg { log("ctx \(job.ctx.id) cb \(seq) failed: \(msg)") }
             job.exec.writeStatus(job.ctx, seq: seq, slot: slot, failure: msg)
             job.done()
+            job.exec.drainPendingCommandBuffers(job.ctx)
         }
     }
 
@@ -602,6 +619,12 @@ final class MetalExecutor {
 
     func destroyContext(_ id: UInt32) {
         guard let ctx = contexts.removeValue(forKey: id) else { return }
+        if !ctx.pendingCBs.isEmpty {
+            let queued = ctx.pendingCBs
+            ctx.pendingCBs.removeAll()
+            ctx.inFlight -= queued.count
+            for item in queued { item.done() }
+        }
         if let g = ctx.quotaGroup {
             g.liveContexts = max(0, g.liveContexts - 1)
             ctx.quotaGroup = nil
@@ -909,24 +932,44 @@ final class MetalExecutor {
             writeStatus(ctx, seq: seq, slot: slot, failure: "too many outstanding command buffers (\(limits.maxInFlightPerContext))")
             return done()
         }
+        ctx.inFlight += 1
+        if ctx.activeCBs >= limits.effectiveMaxActiveCommandBuffersPerContext {
+            ctx.pendingCBs.append(Context.QueuedCommandBuffer(
+                payload: payload, seq: seq, slot: slot, deviceQueue: deviceQueue, done: done
+            ))
+            stats.hostEncodeNS += DispatchTime.now().uptimeNanoseconds - t0
+            return
+        }
+        dispatchCommandBuffer(ctx, payload: payload, seq: seq, slot: slot, deviceQueue: deviceQueue, done: done)
+        stats.hostEncodeNS += DispatchTime.now().uptimeNanoseconds - t0
+    }
+
+    private func dispatchCommandBuffer(_ ctx: Context, payload: Data, seq: UInt32, slot: UInt32,
+                                       deviceQueue: DispatchQueue, done: @escaping () -> Void) {
         if !MetalExecutor.executorsInProcess {
             guard let ex = mtlvExecutor(ctx, deviceQueue: deviceQueue) else {
+                ctx.inFlight -= 1
                 writeStatus(ctx, seq: seq, slot: slot, failure: "no executor process")
-                return done()
+                done()
+                drainPendingCommandBuffers(ctx)
+                return
             }
-            ctx.inFlight += 1
+            ctx.activeCBs += 1
+            ctx.peakActiveCBs = max(ctx.peakActiveCBs, ctx.activeCBs)
             ex.runMtlvCB(payload, seq: seq, slot: slot) { [weak self] cbSeq, cbSlot, err, msg, dispatches in
+                ctx.activeCBs -= 1
                 ctx.inFlight -= 1
                 self?.stats.dispatches += Int(dispatches)
                 if err != 0, let msg { log("ctx \(ctx.id) cb \(cbSeq) failed: \(msg)") }
                 self?.writeStatus(ctx, seq: cbSeq, slot: cbSlot, failure: err == 0 ? nil : (msg ?? "error"))
                 done()
+                self?.drainPendingCommandBuffers(ctx)
             }
-            stats.hostEncodeNS += DispatchTime.now().uptimeNanoseconds - t0
             return
         }
         let mv = inProcessMtlvExecutor(ctx, deviceQueue: deviceQueue)
-        ctx.inFlight += 1
+        ctx.activeCBs += 1
+        ctx.peakActiveCBs = max(ctx.peakActiveCBs, ctx.activeCBs)
         let job = MtlvCBJob(exec: self, ctx: ctx, deviceQueue: deviceQueue, done: done)
         ctx.msgQueue.async {
             payload.withUnsafeBytes { raw in
@@ -934,6 +977,15 @@ final class MetalExecutor {
                                    Unmanaged.passRetained(job).toOpaque())
             }
         }
-        stats.hostEncodeNS += DispatchTime.now().uptimeNanoseconds - t0
+    }
+
+    private func drainPendingCommandBuffers(_ ctx: Context) {
+        guard contexts[ctx.id] === ctx else { return }
+        let cap = limits.effectiveMaxActiveCommandBuffersPerContext
+        while ctx.activeCBs < cap, !ctx.pendingCBs.isEmpty {
+            let next = ctx.pendingCBs.removeFirst()
+            dispatchCommandBuffer(ctx, payload: next.payload, seq: next.seq, slot: next.slot,
+                                  deviceQueue: next.deviceQueue, done: next.done)
+        }
     }
 }

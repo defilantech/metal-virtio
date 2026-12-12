@@ -226,6 +226,15 @@ bin/container run --rm --gpus all --kernel /path/to/vmlinux-arm64-gpu \
   sampling and the ANE, which `mtlv` doesn't forward. I haven't tried it on the metal-cpp path.
 - **Small models pay for the boundary:** about 4 to 5% on generation for Qwen3-0.6B (2.6 ms per
   token), within noise from 8B up.
+- **Compute isolation on shared GPU nodes:** per-context `mvgpu-exec` processes isolate GPU memory,
+  crashes, and `MTLCommandQueue` encoding, and Metal preempts long compute grids across processes
+  with no extra contention overhead from `mvgpu-exec` over native two-process Metal. However, Metal
+  does not hard-partition GPU cores or expose per-process compute priority tiers: a co-located pod
+  saturating the GPU still raises an interactive pod's latency (measured on M6: 0.36 ms solo to
+  0.71 ms p50 under 5 ms bursts and 2.55 ms p50 / 6.17 ms p99 under 25 ms sustained compute,
+  matching native two-process Metal; [docs/results/2026-12-12-m6-contention/](docs/results/2026-12-12-m6-contention/README.md)).
+  `--gpu-ctx-max-active-cbs` bounds active Metal queue depth per context, while strict interactive
+  latency SLOs require separating batch and interactive workloads onto dedicated Mac nodes.
 - **Also missing:** pause/resume and save/restore with the device
   attached, a Kubernetes DRA (`DRAConsumableCapacity` + CDI) driver and one-pod-per-VM CRI runtime
   (capacity-aware scheduling and host-enforced pod quota grants are implemented via the device
@@ -282,7 +291,7 @@ not done, and how to report a problem privately. In short:
 | `poc/mlx/` | MLX on the metal-cpp runtime: the Linux patch, the guest build script, check and model programs. |
 | `scripts/`, `poc/memcheck.c`, `poc/execcheck.c` | Set up, run and reach the VM, probe region sizes, interleaved native vs VM `llama-bench`, the host-swap harness and its memory checkers. |
 | `.github/workflows/` | PR checks (`ci.yml`, `dco.yml`), automated releases (`release-please.yml`), and arm64 release artifacts (`release.yml`: llama.cpp image + guest kernels with build provenance). |
-| `container/` | Nine patches for apple/container 1.7.1: the device as a `VZInstanceExtension` and `--gpus`; the sandboxed executor; the security hardening; the `gpu-shm` region size; per-context sandboxed executors for `mtlv`; shared-memory region validation; per-container `--gpu-memory` budget; per-context memory/aperture/blob quotas; host-enforced Kubernetes pod quota grants. |
+| `container/` | Ten patches for apple/container 1.7.1: the device as a `VZInstanceExtension` and `--gpus`; the sandboxed executor; the security hardening; the `gpu-shm` region size; per-context sandboxed executors for `mtlv`; shared-memory region validation; per-container `--gpu-memory` budget; per-context memory/aperture/blob quotas; host-enforced Kubernetes pod quota grants; per-context active command-buffer shaping. |
 | `kernel/` | Guest kernels for container VMs: apple/containerization's `config-arm64` plus `CONFIG_DRM_VIRTIO_GPU`, and a Kubernetes-node fragment. |
 | `k8s/` | LLMKube on a Mac node: images, capacity-aware device plugin (`device-plugin/`), manifests, benchmarks, and joining an existing cluster. |
 | `docs/` | Design, Kubernetes GPU scheduling guide ([k8s-gpu-scheduling.md](docs/k8s-gpu-scheduling.md)), results and raw outputs. |

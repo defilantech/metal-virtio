@@ -29,6 +29,10 @@ struct Limits {
     var maxRequestBytes = 64 << 20
     /// Command buffers a context may have outstanding.
     var maxInFlightPerContext = 32
+    /// Optional per-context cap on command buffers dispatched concurrently to Metal/mvgpu-exec.
+    /// Additional submitted command buffers (up to `maxInFlightPerContext`) wait in a host FIFO queue
+    /// rather than failing, smoothing queue depth against co-located interactive contexts.
+    var maxActiveCommandBuffersPerContext: Int? = nil
     /// Libraries, pipelines and events one context may hold (compiles in flight count too).
     var maxObjectsPerContext = 4096
 
@@ -43,12 +47,19 @@ struct Limits {
         return maxBlobBytes
     }
 
+    /// Effective per-context active command-buffer cap (clamped into 1...maxInFlightPerContext).
+    var effectiveMaxActiveCommandBuffersPerContext: Int {
+        guard let cap = maxActiveCommandBuffersPerContext else { return maxInFlightPerContext }
+        return min(maxInFlightPerContext, max(1, cap))
+    }
+
     /// Short description of any configured per-context quotas, for startup/attach logs.
     var contextQuotaSummary: String? {
         var parts: [String] = []
         if let m = maxBytesPerContext { parts.append("mem=\(Limits.formatBytes(m))") }
         if let a = maxApertureBytesPerContext { parts.append("aperture=\(Limits.formatBytes(a))") }
         if let b = maxBlobsPerContext { parts.append("blobs=\(b)") }
+        if let c = maxActiveCommandBuffersPerContext { parts.append("active-cbs=\(c)") }
         if quotaAdminKey != nil { parts.append("pod-grants=required") }
         return parts.isEmpty ? nil : parts.joined(separator: ",")
     }

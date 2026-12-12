@@ -1,0 +1,508 @@
+From e6a83c6a41ef5233322fbaa8b2bf74430a8e7862 Mon Sep 17 00:00:00 2001
+From: Christopher Maher <chris@mahercode.io>
+Date: Sat, 12 Dec 2026 12:22:39 -0800
+Subject: [PATCH] Add per-context active command-buffer shaping
+
+Adds optional per-context host command-buffer shaping so a noisy context cannot flood its executor queue ahead of co-located interactive contexts:
+
+- Sync ContainerMetalGPU (Limits.swift, MetalExecutor.swift) with metal-virtio.
+- Add --gpu-ctx-max-active-cbs to container run/create and container machine create, and gpu-ctx-max-active-cbs to container machine set.
+- Queue additional command buffers up to maxInFlightPerContext in FIFO order on the host device queue rather than failing submissions, and drain queued buffers cleanly on destroy or reset.
+---
+ .../Machine/MachineCreate.swift               | 10 +++
+ Sources/ContainerMetalGPU/Limits.swift        | 11 ++++
+ Sources/ContainerMetalGPU/MetalExecutor.swift | 64 +++++++++++++++++--
+ .../ContainerMetalGPU/MetalGPUExtension.swift | 11 ++++
+ .../ContainerPersistence/MachineConfig.swift  | 24 +++++++
+ .../Container/ContainerConfiguration.swift    |  4 ++
+ .../ContainerAPIService/Client/Flags.swift    | 14 ++++
+ .../ContainerAPIService/Client/Utility.swift  |  8 +++
+ .../Server/MachinesService.swift              |  1 +
+ .../RuntimeLinux/Server/RuntimeService.swift  |  4 ++
+ 10 files changed, 145 insertions(+), 6 deletions(-)
+
+diff --git a/Sources/ContainerCommands/Machine/MachineCreate.swift b/Sources/ContainerCommands/Machine/MachineCreate.swift
+index 1777d13..3de1988 100644
+--- a/Sources/ContainerCommands/Machine/MachineCreate.swift
++++ b/Sources/ContainerCommands/Machine/MachineCreate.swift
+@@ -110,6 +110,12 @@ extension Application {
+         )
+         public var gpuCtxBlobs: Int?
+ 
++        @Option(
++            name: .long,
++            help: "Per-context cap on active GPU command buffers dispatched concurrently (positive integer). Default: unshaped"
++        )
++        public var gpuCtxMaxActiveCBs: Int?
++
+         @Option(
+             name: .long,
+             help: "Path to a 32-byte raw or 64-hex admin key requiring host-enforced pod quota grants"
+@@ -141,6 +147,9 @@ extension Application {
+             if gpuCtxBlobs != nil && gpus == nil {
+                 throw ContainerizationError(.invalidArgument, message: "`--gpu-ctx-blobs` requires `--gpus`")
+             }
++            if gpuCtxMaxActiveCBs != nil && gpus == nil {
++                throw ContainerizationError(.invalidArgument, message: "`--gpu-ctx-max-active-cbs` requires `--gpus`")
++            }
+             if gpuQuotaAdminKey != nil && gpus == nil {
+                 throw ContainerizationError(.invalidArgument, message: "`--gpu-quota-admin-key` requires `--gpus`")
+             }
+@@ -175,6 +184,7 @@ extension Application {
+                     "gpu-ctx-memory": gpuCtxMemory,
+                     "gpu-ctx-aperture": gpuCtxAperture,
+                     "gpu-ctx-blobs": gpuCtxBlobs.map { "\($0)" },
++                    "gpu-ctx-max-active-cbs": gpuCtxMaxActiveCBs.map { "\($0)" },
+                     "gpu-quota-admin-key": resolvedQuotaAdminKey?.string,
+                 ].compactMapValues { $0 }
+             )
+diff --git a/Sources/ContainerMetalGPU/Limits.swift b/Sources/ContainerMetalGPU/Limits.swift
+index e09fb3b..6f40fe1 100644
+--- a/Sources/ContainerMetalGPU/Limits.swift
++++ b/Sources/ContainerMetalGPU/Limits.swift
+@@ -29,6 +29,10 @@ struct Limits {
+     var maxRequestBytes = 64 << 20
+     /// Command buffers a context may have outstanding.
+     var maxInFlightPerContext = 32
++    /// Optional per-context cap on command buffers dispatched concurrently to Metal/mvgpu-exec.
++    /// Additional submitted command buffers (up to `maxInFlightPerContext`) wait in a host FIFO queue
++    /// rather than failing, smoothing queue depth against co-located interactive contexts.
++    var maxActiveCommandBuffersPerContext: Int? = nil
+     /// Libraries, pipelines and events one context may hold (compiles in flight count too).
+     var maxObjectsPerContext = 4096
+ 
+@@ -43,12 +47,19 @@ struct Limits {
+         return maxBlobBytes
+     }
+ 
++    /// Effective per-context active command-buffer cap (clamped into 1...maxInFlightPerContext).
++    var effectiveMaxActiveCommandBuffersPerContext: Int {
++        guard let cap = maxActiveCommandBuffersPerContext else { return maxInFlightPerContext }
++        return min(maxInFlightPerContext, max(1, cap))
++    }
++
+     /// Short description of any configured per-context quotas, for startup/attach logs.
+     var contextQuotaSummary: String? {
+         var parts: [String] = []
+         if let m = maxBytesPerContext { parts.append("mem=\(Limits.formatBytes(m))") }
+         if let a = maxApertureBytesPerContext { parts.append("aperture=\(Limits.formatBytes(a))") }
+         if let b = maxBlobsPerContext { parts.append("blobs=\(b)") }
++        if let c = maxActiveCommandBuffersPerContext { parts.append("active-cbs=\(c)") }
+         if quotaAdminKey != nil { parts.append("pod-grants=required") }
+         return parts.isEmpty ? nil : parts.joined(separator: ",")
+     }
+diff --git a/Sources/ContainerMetalGPU/MetalExecutor.swift b/Sources/ContainerMetalGPU/MetalExecutor.swift
+index 42bacd1..6f925f9 100644
+--- a/Sources/ContainerMetalGPU/MetalExecutor.swift
++++ b/Sources/ContainerMetalGPU/MetalExecutor.swift
+@@ -92,8 +92,23 @@ final class MetalExecutor {
+         var blobScope: BlobScope?
+         /// The guest path this context uses, latched on its first path-specific op.
+         var path: Path?
+-        /// Command buffers submitted to this context and not yet completed (device queue only).
++        /// A command buffer waiting in the host shaping queue until an active slot opens.
++        struct QueuedCommandBuffer {
++            let payload: Data
++            let seq: UInt32
++            let slot: UInt32
++            let deviceQueue: DispatchQueue
++            let done: () -> Void
++        }
++
++        /// Command buffers submitted to this context and not yet completed (active + queued, device queue only).
+         var inFlight = 0
++        /// Command buffers currently dispatched to the executor/Metal (device queue only).
++        var activeCBs = 0
++        /// High-water mark of `activeCBs` observed for this context (device queue only).
++        var peakActiveCBs = 0
++        /// FIFO shaping queue when `limits.maxActiveCommandBuffersPerContext` is reached (device queue only).
++        var pendingCBs: [QueuedCommandBuffer] = []
+         /// Unique for this device's lifetime: a context recreated with the same id gets a new one.
+         let gen: UInt64
+         /// Optional pod-level quota group this context attached to via MTLV_OP_QUOTA_ATTACH.
+@@ -422,11 +437,13 @@ final class MetalExecutor {
+         let job = Unmanaged<MtlvCBJob>.fromOpaque(user).takeRetainedValue()
+         let msg = err != 0 ? (errMsg.map { String(cString: $0) } ?? "error") : nil
+         job.deviceQueue.async {
++            job.ctx.activeCBs -= 1
+             job.ctx.inFlight -= 1
+             job.exec.stats.dispatches += Int(dispatches)
+             if let msg { log("ctx \(job.ctx.id) cb \(seq) failed: \(msg)") }
+             job.exec.writeStatus(job.ctx, seq: seq, slot: slot, failure: msg)
+             job.done()
++            job.exec.drainPendingCommandBuffers(job.ctx)
+         }
+     }
+ 
+@@ -602,6 +619,12 @@ final class MetalExecutor {
+ 
+     func destroyContext(_ id: UInt32) {
+         guard let ctx = contexts.removeValue(forKey: id) else { return }
++        if !ctx.pendingCBs.isEmpty {
++            let queued = ctx.pendingCBs
++            ctx.pendingCBs.removeAll()
++            ctx.inFlight -= queued.count
++            for item in queued { item.done() }
++        }
+         if let g = ctx.quotaGroup {
+             g.liveContexts = max(0, g.liveContexts - 1)
+             ctx.quotaGroup = nil
+@@ -909,24 +932,44 @@ final class MetalExecutor {
+             writeStatus(ctx, seq: seq, slot: slot, failure: "too many outstanding command buffers (\(limits.maxInFlightPerContext))")
+             return done()
+         }
++        ctx.inFlight += 1
++        if ctx.activeCBs >= limits.effectiveMaxActiveCommandBuffersPerContext {
++            ctx.pendingCBs.append(Context.QueuedCommandBuffer(
++                payload: payload, seq: seq, slot: slot, deviceQueue: deviceQueue, done: done
++            ))
++            stats.hostEncodeNS += DispatchTime.now().uptimeNanoseconds - t0
++            return
++        }
++        dispatchCommandBuffer(ctx, payload: payload, seq: seq, slot: slot, deviceQueue: deviceQueue, done: done)
++        stats.hostEncodeNS += DispatchTime.now().uptimeNanoseconds - t0
++    }
++
++    private func dispatchCommandBuffer(_ ctx: Context, payload: Data, seq: UInt32, slot: UInt32,
++                                       deviceQueue: DispatchQueue, done: @escaping () -> Void) {
+         if !MetalExecutor.executorsInProcess {
+             guard let ex = mtlvExecutor(ctx, deviceQueue: deviceQueue) else {
++                ctx.inFlight -= 1
+                 writeStatus(ctx, seq: seq, slot: slot, failure: "no executor process")
+-                return done()
++                done()
++                drainPendingCommandBuffers(ctx)
++                return
+             }
+-            ctx.inFlight += 1
++            ctx.activeCBs += 1
++            ctx.peakActiveCBs = max(ctx.peakActiveCBs, ctx.activeCBs)
+             ex.runMtlvCB(payload, seq: seq, slot: slot) { [weak self] cbSeq, cbSlot, err, msg, dispatches in
++                ctx.activeCBs -= 1
+                 ctx.inFlight -= 1
+                 self?.stats.dispatches += Int(dispatches)
+                 if err != 0, let msg { log("ctx \(ctx.id) cb \(cbSeq) failed: \(msg)") }
+                 self?.writeStatus(ctx, seq: cbSeq, slot: cbSlot, failure: err == 0 ? nil : (msg ?? "error"))
+                 done()
++                self?.drainPendingCommandBuffers(ctx)
+             }
+-            stats.hostEncodeNS += DispatchTime.now().uptimeNanoseconds - t0
+             return
+         }
+         let mv = inProcessMtlvExecutor(ctx, deviceQueue: deviceQueue)
+-        ctx.inFlight += 1
++        ctx.activeCBs += 1
++        ctx.peakActiveCBs = max(ctx.peakActiveCBs, ctx.activeCBs)
+         let job = MtlvCBJob(exec: self, ctx: ctx, deviceQueue: deviceQueue, done: done)
+         ctx.msgQueue.async {
+             payload.withUnsafeBytes { raw in
+@@ -934,6 +977,15 @@ final class MetalExecutor {
+                                    Unmanaged.passRetained(job).toOpaque())
+             }
+         }
+-        stats.hostEncodeNS += DispatchTime.now().uptimeNanoseconds - t0
++    }
++
++    private func drainPendingCommandBuffers(_ ctx: Context) {
++        guard contexts[ctx.id] === ctx else { return }
++        let cap = limits.effectiveMaxActiveCommandBuffersPerContext
++        while ctx.activeCBs < cap, !ctx.pendingCBs.isEmpty {
++            let next = ctx.pendingCBs.removeFirst()
++            dispatchCommandBuffer(ctx, payload: next.payload, seq: next.seq, slot: next.slot,
++                                  deviceQueue: next.deviceQueue, done: next.done)
++        }
+     }
+ }
+diff --git a/Sources/ContainerMetalGPU/MetalGPUExtension.swift b/Sources/ContainerMetalGPU/MetalGPUExtension.swift
+index c5641d3..6f8dfaf 100644
+--- a/Sources/ContainerMetalGPU/MetalGPUExtension.swift
++++ b/Sources/ContainerMetalGPU/MetalGPUExtension.swift
+@@ -60,6 +60,7 @@ public final class MetalGPUExtension: VZInstanceExtension, @unchecked Sendable {
+         contextMemoryBudgetBytes: UInt64? = nil,
+         contextApertureBytes: UInt64? = nil,
+         contextBlobLimit: Int? = nil,
++        contextMaxActiveCBs: Int? = nil,
+         quotaAdminKeyPath: String? = nil
+     ) throws {
+         guard let device = MTLCreateSystemDefaultDevice() else { throw ProtocolError("no Metal device") }
+@@ -88,6 +89,12 @@ public final class MetalGPUExtension: VZInstanceExtension, @unchecked Sendable {
+             }
+             limits.maxBlobsPerContext = contextBlobLimit
+         }
++        if let contextMaxActiveCBs {
++            guard contextMaxActiveCBs > 0 else {
++                throw ContainerizationError(.invalidArgument, message: "gpu-ctx-max-active-cbs must be greater than 0")
++            }
++            limits.maxActiveCommandBuffersPerContext = contextMaxActiveCBs
++        }
+         if let quotaAdminKeyPath {
+             do {
+                 limits.quotaAdminKey = try Limits.loadAdminKey(fromPath: quotaAdminKeyPath)
+@@ -137,6 +144,7 @@ public struct MetalGPUVirtualMachineManager: VirtualMachineManager {
+     let contextMemoryBudgetBytes: UInt64?
+     let contextApertureBytes: UInt64?
+     let contextBlobLimit: Int?
++    let contextMaxActiveCBs: Int?
+     let quotaAdminKeyPath: String?
+ 
+     public init(
+@@ -146,6 +154,7 @@ public struct MetalGPUVirtualMachineManager: VirtualMachineManager {
+         contextMemoryBudgetBytes: UInt64? = nil,
+         contextApertureBytes: UInt64? = nil,
+         contextBlobLimit: Int? = nil,
++        contextMaxActiveCBs: Int? = nil,
+         quotaAdminKeyPath: String? = nil,
+         logger: Logger? = nil
+     ) {
+@@ -155,6 +164,7 @@ public struct MetalGPUVirtualMachineManager: VirtualMachineManager {
+         self.contextMemoryBudgetBytes = contextMemoryBudgetBytes
+         self.contextApertureBytes = contextApertureBytes
+         self.contextBlobLimit = contextBlobLimit
++        self.contextMaxActiveCBs = contextMaxActiveCBs
+         self.quotaAdminKeyPath = quotaAdminKeyPath
+         if let logger {
+             metalGPULogSink = { line in logger.info("\(line)") }
+@@ -170,6 +180,7 @@ public struct MetalGPUVirtualMachineManager: VirtualMachineManager {
+                 contextMemoryBudgetBytes: contextMemoryBudgetBytes,
+                 contextApertureBytes: contextApertureBytes,
+                 contextBlobLimit: contextBlobLimit,
++                contextMaxActiveCBs: contextMaxActiveCBs,
+                 quotaAdminKeyPath: quotaAdminKeyPath
+             )
+         )
+diff --git a/Sources/ContainerPersistence/MachineConfig.swift b/Sources/ContainerPersistence/MachineConfig.swift
+index 2d91f4c..7d3939f 100644
+--- a/Sources/ContainerPersistence/MachineConfig.swift
++++ b/Sources/ContainerPersistence/MachineConfig.swift
+@@ -68,6 +68,8 @@ public struct MachineConfig: Codable, Sendable {
+     public let gpuCtxAperture: MemorySize?
+     /// Optional per-context blob count quota inside a shared VM.
+     public let gpuCtxBlobs: Int?
++    /// Optional per-context cap on command buffers concurrently dispatched to Metal.
++    public let gpuCtxMaxActiveCBs: Int?
+     /// Optional host path to a 32-byte raw or 64-hex admin key requiring pod quota grants.
+     public let gpuQuotaAdminKeyPath: FilePath?
+ 
+@@ -86,6 +88,7 @@ public struct MachineConfig: Codable, Sendable {
+         case gpuCtxMemory
+         case gpuCtxAperture
+         case gpuCtxBlobs
++        case gpuCtxMaxActiveCBs
+         case gpuQuotaAdminKeyPath
+     }
+ 
+@@ -102,6 +105,7 @@ public struct MachineConfig: Codable, Sendable {
+         ("gpu-ctx-memory", "<size>", "Per-context GPU memory quota on a shared VM (e.g., 4G, 512M). Empty value resets to uncapped beyond gpu-memory."),
+         ("gpu-ctx-aperture", "<size>", "Per-context shared-memory aperture quota on a shared VM (e.g., 4G, 2G). Empty value resets to full gpu-shm."),
+         ("gpu-ctx-blobs", "<count>", "Per-context live blob limit on a shared VM (positive integer). Empty value resets to the VM-wide limit."),
++        ("gpu-ctx-max-active-cbs", "<count>", "Per-context cap on active GPU command buffers dispatched concurrently (positive integer). Empty value disables host CB shaping."),
+         ("gpu-quota-admin-key", "<path>", "Path to a 32-byte raw or 64-hex admin key requiring host-enforced pod quota grants. Empty value disables pod grant enforcement."),
+     ]
+ 
+@@ -117,6 +121,7 @@ public struct MachineConfig: Codable, Sendable {
+         gpuCtxMemory: MemorySize? = nil,
+         gpuCtxAperture: MemorySize? = nil,
+         gpuCtxBlobs: Int? = nil,
++        gpuCtxMaxActiveCBs: Int? = nil,
+         gpuQuotaAdminKeyPath: FilePath? = nil
+     ) throws {
+         self.cpus = cpus ?? Self.defaultCPUs
+@@ -130,6 +135,7 @@ public struct MachineConfig: Codable, Sendable {
+         self.gpuCtxMemory = gpuCtxMemory
+         self.gpuCtxAperture = gpuCtxAperture
+         self.gpuCtxBlobs = gpuCtxBlobs
++        self.gpuCtxMaxActiveCBs = gpuCtxMaxActiveCBs
+         self.gpuQuotaAdminKeyPath = gpuQuotaAdminKeyPath
+ 
+         try self.validate()
+@@ -152,6 +158,7 @@ public struct MachineConfig: Codable, Sendable {
+         let gpuCtxMemory = try container.decodeIfPresent(MemorySize.self, forKey: .gpuCtxMemory)
+         let gpuCtxAperture = try container.decodeIfPresent(MemorySize.self, forKey: .gpuCtxAperture)
+         let gpuCtxBlobs = try container.decodeIfPresent(Int.self, forKey: .gpuCtxBlobs)
++        let gpuCtxMaxActiveCBs = try container.decodeIfPresent(Int.self, forKey: .gpuCtxMaxActiveCBs)
+         let gpuQuotaAdminKeyPath = try container.decodeIfPresent(String.self, forKey: .gpuQuotaAdminKeyPath).map { FilePath($0) }
+ 
+         try self.init(
+@@ -166,6 +173,7 @@ public struct MachineConfig: Codable, Sendable {
+             gpuCtxMemory: gpuCtxMemory,
+             gpuCtxAperture: gpuCtxAperture,
+             gpuCtxBlobs: gpuCtxBlobs,
++            gpuCtxMaxActiveCBs: gpuCtxMaxActiveCBs,
+             gpuQuotaAdminKeyPath: gpuQuotaAdminKeyPath)
+     }
+ 
+@@ -182,6 +190,7 @@ public struct MachineConfig: Codable, Sendable {
+         try container.encodeIfPresent(gpuCtxMemory, forKey: .gpuCtxMemory)
+         try container.encodeIfPresent(gpuCtxAperture, forKey: .gpuCtxAperture)
+         try container.encodeIfPresent(gpuCtxBlobs, forKey: .gpuCtxBlobs)
++        try container.encodeIfPresent(gpuCtxMaxActiveCBs, forKey: .gpuCtxMaxActiveCBs)
+         try container.encodeIfPresent(gpuQuotaAdminKeyPath?.string, forKey: .gpuQuotaAdminKeyPath)
+     }
+ 
+@@ -243,6 +252,14 @@ public struct MachineConfig: Codable, Sendable {
+                 )
+             }
+         }
++        if let gpuCtxMaxActiveCBs = self.gpuCtxMaxActiveCBs {
++            guard gpuCtxMaxActiveCBs > 0 else {
++                throw ContainerizationError(
++                    .invalidArgument,
++                    message: "invalid gpu-ctx-max-active-cbs value '\(gpuCtxMaxActiveCBs)'. Must be a positive integer."
++                )
++            }
++        }
+     }
+ 
+     /// Validate that a GPU shared-memory region size can map in the guest's 64-bit PCI MMIO window
+@@ -323,6 +340,12 @@ extension MachineConfig {
+         } else {
+             gpuCtxBlobs = self.gpuCtxBlobs
+         }
++        let gpuCtxMaxActiveCBs: Int?
++        if let raw = kwargs["gpu-ctx-max-active-cbs"] {
++            gpuCtxMaxActiveCBs = raw.isEmpty ? nil : try Self.parseInt(raw, for: "gpu-ctx-max-active-cbs")
++        } else {
++            gpuCtxMaxActiveCBs = self.gpuCtxMaxActiveCBs
++        }
+         let gpuQuotaAdminKeyPath: FilePath?
+         if let raw = kwargs["gpu-quota-admin-key"] {
+             gpuQuotaAdminKeyPath = raw.isEmpty ? nil : FilePath(raw)
+@@ -349,6 +372,7 @@ extension MachineConfig {
+             gpuCtxMemory: gpuCtxMemory,
+             gpuCtxAperture: gpuCtxAperture,
+             gpuCtxBlobs: gpuCtxBlobs,
++            gpuCtxMaxActiveCBs: gpuCtxMaxActiveCBs,
+             gpuQuotaAdminKeyPath: gpuQuotaAdminKeyPath
+         )
+     }
+diff --git a/Sources/ContainerResource/Container/ContainerConfiguration.swift b/Sources/ContainerResource/Container/ContainerConfiguration.swift
+index eaacaa3..08dbc48 100644
+--- a/Sources/ContainerResource/Container/ContainerConfiguration.swift
++++ b/Sources/ContainerResource/Container/ContainerConfiguration.swift
+@@ -60,6 +60,8 @@ public struct ContainerConfiguration: Sendable, Codable {
+     public var gpuCtxApertureBytes: UInt64? = nil
+     /// Optional per-context live blob count quota (nil = VM-wide limit).
+     public var gpuCtxBlobs: Int? = nil
++    /// Optional per-context cap on command buffers dispatched concurrently to Metal.
++    public var gpuCtxMaxActiveCBs: Int? = nil
+     /// Optional host path to a 32-byte raw or 64-hex admin key requiring pod quota grants.
+     public var gpuQuotaAdminKeyPath: String? = nil
+     /// Enable SSH agent socket forwarding from host to container.
+@@ -109,6 +111,7 @@ public struct ContainerConfiguration: Sendable, Codable {
+         case gpuCtxMemoryBytes
+         case gpuCtxApertureBytes
+         case gpuCtxBlobs
++        case gpuCtxMaxActiveCBs
+         case gpuQuotaAdminKeyPath
+         case ssh
+         case readOnly
+@@ -154,6 +157,7 @@ public struct ContainerConfiguration: Sendable, Codable {
+         gpuCtxMemoryBytes = try container.decodeIfPresent(UInt64.self, forKey: .gpuCtxMemoryBytes)
+         gpuCtxApertureBytes = try container.decodeIfPresent(UInt64.self, forKey: .gpuCtxApertureBytes)
+         gpuCtxBlobs = try container.decodeIfPresent(Int.self, forKey: .gpuCtxBlobs)
++        gpuCtxMaxActiveCBs = try container.decodeIfPresent(Int.self, forKey: .gpuCtxMaxActiveCBs)
+         gpuQuotaAdminKeyPath = try container.decodeIfPresent(String.self, forKey: .gpuQuotaAdminKeyPath)
+         ssh = try container.decodeIfPresent(Bool.self, forKey: .ssh) ?? false
+         readOnly = try container.decodeIfPresent(Bool.self, forKey: .readOnly) ?? false
+diff --git a/Sources/Services/ContainerAPIService/Client/Flags.swift b/Sources/Services/ContainerAPIService/Client/Flags.swift
+index 1a6e881..5c7af16 100644
+--- a/Sources/Services/ContainerAPIService/Client/Flags.swift
++++ b/Sources/Services/ContainerAPIService/Client/Flags.swift
+@@ -415,6 +415,12 @@ public struct Flags {
+         )
+         public var gpuCtxBlobs: Int?
+ 
++        @Option(
++            name: .long,
++            help: "Per-context cap on active GPU command buffers dispatched concurrently (positive integer). Default: unshaped"
++        )
++        public var gpuCtxMaxActiveCBs: Int?
++
+         @Option(
+             name: .long,
+             help: .init("Path to a 32-byte raw or 64-hex admin key requiring host-enforced pod quota grants", valueName: "path"),
+@@ -490,6 +496,14 @@ public struct Flags {
+                     throw ValidationError("invalid `--gpu-ctx-blobs` '\(gpuCtxBlobs)': must be greater than 0")
+                 }
+             }
++            if let gpuCtxMaxActiveCBs {
++                if gpus == nil {
++                    throw ValidationError("`--gpu-ctx-max-active-cbs` requires `--gpus`")
++                }
++                guard gpuCtxMaxActiveCBs > 0 else {
++                    throw ValidationError("invalid `--gpu-ctx-max-active-cbs` '\(gpuCtxMaxActiveCBs)': must be greater than 0")
++                }
++            }
+             if gpuQuotaAdminKey != nil && gpus == nil {
+                 throw ValidationError("`--gpu-quota-admin-key` requires `--gpus`")
+             }
+diff --git a/Sources/Services/ContainerAPIService/Client/Utility.swift b/Sources/Services/ContainerAPIService/Client/Utility.swift
+index 0654310..68fbee6 100644
+--- a/Sources/Services/ContainerAPIService/Client/Utility.swift
++++ b/Sources/Services/ContainerAPIService/Client/Utility.swift
+@@ -89,6 +89,7 @@ public struct Utility {
+         var gpuCtxMemoryBytes: UInt64?
+         var gpuCtxApertureBytes: UInt64?
+         var gpuCtxBlobs: Int?
++        var gpuCtxMaxActiveCBs: Int?
+         var gpuQuotaAdminKeyPath: String?
+         if management.gpus != nil {
+             try MachineConfig.validateGPUShm(
+@@ -122,6 +123,12 @@ public struct Utility {
+                 }
+                 gpuCtxBlobs = count
+             }
++            if let count = management.gpuCtxMaxActiveCBs {
++                guard count > 0 else {
++                    throw ContainerizationError(.invalidArgument, message: "invalid --gpu-ctx-max-active-cbs '\(count)': must be greater than 0")
++                }
++                gpuCtxMaxActiveCBs = count
++            }
+             if let rawKeyPath = management.gpuQuotaAdminKey {
+                 gpuQuotaAdminKeyPath = try MachineConfig.validateQuotaAdminKeyPath(rawKeyPath).string
+             }
+@@ -250,6 +257,7 @@ public struct Utility {
+         config.gpuCtxMemoryBytes = gpuCtxMemoryBytes
+         config.gpuCtxApertureBytes = gpuCtxApertureBytes
+         config.gpuCtxBlobs = gpuCtxBlobs
++        config.gpuCtxMaxActiveCBs = gpuCtxMaxActiveCBs
+         config.gpuQuotaAdminKeyPath = gpuQuotaAdminKeyPath
+ 
+         // Parse network specifications with properties
+diff --git a/Sources/Services/MachineAPIService/Server/MachinesService.swift b/Sources/Services/MachineAPIService/Server/MachinesService.swift
+index 689670f..b3337c4 100644
+--- a/Sources/Services/MachineAPIService/Server/MachinesService.swift
++++ b/Sources/Services/MachineAPIService/Server/MachinesService.swift
+@@ -371,6 +371,7 @@ public actor MachinesService {
+             config.gpuCtxMemoryBytes = bootConfig.gpuCtxMemory?.toUInt64(unit: .bytes)
+             config.gpuCtxApertureBytes = bootConfig.gpuCtxAperture?.toUInt64(unit: .bytes)
+             config.gpuCtxBlobs = bootConfig.gpuCtxBlobs
++            config.gpuCtxMaxActiveCBs = bootConfig.gpuCtxMaxActiveCBs
+             if let keyPath = bootConfig.gpuQuotaAdminKeyPath {
+                 config.gpuQuotaAdminKeyPath = try MachineConfig.validateQuotaAdminKeyPath(keyPath.string).string
+             }
+diff --git a/Sources/Services/RuntimeLinux/Server/RuntimeService.swift b/Sources/Services/RuntimeLinux/Server/RuntimeService.swift
+index 32bffa8..94d7d34 100644
+--- a/Sources/Services/RuntimeLinux/Server/RuntimeService.swift
++++ b/Sources/Services/RuntimeLinux/Server/RuntimeService.swift
+@@ -203,6 +203,9 @@ public actor RuntimeService {
+                 if let ctxBlobs = config.gpuCtxBlobs, ctxBlobs <= 0 {
+                     throw ContainerizationError(.invalidArgument, message: "gpu-ctx-blobs must be greater than 0")
+                 }
++                if let maxCBs = config.gpuCtxMaxActiveCBs, maxCBs <= 0 {
++                    throw ContainerizationError(.invalidArgument, message: "gpu-ctx-max-active-cbs must be greater than 0")
++                }
+                 if let keyPath = config.gpuQuotaAdminKeyPath {
+                     try MetalGPUExtension.validateQuotaAdminKey(atPath: keyPath)
+                 }
+@@ -213,6 +216,7 @@ public actor RuntimeService {
+                     contextMemoryBudgetBytes: config.gpuCtxMemoryBytes,
+                     contextApertureBytes: config.gpuCtxApertureBytes,
+                     contextBlobLimit: config.gpuCtxBlobs,
++                    contextMaxActiveCBs: config.gpuCtxMaxActiveCBs,
+                     quotaAdminKeyPath: config.gpuQuotaAdminKeyPath,
+                     logger: self.log)
+             } else {
+-- 
+2.54.0 (Apple Git-157)
+

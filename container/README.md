@@ -1,7 +1,7 @@
 # apple/container with `--gpus`
 
 The metal-virtio device running inside apple/container instead of the standalone VZ host in
-`host/`. Nine patches against apple/container **1.7.1** (`a15b4609`, which pins containerization
+`host/`. Ten patches against apple/container **1.7.1** (`a15b4609`, which pins containerization
 **0.54.0**). Prototype.
 
 ## What the patches do
@@ -102,6 +102,14 @@ The metal-virtio device running inside apple/container instead of the standalone
   `MTLV_OP_SETUP` and `MTLV_OP_QUOTA_ATTACH` or admin `MTLV_OP_QUOTA_GRANT`/`REVOKE`), and all DRM
   contexts attached to the same 32-byte pod token share one memory, aperture, blob-count, and
   context-count `QuotaGroup`. See [../docs/k8s-gpu-scheduling.md](../docs/k8s-gpu-scheduling.md).
+
+`0010` adds per-context active command-buffer shaping:
+
+- Adds `--gpu-ctx-max-active-cbs <count>` to `container run/create` and `container machine create`,
+  and `gpu-ctx-max-active-cbs=<count>` to `container machine set` (empty value disables shaping).
+- Caps how many command buffers a context can have actively dispatched into Metal at once, queuing
+  additional submissions (up to `maxInFlightPerContext = 32`) in FIFO order on the host device
+  queue and draining queued buffers cleanly on destroy or reset.
 
 The guest needs a kernel with `CONFIG_DRM_VIRTIO_GPU`; container's default kernel (Kata's) doesn't
 have it. See [../kernel](../kernel).
