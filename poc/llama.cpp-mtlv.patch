@@ -1,6 +1,6 @@
-diff --git c/ggml/src/ggml-metal/CMakeLists.txt w/ggml/src/ggml-metal/CMakeLists.txt
+diff --git i/ggml/src/ggml-metal/CMakeLists.txt w/ggml/src/ggml-metal/CMakeLists.txt
 index 0ecc07c..3dc75c3 100644
---- c/ggml/src/ggml-metal/CMakeLists.txt
+--- i/ggml/src/ggml-metal/CMakeLists.txt
 +++ w/ggml/src/ggml-metal/CMakeLists.txt
 @@ -1,25 +1,59 @@
 -find_library(FOUNDATION_LIBRARY Foundation REQUIRED)
@@ -103,12 +103,12 @@ index 0ecc07c..3dc75c3 100644
              DEPENDS ${HEADERS_FOR_SRC} ../ggml-common.h ggml-metal-impl.h
                      kernels/${kind}.metal
              COMMENT "Generate embedded Metal library for ${kind}"
-diff --git c/ggml/src/ggml-metal/ggml-metal-context-mtlv.cpp w/ggml/src/ggml-metal/ggml-metal-context-mtlv.cpp
+diff --git i/ggml/src/ggml-metal/ggml-metal-context-mtlv.cpp w/ggml/src/ggml-metal/ggml-metal-context-mtlv.cpp
 new file mode 100644
-index 0000000..5432625
+index 0000000..6dbdc54
 --- /dev/null
 +++ w/ggml/src/ggml-metal/ggml-metal-context-mtlv.cpp
-@@ -0,0 +1,753 @@
+@@ -0,0 +1,834 @@
 +// ggml-metal-context-mtlv.cpp
 +//
 +// THROWAWAY POC: C++ translation of ggml-metal-context.m for Linux guests. Metal objects are
@@ -146,9 +146,11 @@ index 0000000..5432625
 +    mtlv::CommandBuffer * obj;
 +};
 +
-+// a pending async download: the GPU copies into `staging`, and synchronize() copies it to `dst`
++// a pending async download: either a staging copy or a direct zero-copy shared buffer view,
++// copied into `dst` in synchronize() once GPU work completes
 +struct ggml_metal_pending_read {
-+    mtlv::Buffer * staging;
++    mtlv::Buffer * buf;
++    size_t         offset;
 +    void         * dst;
 +    size_t         size;
 +};
@@ -202,6 +204,13 @@ index 0000000..5432625
 +    // the last command buffer queued into the Metal queue with operations relevant to the current Metal backend
 +    mtlv::CommandBuffer * cmd_buf_last;
 +
++    // coalesced blit command buffer for consecutive async transfers that cannot bypass the GPU
++    mtlv::CommandBuffer      * pending_blit_cb;
++    mtlv::BlitCommandEncoder * pending_blit_enc;
++
++    // max graph nodes per command buffer in the single-thread chunked path (MTLV_NODES_PER_CB, default 1024)
++    int n_nodes_chunk;
++
 +    // abort ggml_metal_graph_compute if callback returns true
 +    ggml_abort_callback abort_callback;
 +    void *              abort_callback_data;
@@ -220,9 +229,39 @@ index 0000000..5432625
 +
 +static void ggml_metal_release_pending_reads(ggml_metal_t ctx) {
 +    for (auto & pr : ctx->pending_reads) {
-+        pr.staging->release();
++        pr.buf->release();
 +    }
 +    ctx->pending_reads.clear();
++}
++
++static mtlv::BlitCommandEncoder * ggml_metal_ensure_pending_blit(ggml_metal_t ctx) {
++    if (!ctx->pending_blit_cb) {
++        mtlv::CommandQueue * queue = (mtlv::CommandQueue *) ggml_metal_device_get_queue(ctx->dev);
++        ctx->pending_blit_cb  = queue->commandBuffer();
++        ctx->pending_blit_enc = ctx->pending_blit_cb->blitCommandEncoder();
++    }
++    return ctx->pending_blit_enc;
++}
++
++static void ggml_metal_flush_pending_blit(ggml_metal_t ctx) {
++    if (!ctx->pending_blit_cb) {
++        return;
++    }
++
++    ctx->pending_blit_enc->endEncoding();
++    ctx->pending_blit_enc->release();
++    ctx->pending_blit_enc = nullptr;
++
++    ctx->pending_blit_cb->commit();
++    ctx->cmd_bufs_ext.push_back(ctx->pending_blit_cb);
++    ctx->cmd_buf_last = ctx->pending_blit_cb;
++    ctx->pending_blit_cb = nullptr;
++}
++
++static void ggml_metal_flush_deferred_reads(ggml_metal_t ctx) {
++    if (!ctx->pending_reads.empty()) {
++        ggml_metal_synchronize(ctx);
++    }
 +}
 +
 +// wait for a command buffer only if it was actually committed (waiting on an uncommitted buffer would block forever)
@@ -319,7 +358,17 @@ index 0000000..5432625
 +        res->cmd_bufs[i].obj = nullptr;
 +    }
 +
-+    res->cmd_buf_last = nullptr;
++    res->cmd_buf_last     = nullptr;
++    res->pending_blit_cb  = nullptr;
++    res->pending_blit_enc = nullptr;
++
++    res->n_nodes_chunk = 1024;
++    if (const char * val = getenv("MTLV_NODES_PER_CB")) {
++        const int parsed = atoi(val);
++        if (parsed > 0) {
++            res->n_nodes_chunk = parsed;
++        }
++    }
 +
 +    res->pipelines_ext = ggml_metal_pipelines_init();
 +
@@ -333,6 +382,16 @@ index 0000000..5432625
 +        if (ctx->cmd_bufs[i].obj) {
 +            ctx->cmd_bufs[i].obj->release();
 +        }
++    }
++
++    if (ctx->pending_blit_enc) {
++        ctx->pending_blit_enc->endEncoding();
++        ctx->pending_blit_enc->release();
++        ctx->pending_blit_enc = nullptr;
++    }
++    if (ctx->pending_blit_cb) {
++        ctx->pending_blit_cb->release();
++        ctx->pending_blit_cb = nullptr;
 +    }
 +
 +    for (mtlv::CommandBuffer * cmd_buf : ctx->cmd_bufs_ext) {
@@ -376,6 +435,8 @@ index 0000000..5432625
 +}
 +
 +void ggml_metal_synchronize(ggml_metal_t ctx) {
++    ggml_metal_flush_pending_blit(ctx);
++
 +    // wait for any backend operations to finish
 +    if (ctx->cmd_buf_last) {
 +        ctx->cmd_buf_last->waitUntilCompleted();
@@ -441,10 +502,10 @@ index 0000000..5432625
 +        ctx->cmd_bufs_ext.clear();
 +    }
 +
-+    // finish async downloads: the GPU wrote into shared staging buffers, copy them to the caller's memory
++    // finish async downloads: copy from staging or zero-copy shared buffers to the caller's memory
 +    for (auto & pr : ctx->pending_reads) {
-+        memcpy(pr.dst, pr.staging->contents(), pr.size);
-+        pr.staging->release();
++        memcpy(pr.dst, (const char *) pr.buf->contents() + pr.offset, pr.size);
++        pr.buf->release();
 +    }
 +    ctx->pending_reads.clear();
 +
@@ -462,13 +523,12 @@ index 0000000..5432625
 +}
 +
 +void ggml_metal_set_tensor_async(ggml_metal_t ctx, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
-+    // copy the source data into a shared (guest-visible) Metal buffer
-+    mtlv::Device * device = (mtlv::Device *) ggml_metal_device_get_obj(ctx->dev);
-+    mtlv::Buffer * buf_src = device->newBuffer(size, true);
++    if (size == 0) {
++        return;
++    }
 +
-+    GGML_ASSERT(buf_src && buf_src->contents());
-+
-+    memcpy(buf_src->contents(), data, size);
++    // ensure any deferred zero-copy reads complete before new writes touch GPU buffers
++    ggml_metal_flush_deferred_reads(ctx);
 +
 +    struct ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(tensor);
 +    if (bid_dst.metal == nullptr) {
@@ -477,34 +537,37 @@ index 0000000..5432625
 +
 +    bid_dst.offs += offset;
 +
-+    // queue the copy operation into the queue of the Metal context
-+    // this will be queued at the end, after any currently ongoing GPU operations
-+    mtlv::CommandQueue * queue = (mtlv::CommandQueue *) ggml_metal_device_get_queue(ctx->dev);
-+    mtlv::CommandBuffer * cmd_buf = queue->commandBuffer();
-+    mtlv::BlitCommandEncoder * encoder = cmd_buf->blitCommandEncoder();
++    mtlv::Buffer * dst_buf = (mtlv::Buffer *) bid_dst.metal;
 +
-+    encoder->copyFromBuffer(buf_src, 0, (mtlv::Buffer *) bid_dst.metal, bid_dst.offs, size);
++    // Fast path: when the destination is host-visible shared memory and no GPU work is queued
++    // (the common case at the start of every decode token after synchronize()), write directly
++    // without allocating a staging buffer or committing a blit command buffer.
++    if (dst_buf->isShared() && dst_buf->contents() != nullptr &&
++        ctx->cmd_buf_last == nullptr && ctx->pending_blit_cb == nullptr) {
++        memcpy((char *) dst_buf->contents() + bid_dst.offs, data, size);
++        return;
++    }
 +
-+    encoder->endEncoding();
-+    encoder->release();
-+    cmd_buf->commit();
++    // Slow path (private destination or GPU work still in flight): stage into a pooled shared
++    // buffer and coalesce consecutive async blits into one command buffer.
++    mtlv::Device * device = (mtlv::Device *) ggml_metal_device_get_obj(ctx->dev);
++    mtlv::Buffer * buf_src = device->newBuffer(size, true);
++
++    GGML_ASSERT(buf_src && buf_src->contents());
++
++    memcpy(buf_src->contents(), data, size);
++
++    mtlv::BlitCommandEncoder * encoder = ggml_metal_ensure_pending_blit(ctx);
++    encoder->copyFromBuffer(buf_src, 0, dst_buf, bid_dst.offs, size);
 +
 +    // keep the staging buffer alive until synchronize()
 +    ctx->buf_refs.push_back(buf_src);
-+
-+    // do not wait here for completion
-+    // instead, remember a reference to the command buffer and wait for it later if needed
-+    ctx->cmd_bufs_ext.push_back(cmd_buf);
-+    ctx->cmd_buf_last = cmd_buf;
 +}
 +
 +void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
-+    // the destination is guest memory, which the GPU cannot address: copy into a shared staging
-+    // buffer and finish the copy into `data` in ggml_metal_synchronize()
-+    mtlv::Device * device = (mtlv::Device *) ggml_metal_device_get_obj(ctx->dev);
-+    mtlv::Buffer * buf_dst = device->newBuffer(size, true);
-+
-+    GGML_ASSERT(buf_dst && buf_dst->contents());
++    if (size == 0) {
++        return;
++    }
 +
 +    struct ggml_metal_buffer_id bid_src = ggml_metal_get_buffer_id(tensor);
 +    if (bid_src.metal == nullptr) {
@@ -513,27 +576,38 @@ index 0000000..5432625
 +
 +    bid_src.offs += offset;
 +
-+    // queue the copy operation into the queue of the Metal context
-+    // this will be queued at the end, after any currently ongoing GPU operations
-+    mtlv::CommandQueue * queue = (mtlv::CommandQueue *) ggml_metal_device_get_queue(ctx->dev);
-+    mtlv::CommandBuffer * cmd_buf = queue->commandBuffer();
-+    mtlv::BlitCommandEncoder * encoder = cmd_buf->blitCommandEncoder();
++    mtlv::Buffer * src_buf = (mtlv::Buffer *) bid_src.metal;
 +
-+    encoder->copyFromBuffer((mtlv::Buffer *) bid_src.metal, bid_src.offs, buf_dst, 0, size);
++    // Fast path: shared buffers are already mapped in guest memory. If idle, copy immediately;
++    // if GPU work is in flight, defer the direct memcpy to synchronize() with no blit CB.
++    if (src_buf->isShared() && src_buf->contents() != nullptr) {
++        if (ctx->cmd_buf_last == nullptr && ctx->pending_blit_cb == nullptr) {
++            memcpy(data, (const char *) src_buf->contents() + bid_src.offs, size);
++            return;
++        }
++        src_buf->retain();
++        ctx->pending_reads.push_back({ src_buf, bid_src.offs, data, size });
++        return;
++    }
 +
-+    encoder->endEncoding();
-+    encoder->release();
-+    cmd_buf->commit();
++    // Private buffer: stage through a pooled shared buffer on the coalesced blit command buffer.
++    mtlv::Device * device = (mtlv::Device *) ggml_metal_device_get_obj(ctx->dev);
++    mtlv::Buffer * buf_dst = device->newBuffer(size, true);
 +
-+    ctx->pending_reads.push_back({ buf_dst, data, size });
++    GGML_ASSERT(buf_dst && buf_dst->contents());
 +
-+    // do not wait here for completion
-+    // instead, remember a reference to the command buffer and wait for it later if needed
-+    ctx->cmd_bufs_ext.push_back(cmd_buf);
-+    ctx->cmd_buf_last = cmd_buf;
++    mtlv::BlitCommandEncoder * encoder = ggml_metal_ensure_pending_blit(ctx);
++    encoder->copyFromBuffer(src_buf, bid_src.offs, buf_dst, 0, size);
++
++    ctx->pending_reads.push_back({ buf_dst, 0, data, size });
 +}
 +
 +bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, const struct ggml_tensor * src, struct ggml_tensor * dst) {
++    ggml_metal_flush_deferred_reads(ctx_src);
++    ggml_metal_flush_deferred_reads(ctx_dst);
++    ggml_metal_flush_pending_blit(ctx_src);
++    ggml_metal_flush_pending_blit(ctx_dst);
++
 +    struct ggml_metal_buffer_id bid_src = ggml_metal_get_buffer_id(src);
 +    struct ggml_metal_buffer_id bid_dst = ggml_metal_get_buffer_id(dst);
 +
@@ -587,6 +661,9 @@ index 0000000..5432625
 +    if (gf->n_nodes == 0) {
 +        return GGML_STATUS_SUCCESS;
 +    }
++
++    ggml_metal_flush_deferred_reads(ctx);
++    ggml_metal_flush_pending_blit(ctx);
 +
 +    // number of nodes encoded by the main thread (empirically determined)
 +    const int n_main = MAX(64, 0.1*gf->n_nodes);
@@ -649,7 +726,7 @@ index 0000000..5432625
 +        // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
 +        // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
 +        if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
-+            const int n_nodes_chunk = 256;
++            const int n_nodes_chunk = ctx->n_nodes_chunk;
 +
 +            for (int i0 = 0; i0 < gf->n_nodes; ) {
 +                // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
@@ -761,6 +838,8 @@ index 0000000..5432625
 +}
 +
 +void ggml_metal_event_record(ggml_metal_t ctx, ggml_metal_event_t ev) {
++    ggml_metal_flush_pending_blit(ctx);
++
 +    mtlv::CommandQueue * queue = (mtlv::CommandQueue *) ggml_metal_device_get_queue(ctx->dev);
 +    mtlv::CommandBuffer * cmd_buf = queue->commandBuffer();
 +
@@ -773,6 +852,8 @@ index 0000000..5432625
 +}
 +
 +void ggml_metal_event_wait(ggml_metal_t ctx, ggml_metal_event_t ev) {
++    ggml_metal_flush_pending_blit(ctx);
++
 +    mtlv::CommandQueue * queue = (mtlv::CommandQueue *) ggml_metal_device_get_queue(ctx->dev);
 +    mtlv::CommandBuffer * cmd_buf = queue->commandBuffer();
 +
@@ -862,7 +943,7 @@ index 0000000..5432625
 +void ggml_metal_capture_next_compute(ggml_metal_t ctx) {
 +    ctx->capture_compute = 1;
 +}
-diff --git c/ggml/src/ggml-metal/ggml-metal-device-mtlv.cpp w/ggml/src/ggml-metal/ggml-metal-device-mtlv.cpp
+diff --git i/ggml/src/ggml-metal/ggml-metal-device-mtlv.cpp w/ggml/src/ggml-metal/ggml-metal-device-mtlv.cpp
 new file mode 100644
 index 0000000..9d125b3
 --- /dev/null
@@ -2893,9 +2974,9 @@ index 0000000..9d125b3
 +
 +    return res;
 +}
-diff --git c/ggml/src/ggml-metal/ggml-metal.cpp w/ggml/src/ggml-metal/ggml-metal.cpp
+diff --git i/ggml/src/ggml-metal/ggml-metal.cpp w/ggml/src/ggml-metal/ggml-metal.cpp
 index bcd70c7..dd80dfb 100644
---- c/ggml/src/ggml-metal/ggml-metal.cpp
+--- i/ggml/src/ggml-metal/ggml-metal.cpp
 +++ w/ggml/src/ggml-metal/ggml-metal.cpp
 @@ -9,6 +9,7 @@
  #include "ggml-metal-ops.h"

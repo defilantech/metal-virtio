@@ -106,6 +106,15 @@ public:
     std::deque<CommandBufferImpl *> inflight;
     std::thread completer;
 
+    // lightweight host round-trip counters (printed at exit when MTLV_STATS=1)
+    std::atomic<uint64_t> stat_cmd_bufs{0};
+    std::atomic<uint64_t> stat_queries{0};
+    std::atomic<uint64_t> stat_queries_by_op[16]{};
+    std::atomic<uint64_t> stat_blobs_created{0};
+    std::atomic<uint64_t> stat_pool_hits{0};
+    std::atomic<uint64_t> stat_fence_waits{0};
+    bool stats_enabled = false;
+
     bool init();
     int blob_create(size_t size, bool mapped, Blob * b);
     void blob_free(Blob * b);
@@ -115,10 +124,37 @@ public:
     int32_t query(std::vector<uint8_t> & payload, std::vector<uint8_t> * out);
     void flush_ready_locked();
     void completion_loop();
+    void print_stats() const;
 };
 
 static DeviceImpl * g_device = nullptr;
 static std::mutex g_device_mu;
+
+static void mtlv_atexit_stats() {
+    if (g_device && g_device->stats_enabled) {
+        g_device->print_stats();
+    }
+}
+
+void DeviceImpl::print_stats() const {
+    fprintf(stderr,
+            "mtlv stats: cmd_bufs=%llu queries=%llu blobs_created=%llu pool_hits=%llu fence_waits=%llu "
+            "(setup=%llu lib=%llu names=%llu pipe=%llu ev_new=%llu ev_q=%llu free=%llu mem=%llu attach=%llu)\n",
+            (unsigned long long)stat_cmd_bufs.load(std::memory_order_relaxed),
+            (unsigned long long)stat_queries.load(std::memory_order_relaxed),
+            (unsigned long long)stat_blobs_created.load(std::memory_order_relaxed),
+            (unsigned long long)stat_pool_hits.load(std::memory_order_relaxed),
+            (unsigned long long)stat_fence_waits.load(std::memory_order_relaxed),
+            (unsigned long long)stat_queries_by_op[MTLV_OP_SETUP].load(std::memory_order_relaxed),
+            (unsigned long long)stat_queries_by_op[MTLV_OP_LIBRARY_NEW].load(std::memory_order_relaxed),
+            (unsigned long long)stat_queries_by_op[MTLV_OP_LIBRARY_NAMES].load(std::memory_order_relaxed),
+            (unsigned long long)stat_queries_by_op[MTLV_OP_PIPELINE_NEW].load(std::memory_order_relaxed),
+            (unsigned long long)stat_queries_by_op[MTLV_OP_EVENT_NEW].load(std::memory_order_relaxed),
+            (unsigned long long)stat_queries_by_op[MTLV_OP_EVENT_QUERY].load(std::memory_order_relaxed),
+            (unsigned long long)stat_queries_by_op[MTLV_OP_OBJECT_FREE].load(std::memory_order_relaxed),
+            (unsigned long long)stat_queries_by_op[MTLV_OP_MEMORY_INFO].load(std::memory_order_relaxed),
+            (unsigned long long)stat_queries_by_op[MTLV_OP_QUOTA_ATTACH].load(std::memory_order_relaxed));
+}
 
 static int64_t getparam(int fd, uint64_t p) {
     int v = 0;
@@ -148,6 +184,10 @@ static bool parse_quota_token(const char * hex, uint8_t out[32]) {
 }
 
 bool DeviceImpl::init() {
+    if (const char * st = getenv("MTLV_STATS"); st && st[0] && st[0] != '0') {
+        stats_enabled = true;
+        atexit(mtlv_atexit_stats);
+    }
     const char * node = getenv("MTLV_RENDER_NODE");
     fd = open(node ? node : "/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
     if (fd < 0) return false;
@@ -240,6 +280,7 @@ int DeviceImpl::blob_create(size_t size, bool mapped, Blob * b) {
         b->map = p;
     }
     allocated.fetch_add(b->size);
+    stat_blobs_created.fetch_add(1, std::memory_order_relaxed);
     return 0;
 }
 
@@ -279,8 +320,15 @@ int32_t DeviceImpl::query(std::vector<uint8_t> & payload, std::vector<uint8_t> *
     std::lock_guard<std::mutex> lk(query_mu);
     uint32_t seq = ++query_seq;
     memcpy(&payload[8], &seq, 4); // first body word of every query record is its seq
+    stat_queries.fetch_add(1, std::memory_order_relaxed);
+    if (payload.size() >= 4) {
+        uint32_t op = 0;
+        memcpy(&op, payload.data(), 4);
+        if (op < 16) stat_queries_by_op[op].fetch_add(1, std::memory_order_relaxed);
+    }
     int f = execbuf(payload, MTLV_RING_QUERY);
     wait_fence(f);
+    stat_fence_waits.fetch_add(1, std::memory_order_relaxed);
     const mtlv_reply * h = (const mtlv_reply *)reply.map;
     if (h->seq != seq) {
         fprintf(stderr, "mtlv: reply seq mismatch (%u != %u)\n", h->seq, seq);
@@ -455,6 +503,7 @@ public:
     bool done = false;
 
     explicit CommandBufferImpl(DeviceImpl * d) : dev(d) {
+        stream.reserve(4096);
         Rec r(stream, MTLV_OP_CB_BEGIN);
         r.u32(0); // cb seq, patched at submit
         r.u32(0); // status slot
@@ -547,6 +596,7 @@ void DeviceImpl::flush_ready_locked() {
         memcpy(&cb->stream[8], &seq32, 4);
         memcpy(&cb->stream[12], &slot, 4);
         cb->fence_fd = execbuf(cb->stream, MTLV_RING_CMD);
+        stat_cmd_bufs.fetch_add(1, std::memory_order_relaxed);
         cb->st = CommandBufferStatusScheduled;
         {
             std::lock_guard<std::mutex> lk(comp_mu);
@@ -566,6 +616,7 @@ void DeviceImpl::completion_loop() {
             inflight.pop_front();
         }
         wait_fence(cb->fence_fd);
+        stat_fence_waits.fetch_add(1, std::memory_order_relaxed);
         cb->fence_fd = -1;
         uint32_t slot = (uint32_t)cb->seq % MTLV_STATUS_SLOTS;
         const mtlv_status * s = (const mtlv_status *)((uint8_t *)status.map + slot * MTLV_STATUS_SLOT_SIZE);
@@ -730,6 +781,7 @@ Buffer * Device::newBuffer(size_t length, bool shared) {
             b->blob = it->second;
             dev->pool.erase(it);
             dev->pool_bytes -= sz;
+            dev->stat_pool_hits.fetch_add(1, std::memory_order_relaxed);
             return b;
         }
         length = sz;
