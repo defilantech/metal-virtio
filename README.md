@@ -217,9 +217,14 @@ bin/container run --rm --gpus all --kernel /path/to/vmlinux-arm64-gpu \
   check, EFI boot (the standalone VM) passes `validate()` over 8 GiB and stops about 55 ms after
   start, and direct boot brings virtio-gpu up without the region and reports no error. The guest
   page size
-  makes no difference. Weights stay out of the region, but the KV cache doesn't: with 8 GiB,
-  Qwen3.8-27B serves at a 98,304 context and fails cleanly at 131,072; with 16 GiB, Qwen4-35B-A3B
-  serves at 524,288.
+  makes no difference. Weights stay out of the region on both paths (`mtlv` copies weights into
+  host-private buffers, and `metal-cpp` places shared buffers >4 MiB or over 50% of the region in
+  Tier-2 host-backed `MTLBuffer`s outside the PCI BAR, streaming CPU reads/writes through a reusable
+  16 MiB staging blob and reclaiming guest shadow RAM on `didModifyRange:`). On `mtlv`, the KV cache
+  stays in the region: with 8 GiB, Qwen3.8-27B serves at a 98,304 context and fails cleanly at
+  131,072; with 16 GiB, Qwen4-35B-A3B serves at 524,288. On `metal-cpp` / MLX, both weights and
+  large KV caches live in Tier-2 host Metal memory bounded by host RAM / `--gpu-memory`, not the
+  PCI BAR window.
 - **Guest crashes under heavy host swap.** On the M6 (32 GB), guests sometimes crash when the host is
   deep in swap: module code reads back as zeros, a kernel stack end is overwritten, or a kernel
   pointer reads as NULL. It happens with no custom device attached (1 of 3 no-device runs in my first
@@ -305,7 +310,7 @@ not done, and how to report a problem privately. In short:
 | `poc/mlx/` | MLX on the metal-cpp runtime: the Linux patch, Mac/guest C++ and Python build scripts, `Dockerfile` + `build-image.sh` for Python `mlx` + `mlx-lm` containers, and check/model programs. |
 | `scripts/`, `poc/memcheck.c`, `poc/execcheck.c` | Set up, run and reach the VM, probe region sizes, interleaved native vs VM `llama-bench`, the host-swap harness and its memory checkers. |
 | `.github/workflows/` | PR checks (`ci.yml`, `dco.yml`), automated releases (`release-please.yml`), and arm64 release artifacts (`release.yml`: llama.cpp image + guest kernels with build provenance). |
-| `container/` | Eleven patches for apple/container 1.7.1: the device as a `VZInstanceExtension` and `--gpus`; the sandboxed executor; the security hardening; the `gpu-shm` region size; per-context sandboxed executors for `mtlv`; shared-memory region validation; per-container `--gpu-memory` budget; per-context memory/aperture/blob quotas; host-enforced Kubernetes pod quota grants; per-context active command-buffer shaping; `MsgExec` hot-path dispatch. |
+| `container/` | Twelve patches for apple/container 1.7.1: the device as a `VZInstanceExtension` and `--gpus`; the sandboxed executor; the security hardening; the `gpu-shm` region size; per-context sandboxed executors for `mtlv`; shared-memory region validation; per-container `--gpu-memory` budget; per-context memory/aperture/blob quotas; host-enforced Kubernetes pod quota grants; per-context active command-buffer shaping; `MsgExec` hot-path dispatch; `MsgExec` host-backed buffer transfer ops. |
 | `kernel/` | Guest kernels for container VMs: apple/containerization's `config-arm64` plus `CONFIG_DRM_VIRTIO_GPU`, and a Kubernetes-node fragment. |
 | `k8s/` | LLMKube on a Mac node: images, capacity-aware device plugin (`device-plugin/`), manifests, benchmarks, and joining an existing cluster. |
 | `docs/` | Design, Kubernetes GPU scheduling guide ([k8s-gpu-scheduling.md](docs/k8s-gpu-scheduling.md)), results and raw outputs. |

@@ -1,5 +1,5 @@
 diff --git i/CMakeLists.txt w/CMakeLists.txt
-index ece8f46..5eb524f 100644
+index ece8f46..8bdcc41 100644
 --- i/CMakeLists.txt
 +++ w/CMakeLists.txt
 @@ -73,7 +73,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
@@ -22,7 +22,7 @@ index ece8f46..5eb524f 100644
      set(MLX_METAL_VERSION 0)
    endif()
  
-@@ -233,7 +235,15 @@ if(MLX_BUILD_METAL)
+@@ -233,7 +235,16 @@ if(MLX_BUILD_METAL)
    target_include_directories(
      mlx PUBLIC $<BUILD_INTERFACE:${metal_cpp_SOURCE_DIR}>
                 $<INSTALL_INTERFACE:include/metal_cpp>)
@@ -30,6 +30,7 @@ index ece8f46..5eb524f 100644
 +  if(MLX_METAL_LINUX)
 +    # Keep the static metal-cpp runtime private to libmlx so Python extensions
 +    # (mlx.core) do not link a second copy alongside libmlx.so.
++    target_compile_definitions(mlx PRIVATE MLX_METAL_LINUX)
 +    target_link_libraries(mlx PRIVATE ${METAL_LIB} ${FOUNDATION_LIB}
 +                                      ${QUARTZ_LIB})
 +  else()
@@ -39,6 +40,45 @@ index ece8f46..5eb524f 100644
    if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
      find_library(IOKIT_LIB IOKit)
      target_link_libraries(mlx PRIVATE ${IOKIT_LIB})
+diff --git i/mlx/backend/common/load.cpp w/mlx/backend/common/load.cpp
+index b53c924..6892bf4 100644
+--- i/mlx/backend/common/load.cpp
++++ w/mlx/backend/common/load.cpp
+@@ -5,6 +5,9 @@
+ 
+ #include "mlx/primitives.h"
+ #include "mlx/scheduler.h"
++#ifdef MLX_METAL_LINUX
++#include <Metal/Metal.hpp>
++#endif
+ 
+ namespace {
+ 
+@@ -30,6 +33,9 @@ namespace mlx::core {
+ void Load::eval_cpu(const std::vector<array>& inputs, array& out) {
+   out.set_data(allocator::malloc(out.nbytes()));
+   auto read_task = [out_ptr = out.data<char>(),
++#ifdef MLX_METAL_LINUX
++                    out_buf = out.buffer().ptr(),
++#endif
+                     size = out.size(),
+                     itemsize = out.itemsize(),
+                     offset = offset_,
+@@ -49,6 +55,14 @@ void Load::eval_cpu(const std::vector<array>& inputs, array& out) {
+           break;
+       }
+     }
++#ifdef MLX_METAL_LINUX
++    // Flush Tier-2 host-backed weight buffers immediately after reading from disk so the
++    // guest shadow mapping is reclaimed before subsequent weight tensors load.
++    if (out_buf != nullptr && size * itemsize > 0) {
++      static_cast<MTL::Buffer*>(out_buf)->didModifyRange(
++          NS::Range::Make(0, size * itemsize));
++    }
++#endif
+   };
+   auto fut = io::thread_pool().enqueue(std::move(read_task)).share();
+   scheduler::enqueue(stream(), [fut = std::move(fut)]() { fut.get(); });
 diff --git i/mlx/backend/metal/CMakeLists.txt w/mlx/backend/metal/CMakeLists.txt
 index cccaad8..0704ec6 100644
 --- i/mlx/backend/metal/CMakeLists.txt
@@ -129,21 +169,22 @@ index 6c0c92f..e97814f 100644
      if (IOServiceGetMatchingServices(
              kIOMainPortDefault, IOServiceMatching("AGXAccelerator"), &it) !=
 diff --git i/mlx/backend/metal/device_info.cpp w/mlx/backend/metal/device_info.cpp
-index 3902e6b..0740581 100644
+index 3902e6b..27f332e 100644
 --- i/mlx/backend/metal/device_info.cpp
 +++ w/mlx/backend/metal/device_info.cpp
-@@ -1,6 +1,10 @@
+@@ -1,6 +1,11 @@
  // Copyright © 2026 Apple Inc.
  
 +#ifdef __APPLE__
  #include <sys/sysctl.h>
-+#else  // metal-cpp in a Linux VM: memory from sysconf, no iogpu limit
++#else  // metal-cpp in a Linux VM: memory from sysconf/host working set, no iogpu limit
++#include <algorithm>
 +#include <unistd.h>
 +#endif
  
  #include "mlx/backend/gpu/device_info.h"
  #include "mlx/backend/metal/device.h"
-@@ -33,10 +37,14 @@ device_info(int device_index) {
+@@ -33,10 +38,19 @@ device_info(int device_index) {
  
      size_t memsize = 0;
      size_t length = sizeof(memsize);
@@ -154,7 +195,12 @@ index 3902e6b..0740581 100644
 +    sysctlbyname("hw.memsize", &memsize, &length, NULL, 0);
      sysctlbyname("iogpu.rsrc_limit", &rsrc_limit, &length, NULL, 0);
 +#else
-+    memsize = (size_t)sysconf(_SC_PHYS_PAGES) * (size_t)sysconf(_SC_PAGESIZE);
++    // On Linux metal-cpp, large GPU buffers live in host Metal memory rather than guest RAM,
++    // so report at least recommendedMaxWorkingSetSize (already clamped by host --gpu-memory /
++    // pod quota) as memory_size.
++    size_t guest_ram = (size_t)sysconf(_SC_PHYS_PAGES) * (size_t)sysconf(_SC_PAGESIZE);
++    size_t host_rec = (size_t)raw_device->recommendedMaxWorkingSetSize();
++    memsize = std::max(guest_ram, host_rec);
 +    (void)length;
 +#endif
      if (rsrc_limit == 0) {

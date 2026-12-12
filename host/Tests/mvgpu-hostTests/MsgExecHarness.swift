@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import MsgExec
 
 /// Drives MsgExec (the metal-cpp executor) through its C API with hand-built MSG_BATCH bodies, the way a
@@ -11,6 +12,7 @@ final class MsgExecHarness {
         static func object(_ h: UInt64) -> Arg { Arg(kind: UInt8(ascii: "O"), bytes: le(h)) }
         static func objects(_ hs: [UInt64]) -> Arg { Arg(kind: UInt8(ascii: "A"), bytes: hs.flatMap { le($0) }) }
         static func cstring(_ s: String) -> Arg { Arg(kind: UInt8(ascii: "Z"), bytes: Array(s.utf8) + [0]) }
+        static func u32(_ v: UInt32) -> Arg { Arg(kind: UInt8(ascii: "V"), bytes: le(v)) }
         static func u64(_ v: UInt64) -> Arg { Arg(kind: UInt8(ascii: "V"), bytes: le(v)) }
         static func bool(_ v: Bool) -> Arg { Arg(kind: UInt8(ascii: "V"), bytes: [v ? 1 : 0]) }
         static func value(_ bytes: [UInt8]) -> Arg { Arg(kind: UInt8(ascii: "V"), bytes: bytes) }
@@ -49,12 +51,24 @@ final class MsgExecHarness {
     private var nextName: UInt32 = 1
     private var defs: [(UInt32, String)] = []
     private var nextHandle: UInt64 = 0x100
+    private final class BlobTable { var blobs: [UInt32: MTLBuffer] = [:] }
+    private let blobTable = BlobTable()
 
     init() {
-        ctx = msgexec_new({ _, _ in nil }, nil, queue)
+        let user = Unmanaged.passUnretained(blobTable).toOpaque()
+        ctx = msgexec_new({ user, res in
+            guard let user else { return nil }
+            let table = Unmanaged<BlobTable>.fromOpaque(user).takeUnretainedValue()
+            guard let buf = table.blobs[res] else { return nil }
+            return Unmanaged.passUnretained(buf).toOpaque()
+        }, user, queue)
     }
 
     deinit { msgexec_free(ctx) }
+
+    func registerBlob(_ res: UInt32, _ buffer: MTLBuffer) {
+        blobTable.blobs[res] = buffer
+    }
 
     /// A fresh guest-side handle for a result.
     func handle() -> UInt64 {
@@ -70,8 +84,8 @@ final class MsgExecHarness {
         Message(flags: 0, receiver: receiver, result: result, selector: sel, cls: nil, args: args)
     }
 
-    func function(_ name: String, result: UInt64 = 0, _ args: [Arg] = []) -> Message {
-        Message(flags: 2, receiver: 0, result: result, selector: name, cls: nil, args: args)
+    func function(_ name: String, receiver: UInt64 = 0, result: UInt64 = 0, _ args: [Arg] = []) -> Message {
+        Message(flags: 2, receiver: receiver, result: result, selector: name, cls: nil, args: args)
     }
 
     /// The MSG_BATCH body for these messages (and the name definitions they need for the first time).

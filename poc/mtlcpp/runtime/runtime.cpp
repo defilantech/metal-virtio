@@ -41,6 +41,7 @@ struct Proxy {
     uint64_t             length;
     int64_t              status;     // final command buffer status, -1 until known
     const char*          constant;   // an exported constant's name: resolved on first use, never freed
+    std::atomic<uint32_t> flags;     // MTLCPP_PROXY_* flags (Tier-2 host-backed buffer state)
 };
 
 std::mutex g_lock;
@@ -442,7 +443,7 @@ const char* mtlcpp_intern(const char* s) { return intern(s ? s : ""); }
 
 id mtlcpp_proxy_interned(uint64_t handle, const char* interned_cxx_class) {
     std::lock_guard<std::mutex> g(g_lock);
-    auto* p = new Proxy{nullptr, kMagicObject, handle, interned_cxx_class, {1}, nullptr, 0, -1, nullptr};
+    auto* p = new Proxy{nullptr, kMagicObject, handle, interned_cxx_class, {1}, nullptr, 0, -1, nullptr, {0}};
     if (handle) live_proxies()[handle] = p;
     return (id)p;
 }
@@ -498,6 +499,28 @@ void* mtlcpp_proxy_memory(const void* obj, uint64_t* len) {
     if (!p || p->magic != kMagicObject || !p->memory) return nullptr;
     if (len) *len = p->length;
     return p->memory;
+}
+
+void mtlcpp_proxy_set_length(const void* obj, uint64_t len) {
+    auto* p = (Proxy*)obj;
+    if (!p || p->magic != kMagicObject) return;
+    p->length = len;
+}
+
+uint64_t mtlcpp_proxy_length(const void* obj) {
+    auto* p = (const Proxy*)obj;
+    return p && p->magic == kMagicObject ? p->length : 0;
+}
+
+void mtlcpp_proxy_set_flags(const void* obj, uint32_t flags) {
+    auto* p = (Proxy*)obj;
+    if (!p || p->magic != kMagicObject) return;
+    p->flags.store(flags, std::memory_order_release);
+}
+
+uint32_t mtlcpp_proxy_flags(const void* obj) {
+    auto* p = (const Proxy*)obj;
+    return p && p->magic == kMagicObject ? p->flags.load(std::memory_order_acquire) : 0;
 }
 
 uint64_t mtlcpp_new_handle(void) { return g_next_handle++; }
@@ -674,7 +697,7 @@ void* MTLCopyAllDevices(void) { return c_function_object("MTLCopyAllDevices", "N
 // initializers can read them in any order, and they are never freed.
 
 #define MTLCPP_OBJECT_CONSTANT(name)                                                                   \
-    static Proxy  k_const_##name = {nullptr, kMagicObject, 0, "NS::String", {1 << 30}, nullptr, 0, -1, #name}; \
+    static Proxy  k_const_##name = {nullptr, kMagicObject, 0, "NS::String", {1 << 30}, nullptr, 0, -1, #name, {0}}; \
     extern "C" __attribute__((visibility("default"))) const void* const name = &k_const_##name;
 #define MTLCPP_INT_CONSTANT(name, value) extern "C" __attribute__((visibility("default"))) const long name = value;
 #include "mtlcpp_consts.inc"
