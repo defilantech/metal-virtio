@@ -227,10 +227,11 @@ bin/container run --rm --gpus all --kernel /path/to/vmlinux-arm64-gpu \
 - **Small models pay for the boundary:** about 4 to 5% on generation for Qwen3-0.6B (2.6 ms per
   token), within noise from 8B up.
 - **Also missing:** pause/resume and save/restore with the device
-  attached, per-pod GPU memory/aperture quotas inside a shared Kubernetes node VM, and bridged
-  networking for machines (joining a cluster takes a route via the Mac and a Calico setting, see
-  [k8s/join/](k8s/join/README.md)). The guest kernel needs `CONFIG_DRM_VIRTIO_GPU`, which
-  apple/container's default kernel lacks.
+  attached, capacity-aware Kubernetes scheduling and pod-level quota binding (per-context quotas
+  bound each DRM context today, but not multiple contexts opened by one hostile pod; tracked in #33),
+  and bridged networking for machines (joining a cluster takes a route via the Mac and a Calico
+  setting, see [k8s/join/](k8s/join/README.md)). The guest kernel needs `CONFIG_DRM_VIRTIO_GPU`,
+  which apple/container's default kernel lacks.
 
 ## Security model
 
@@ -280,7 +281,7 @@ not done, and how to report a problem privately. In short:
 | `poc/mlx/` | MLX on the metal-cpp runtime: the Linux patch, the guest build script, check and model programs. |
 | `scripts/`, `poc/memcheck.c`, `poc/execcheck.c` | Set up, run and reach the VM, probe region sizes, interleaved native vs VM `llama-bench`, the host-swap harness and its memory checkers. |
 | `.github/workflows/` | PR checks (`ci.yml`, `dco.yml`), automated releases (`release-please.yml`), and arm64 release artifacts (`release.yml`: llama.cpp image + guest kernels with build provenance). |
-| `container/` | Seven patches for apple/container 1.7.1: the device as a `VZInstanceExtension` and `--gpus`; the sandboxed executor; the security hardening; the `gpu-shm` region size; per-context sandboxed executors for `mtlv`; shared-memory region validation; per-container `--gpu-memory` budget. |
+| `container/` | Eight patches for apple/container 1.7.1: the device as a `VZInstanceExtension` and `--gpus`; the sandboxed executor; the security hardening; the `gpu-shm` region size; per-context sandboxed executors for `mtlv`; shared-memory region validation; per-container `--gpu-memory` budget; per-context memory/aperture/blob quotas. |
 | `kernel/` | Guest kernels for container VMs: apple/containerization's `config-arm64` plus `CONFIG_DRM_VIRTIO_GPU`, and a Kubernetes-node fragment. |
 | `k8s/` | LLMKube on a Mac node: images, manifests, benchmarks, and joining an existing cluster. |
 | `docs/` | Design, results and raw outputs. |

@@ -20,6 +20,9 @@ struct RunOptions {
     var maxExecutors: Int?
     var maxBlobGiB: UInt64?
     var gpuMemory: String?
+    var gpuCtxMemory: String?
+    var gpuCtxAperture: String?
+    var gpuCtxBlobs: Int?
 }
 
 func parseRun(_ args: ArraySlice<String>) -> RunOptions {
@@ -46,6 +49,9 @@ func parseRun(_ args: ArraySlice<String>) -> RunOptions {
         case "--max-executors": o.maxExecutors = Int(v())!
         case "--max-blob-gib": o.maxBlobGiB = UInt64(v())!
         case "--gpu-memory": o.gpuMemory = v()
+        case "--gpu-ctx-memory": o.gpuCtxMemory = v()
+        case "--gpu-ctx-aperture": o.gpuCtxAperture = v()
+        case "--gpu-ctx-blobs": o.gpuCtxBlobs = Int(v())!
         case "--no-gpu": o.noGPU = true
         default: fatalError("unknown option \(a)")
         }
@@ -151,6 +157,16 @@ func runVM(_ o: RunOptions) throws {
     if let raw = o.gpuMemory {
         limits.maxBlobBytes = try Limits.parseByteSize(raw)
     }
+    if let raw = o.gpuCtxMemory {
+        limits.maxBytesPerContext = try Limits.parseByteSize(raw)
+    }
+    if let raw = o.gpuCtxAperture {
+        limits.maxApertureBytesPerContext = try Limits.parseByteSize(raw)
+    }
+    if let n = o.gpuCtxBlobs {
+        guard n > 0 else { throw ProtocolError("--gpu-ctx-blobs must be positive") }
+        limits.maxBlobsPerContext = n
+    }
     try raiseFileLimit(for: limits)
     if !o.noGPU && !MetalExecutor.executorsInProcess {
         let exe = MetalExecutor.resolvedExecutorPath
@@ -161,7 +177,8 @@ func runVM(_ o: RunOptions) throws {
     }
     let gpu = try MetalVirtioGPU(shmSize: o.shmGB << 30, limits: limits)
     let config = try makeVMConfiguration(o, gpu: gpu)
-    log("vm: configuration valid (cpus=\(o.cpus) mem=\(o.memGB)GiB shm=\(o.shmGB)GiB gpu-mem=\(Limits.formatBytes(limits.maxBlobBytes)))")
+    let ctxQuota = limits.contextQuotaSummary.map { " ctx-quotas=\($0)" } ?? ""
+    log("vm: configuration valid (cpus=\(o.cpus) mem=\(o.memGB)GiB shm=\(o.shmGB)GiB gpu-mem=\(Limits.formatBytes(limits.maxBlobBytes))\(ctxQuota))")
     if o.validateOnly { exit(0) }
 
     let vmQueue = DispatchQueue(label: "mvgpu.vm")

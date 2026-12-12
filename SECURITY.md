@@ -31,11 +31,14 @@ network and memory), the device's process, and other guest contexts' GPU memory.
 - Limits per VM: 64 contexts, 32 executor processes, 16,384 blobs, GPU memory budget defaulting to
   the device's recommended working set (configurable per container/machine via `--gpu-memory` /
   `gpu-memory=...`), 64 MiB per request, 32 outstanding command buffers per context, and a command
-  queue per context. Crossing one fails that request. Blobs count until their memory is actually
-  freed in both the device and the executor that mapped them (a command buffer still running keeps
-  them), private `metal-cpp` allocations (buffers, textures, heaps, acceleration structures,
-  tensors) reserve against the same budget until deallocated, and destroying a context ends its
-  executor and releases its leases and any waiting work.
+  queue per context. For shared Kubernetes node VMs, optional per-context quotas (`--gpu-ctx-memory`
+  / `gpu-ctx-memory=...`, `--gpu-ctx-aperture` / `gpu-ctx-aperture=...`, and `--gpu-ctx-blobs` /
+  `gpu-ctx-blobs=...`) cap each context's GPU memory, mapped shared-memory aperture, and blob count
+  so one context cannot starve co-located contexts. Crossing any limit fails that request. Blobs
+  count until their memory is actually freed in both the device and the executor that mapped them
+  (a command buffer still running keeps them), private `metal-cpp` allocations (buffers, textures,
+  heaps, acceleration structures, tensors) reserve against the same budgets until deallocated, and
+  destroying a context ends its executor and releases its leases and any waiting work.
 - Ends a context's executor on destroy, on a guest reboot and when an id is reused (the socket
   closes, then SIGKILL after a short grace), and every executor at once when the device stops or its
   process exits (`exit`, SIGINT, SIGTERM, SIGHUP). If the device process is killed with SIGKILL,
@@ -106,8 +109,11 @@ network and memory), the device's process, and other guest contexts' GPU memory.
 - Guest shaders still reach the host's Metal shader compiler and GPU driver, as web content does
   through WebGPU.
 - The executor enters its sandbox with `sandbox_init`, which macOS has deprecated.
-- Per-context/per-pod GPU memory and aperture quotas inside a shared Kubernetes node VM are not yet
-  enforced (today the GPU memory budget is per VM).
+- Per-context quotas (`gpu-ctx-memory`, `gpu-ctx-aperture`, `gpu-ctx-blobs`) are enforced per DRM
+  context (`open("/dev/dri/renderD128")`), not per Kubernetes pod: they prevent accidental
+  starvation between co-located pods, but a hostile unprivileged pod on a shared node VM could still
+  open multiple render-node FDs to multiply its share unless paired with pod-level identity or
+  mediation (tracked in issue #33).
 - Executors run without Metal's on-disk shader cache (it is shared by every app of the user), so
   they recompile shaders.
 - Argument-table indexes are checked against Metal's per-function maximums (31 buffers, 128 textures,

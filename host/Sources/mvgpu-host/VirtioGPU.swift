@@ -114,7 +114,8 @@ final class MetalVirtioGPU: NSObject, VZCustomVirtioDeviceConfigurationDelegate,
         self.device = device
         device.delegate = self
         let regions = device.sharedMemoryRegions.map { "id=\($0.regionID) size=\($0.size >> 20)MiB" }
-        log("gpu: device created, shm regions: \(regions), memory budget: \(Limits.formatBytes(exec.limits.maxBlobBytes)), metal: \(exec.device.name)")
+        let ctxQuota = exec.limits.contextQuotaSummary.map { ", ctx-quotas: \($0)" } ?? ""
+        log("gpu: device created, shm regions: \(regions), memory budget: \(Limits.formatBytes(exec.limits.maxBlobBytes))\(ctxQuota), metal: \(exec.device.name)")
     }
 
     // MARK: VZCustomVirtioDeviceDelegate
@@ -324,10 +325,15 @@ final class MetalVirtioGPU: NSObject, VZCustomVirtioDeviceConfigurationDelegate,
             log("gpu: map res \(resID) at 0x\(String(offset, radix: 16)) rejected (alignment \(page) / region)")
             return respond(el, hdr, VGPU.respErrInvalidParameter)
         }
+        if let refused = exec.tryReserveAperture(for: res) {
+            log("gpu: map res \(resID) ctx \(res.owner) size=\(res.size) refused: \(refused)")
+            return respond(el, hdr, VGPU.respErrOutOfMemory)
+        }
         res.mapInFlight = true
         region.mapMemory(res.ptr, atOffset: offset, size: UInt64(res.size)) { error in
             res.mapInFlight = false
             if let error {
+                res.apertureLease = nil
                 log("gpu: mapMemory res \(resID) off=0x\(String(offset, radix: 16)) size=\(res.size) failed: \(error)")
                 self.respond(el, hdr, VGPU.respErrUnspec)
             } else {
@@ -380,6 +386,7 @@ final class MetalVirtioGPU: NSObject, VZCustomVirtioDeviceConfigurationDelegate,
                 self.pin(res)
             } else {
                 res.mappedOffset = nil
+                res.apertureLease = nil
             }
             then(error == nil)
             self.runTransitionWaiters(res)
