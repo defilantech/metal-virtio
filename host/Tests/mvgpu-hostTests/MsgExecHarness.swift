@@ -93,8 +93,12 @@ final class MsgExecHarness {
     /// Runs the messages as one batch and returns the reply for the last one (or the batch's error).
     @discardableResult
     func run(_ msgs: [Message]) -> Reply {
-        let body = body(msgs)
+        runPreEncoded(body(msgs))
+    }
 
+    /// Runs a pre-encoded MSG_BATCH body directly without encoding overhead.
+    @discardableResult
+    func runPreEncoded(_ body: [UInt8]) -> Reply {
         final class Box { var reply: Reply?; let done = DispatchSemaphore(value: 0) }
         let box = Box()
         let user = Unmanaged.passRetained(box).toOpaque()

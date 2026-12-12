@@ -1,0 +1,508 @@
+From d334f55eb3485309a3eaf6274c7b99cc4f7ecd57 Mon Sep 17 00:00:00 2001
+From: Christopher Maher <chris@mahercode.io>
+Date: Sat, 12 Dec 2026 13:43:24 -0800
+Subject: [PATCH] Add MsgExec fast-path dispatch for hot metal-cpp selectors
+
+Syncs MsgExec.m with metal-virtio to reduce per-message host CPU overhead for high-message-count metal-cpp workloads such as MLX:
+
+- Dispatch the 10 hottest Metal signatures directly through typed objc_msgSend calls after all allowlist, argument-type, object-class, and index-range checks pass.
+- Add a 1-entry MRU (class, method) cache on MXName and a verified protocol-conforming Class cache in arg_type_ok.
+- Avoid unconditional per-message stack zeroing and skip upfront batch NSData copying unless a blocking wait parks off-queue.
+---
+ Sources/MsgExec/MsgExec.m | 311 ++++++++++++++++++++++++++++++--------
+ 1 file changed, 251 insertions(+), 60 deletions(-)
+
+diff --git a/Sources/MsgExec/MsgExec.m b/Sources/MsgExec/MsgExec.m
+index 4b1adb0..61bccc5 100644
+--- a/Sources/MsgExec/MsgExec.m
++++ b/Sources/MsgExec/MsgExec.m
+@@ -42,15 +42,35 @@
+     ALLOC_TENSOR_DESC, // newTensorWithDescriptor:error:, newTensorWithDescriptor:attachments:error:
+ };
+ 
++// Direct objc_msgSend dispatch for the hottest Metal signatures, bypassing libffi after all
++// allowlist, argument-type, object-class, and index-range checks have passed.
++enum {
++    FAST_NONE = 0,
++    FAST_V_0,      // void (id, SEL)
++    FAST_O_0,      // id   (id, SEL)
++    FAST_V_O,      // void (id, SEL, id)
++    FAST_V_Q,      // void (id, SEL, uint64_t)
++    FAST_V_OQ,     // void (id, SEL, id, uint64_t)
++    FAST_V_QQ,     // void (id, SEL, uint64_t, uint64_t)
++    FAST_V_OQQ,    // void (id, SEL, id, uint64_t, uint64_t)
++    FAST_V_PQQ,    // void (id, SEL, const void*, uint64_t, uint64_t)
++    FAST_V_SIZE2,  // void (id, SEL, MTLSize, MTLSize)
++    FAST_V_OQOQQ,  // void (id, SEL, id, uint64_t, id, uint64_t, uint64_t)
++};
++
++typedef struct MXMethod MXMethod;
++
+ typedef struct {
+-    NSString* name;  // retained; nil while undefined
+-    SEL       sel;   // only for selector names on the allowlist
+-    Class     cls;   // only for classes metal-cpp names
+-    int       fn;    // runtime operation, for MTLCPP_MSG_FUNCTION
++    NSString* name;        // retained; nil while undefined
++    SEL       sel;         // only for selector names on the allowlist
++    Class     cls;         // only for classes metal-cpp names
++    int       fn;          // runtime operation, for MTLCPP_MSG_FUNCTION
++    Class     lastCls;     // MRU target class for this selector
++    MXMethod* lastMethod;  // cached method for lastCls
+ } MXName;
+ 
+ // One selector on one class, resolved once.
+-typedef struct {
++struct MXMethod {
+     Class              key_cls;  // object_getClass(target): the metaclass for class messages
+     SEL                key_sel;
+     BOOL               allowed;
+@@ -80,6 +100,7 @@
+     // names a type this Mac doesn't have, so the argument is refused (fail closed).
+     Protocol*          expectProto[kMaxArgs];
+     Class              expectClass[kMaxArgs];
++    Class              lastOkCls[kMaxArgs];  // fast-path cache for verified protocol-conforming Class
+     BOOL               expectBad[kMaxArgs];
+     // For an NSArray<P> argument (objargs): what every element must conform to.
+     Protocol*          elemProto[kMaxArgs];
+@@ -87,11 +108,12 @@
+     // without checking it, so a value argument with a rule must fall below argLimit.
+     uint8_t            argRule[kMaxArgs];
+     uint32_t           argLimit[kMaxArgs];
++    uint8_t            fastKind;
+     BOOL               useFFI;
+     ffi_cif            cif;
+     ffi_type*          atypes[kMaxArgs + 2];
+     void*              arena;  // ffi_type structs built for this method (a linked list)
+-} MXMethod;
++};
+ 
+ static void index_rules(MXMethod* m, id target, NSString* selName);
+ 
+@@ -581,7 +603,11 @@ static void method_insert(MXContext* ctx, MXMethod* m) {
+     Class k = object_getClass(target);
+     if (ctx->methodCap) {
+         for (size_t j = method_slot(k, sn->sel, ctx->methodCap); ctx->methods[j]; j = (j + 1) & (ctx->methodCap - 1))
+-            if (ctx->methods[j]->key_cls == k && ctx->methods[j]->key_sel == sn->sel) return ctx->methods[j];
++            if (ctx->methods[j]->key_cls == k && ctx->methods[j]->key_sel == sn->sel) {
++                sn->lastCls = k;
++                sn->lastMethod = ctx->methods[j];
++                return ctx->methods[j];
++            }
+     }
+     MXMethod* m = calloc(1, sizeof *m);
+     m->key_cls = k;
+@@ -668,6 +694,48 @@ static void method_insert(MXContext* ctx, MXMethod* m) {
+             ffi_type*   rt = ffi_for(&rp, &m->arena);
+             if (!rt) m->useFFI = NO;
+             if (m->useFFI && ffi_prep_cif(&m->cif, FFI_DEFAULT_ABI, m->nargs + 2, rt, m->atypes) != FFI_OK) m->useFFI = NO;
++            // Classify hottest exact signatures for direct objc_msgSend dispatch (no libffi overhead).
++            if (m->useFFI) {
++                const char* t0 = m->nargs > 0 ? m->type[0] : "";
++                const char* t1 = m->nargs > 1 ? m->type[1] : "";
++                const char* t2 = m->nargs > 2 ? m->type[2] : "";
++                const char* t3 = m->nargs > 3 ? m->type[3] : "";
++                const char* t4 = m->nargs > 4 ? m->type[4] : "";
++                BOOL        isQ0 = m->nargs > 0 && (t0[0] == 'Q' || t0[0] == 'q') && m->size[0] == 8;
++                BOOL        isQ1 = m->nargs > 1 && (t1[0] == 'Q' || t1[0] == 'q') && m->size[1] == 8;
++                BOOL        isQ2 = m->nargs > 2 && (t2[0] == 'Q' || t2[0] == 'q') && m->size[2] == 8;
++                BOOL        isQ4 = m->nargs > 4 && (t4[0] == 'Q' || t4[0] == 'q') && m->size[4] == 8;
++                BOOL        isO0 = m->nargs > 0 && t0[0] == '@' && t0[1] != '?';
++                BOOL        isO2 = m->nargs > 2 && t2[0] == '@' && t2[1] != '?';
++                BOOL        isP0 = m->nargs > 0 && t0[0] == '^' && m->size[0] == sizeof(void*);
++                if (m->ret == 'v') {
++                    if (m->nargs == 0) {
++                        m->fastKind = FAST_V_0;
++                    } else if (m->nargs == 1 && isO0) {
++                        m->fastKind = FAST_V_O;
++                    } else if (m->nargs == 1 && isQ0) {
++                        m->fastKind = FAST_V_Q;
++                    } else if (m->nargs == 2 && isO0 && isQ1) {
++                        m->fastKind = FAST_V_OQ;
++                    } else if (m->nargs == 2 && isQ0 && isQ1) {
++                        m->fastKind = FAST_V_QQ;
++                    } else if (m->nargs == 2 && m->size[0] == sizeof(MTLSize) && m->size[1] == sizeof(MTLSize) &&
++                               t0[0] == '{' && t1[0] == '{' &&
++                               ([sn->name isEqualToString:@"dispatchThreadgroups:threadsPerThreadgroup:"] ||
++                                [sn->name isEqualToString:@"dispatchThreads:threadsPerThreadgroup:"])) {
++                        m->fastKind = FAST_V_SIZE2;
++                    } else if (m->nargs == 3 && isO0 && isQ1 && isQ2) {
++                        m->fastKind = FAST_V_OQQ;
++                    } else if (m->nargs == 3 && isP0 && isQ1 && isQ2) {
++                        m->fastKind = FAST_V_PQQ;
++                    } else if (m->nargs == 5 && isO0 && isQ1 && isO2 &&
++                               (t3[0] == 'Q' || t3[0] == 'q') && m->size[3] == 8 && isQ4) {
++                        m->fastKind = FAST_V_OQOQQ;
++                    }
++                } else if (m->ret == '@' && m->nargs == 0 && m->retLen == sizeof(id)) {
++                    m->fastKind = FAST_O_0;
++                }
++            }
+             // Calls that block until the GPU (or another thread) gets somewhere run off the queue.
+             if (!isClassMsg && m->ret == 'v' && m->nargs == 0 && [target conformsToProtocol:@protocol(MTLCommandBuffer)] &&
+                 ([sn->name isEqualToString:@"waitUntilCompleted"] || [sn->name isEqualToString:@"waitUntilScheduled"]))
+@@ -678,6 +746,8 @@ static void method_insert(MXContext* ctx, MXMethod* m) {
+         }
+     }
+     method_insert(ctx, m);
++    sn->lastCls = k;
++    sn->lastMethod = m;
+     return m;
+ }
+ 
+@@ -951,10 +1021,16 @@ static void index_rules(MXMethod* m, id target, NSString* selName) {
+ }
+ 
+ // Whether o may be passed where m's argument i is declared (nil always may: Metal takes nil there).
+-static BOOL arg_type_ok(const MXMethod* m, uint32_t i, id o) {
++static inline BOOL arg_type_ok(MXMethod* m, uint32_t i, id o) {
+     if (!o) return YES;
+     if (m->expectBad[i]) return NO;
+-    if (m->expectProto[i]) return [o conformsToProtocol:m->expectProto[i]];
++    if (m->expectProto[i]) {
++        Class cls = object_getClass(o);
++        if (cls == m->lastOkCls[i]) return YES;
++        if (![o conformsToProtocol:m->expectProto[i]]) return NO;
++        if (!m->elemProto[i] && class_conformsToProtocol(cls, m->expectProto[i])) m->lastOkCls[i] = cls;
++        return YES;
++    }
+     if (m->expectClass[i] && ![o isKindOfClass:m->expectClass[i]]) return NO;
+     if (m->elemProto[i])  // Metal sends its own messages to each element, so each must be what it expects
+         for (id x in (NSArray*)o)
+@@ -1149,7 +1225,7 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
+     }
+     if (r->bad) return fail(reply, @"malformed arguments");
+ 
+-    [reply setLength:0];
++    if (want) [reply setLength:0];
+     MXName* sn = name_at(ctx, selId);
+     if (!sn) return fail(reply, [NSString stringWithFormat:@"undefined name id %u", selId]);
+ 
+@@ -1222,7 +1298,8 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
+     if (!sn->sel)
+         return fail(reply, [NSString stringWithFormat:@"%c[%@ %@] is not allowed", isClassMsg ? '+' : '-',
+                                                       isClassMsg ? cn->name : NSStringFromClass([target class]), sn->name]);
+-    MXMethod* m = method_for(ctx, target, isClassMsg, cn, sn);
++    Class     targetCls = object_getClass(target);
++    MXMethod* m = (sn->lastCls == targetCls) ? sn->lastMethod : method_for(ctx, target, isClassMsg, cn, sn);
+     if (!m->allowed)
+         return fail(reply, [NSString stringWithFormat:@"%c[%@ %@] is not allowed", isClassMsg ? '+' : '-',
+                                                       isClassMsg ? cn->name : NSStringFromClass([target class]), sn->name]);
+@@ -1236,13 +1313,14 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
+         return fail(reply, [NSString stringWithFormat:@"-%@ takes %u arguments, guest sent %u", sn->name, m->nargs, nargs]);
+     if (m->ret == '^') return fail(reply, [NSString stringWithFormat:@"-%@ returns a host pointer; not forwarded", sn->name]);
+ 
+-    id       outObjs[kMaxArgs] = {nil};
++    id       outObjs[kMaxArgs];
+     id       blocks[kMaxArgs];  // host blocks made for this call, released after it
+     uint32_t nblocks = 0;
+-    uint8_t* outBytes[kMaxArgs] = {NULL};  // buffers the host writes for the guest (getBytes)
+-    uint64_t outLen[kMaxArgs] = {0};
+-    id*      objArrays[kMaxArgs] = {NULL};  // object arrays built from handles, freed after the call
+-    id       temps[kMaxArgs] = {nil};       // objects made for this call (dispatch data), released after
++    uint8_t* outBytes[kMaxArgs];  // buffers the host writes for the guest (getBytes)
++    uint64_t outLen[kMaxArgs];
++    id*      objArrays[kMaxArgs];  // object arrays built from handles, freed after the call
++    id       temps[kMaxArgs];       // objects made for this call (dispatch data), released after
++    BOOL     hasOutObj = NO, hasOutBytes = NO, hasObjArray = NO, hasTemp = NO;
+     NSString* argError = nil;
+ #define FAIL_ARG(...)          \
+     do {                       \
+@@ -1273,7 +1351,7 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
+         case MTLCPP_ARG_VALUE: ok = m->valueOK[i]; break;
+         case MTLCPP_ARG_CSTRING:
+             if (raw[0] != 'r') break;  // const only: the host never writes into guest bytes
+-            if (!strcmp(t, "*")) {
++            if (t[0] == '*' && !t[1]) {
+                 ok = args[i].len > 0 && args[i].bytes[args[i].len - 1] == 0;
+             } else if (t[0] == '^' && m->mem[i] && !m->mem[i]->out && !mtlcpp_mem_objects(m->mem[i])) {
+                 uint64_t n = mem_size(m->mem[i], target, args, nargs);
+@@ -1342,6 +1420,10 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
+             }
+             break;
+         case MTLCPP_ARG_OUTOBJ: {
++            if (!hasOutObj) {
++                memset(outObjs, 0, nargs * sizeof(id));
++                hasOutObj = YES;
++            }
+             id* p = &outObjs[i];
+             memcpy(store[i], &p, sizeof p);
+             break;
+@@ -1357,12 +1439,20 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
+             id<MTLBuffer> blob = ctx->blob ? (id<MTLBuffer>)ctx->blob(ctx->blobUser, res) : nil;
+             if (!blob || !size || size > blob.length)
+                 FAIL_ARG([NSString stringWithFormat:@"-%@ argument %u: no blob %u covering %llu bytes", sn->name, i, res, size]);
++            if (!hasTemp) {
++                memset(temps, 0, nargs * sizeof(id));
++                hasTemp = YES;
++            }
+             dispatch_data_t d = dispatch_data_create(blob.contents, size, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+             temps[i] = (id)d;  // already +1
+             memcpy(store[i], &d, sizeof d);
+             break;
+         }
+         case MTLCPP_ARG_OBJECTS: {
++            if (!hasObjArray) {
++                memset(objArrays, 0, nargs * sizeof(id*));
++                hasObjArray = YES;
++            }
+             const uint32_t count = args[i].len / 8;
+             objArrays[i] = calloc(count ? count : 1, sizeof(id));
+             for (uint32_t j = 0; j < count; j++) {
+@@ -1385,6 +1475,11 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
+                 FAIL_ARG([NSString stringWithFormat:@"-%@ argument %u: %llu bytes out cannot be returned (limit 3 MiB)",
+                                                               sn->name, i, n]);
+             }
++            if (!hasOutBytes) {
++                memset(outBytes, 0, nargs * sizeof(uint8_t*));
++                memset(outLen, 0, nargs * sizeof(uint64_t));
++                hasOutBytes = YES;
++            }
+             outBytes[i] = calloc(1, n);
+             outLen[i] = n;
+             memcpy(store[i], &outBytes[i], sizeof(void*));
+@@ -1419,7 +1514,9 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
+     if (0) {
+     bad_argument:  // undo what earlier arguments set up
+         for (uint32_t j = 0; j < nblocks; j++) [blocks[j] release];
+-        for (uint32_t j = 0; j < kMaxArgs; j++) free(outBytes[j]), free(objArrays[j]), [temps[j] release];
++        if (hasOutBytes) for (uint32_t j = 0; j < nargs; j++) free(outBytes[j]);
++        if (hasObjArray) for (uint32_t j = 0; j < nargs; j++) free(objArrays[j]);
++        if (hasTemp) for (uint32_t j = 0; j < nargs; j++) [temps[j] release];
+         return fail(reply, argError);
+     }
+ #undef FAIL_ARG
+@@ -1450,7 +1547,9 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
+         }
+         if (!allowed) {
+             for (uint32_t i = 0; i < nblocks; i++) [blocks[i] release];
+-            for (uint32_t i = 0; i < nargs; i++) free(outBytes[i]), free(objArrays[i]), [temps[i] release];
++            if (hasOutBytes) for (uint32_t i = 0; i < nargs; i++) free(outBytes[i]);
++            if (hasObjArray) for (uint32_t i = 0; i < nargs; i++) free(objArrays[i]);
++            if (hasTemp) for (uint32_t i = 0; i < nargs; i++) [temps[i] release];
+             bind(ctx, retHandle, nil, NO);
+             if (want) {
+                 put_u32(reply, MTLCPP_RET_OBJECT);
+@@ -1492,26 +1591,104 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
+         [target retain];
+         h_remove(ctx, recvHandle);
+     }
+-    uint64_t rbuf[32] = {0};  // the return value (methodReturnLength <= 256 on both paths)
++    uint64_t rbuf[32];  // the return value (methodReturnLength <= 256 on both paths)
++    if (m->ret != 'v' && m->fastKind == FAST_NONE) memset(rbuf, 0, m->retLen <= sizeof rbuf ? m->retLen : sizeof rbuf);
+     @try {
+-        if (m->useFFI) {
+-            void* av[kMaxArgs + 2];
+-            SEL   selv = sn->sel;
+-            av[0] = &target;
+-            av[1] = &selv;
+-            for (uint32_t i = 0; i < nargs; i++) av[i + 2] = argp[i];
+-            ffi_call(&m->cif, FFI_FN(objc_msgSend), rbuf, av);
+-        } else {
+-            NSInvocation* inv = m->inv;
+-            for (uint32_t i = 0; i < nargs; i++) [inv setArgument:argp[i] atIndex:i + 2];
+-            inv.target = target;
+-            [inv invoke];
+-            if (m->ret != 'v' && m->retLen <= sizeof rbuf) [inv getReturnValue:rbuf];
++        switch (m->fastKind) {
++        case FAST_V_0:
++            ((void (*)(id, SEL))objc_msgSend)(target, sn->sel);
++            break;
++        case FAST_O_0: {
++            id rObj = ((id (*)(id, SEL))objc_msgSend)(target, sn->sel);
++            memcpy(rbuf, &rObj, sizeof rObj);
++            break;
++        }
++        case FAST_V_O: {
++            id a0 = nil;
++            memcpy(&a0, store[0], sizeof a0);
++            ((void (*)(id, SEL, id))objc_msgSend)(target, sn->sel, a0);
++            break;
++        }
++        case FAST_V_Q: {
++            uint64_t a0 = 0;
++            memcpy(&a0, store[0], 8);
++            ((void (*)(id, SEL, uint64_t))objc_msgSend)(target, sn->sel, a0);
++            break;
++        }
++        case FAST_V_OQ: {
++            id a0 = nil;
++            uint64_t a1 = 0;
++            memcpy(&a0, store[0], sizeof a0);
++            memcpy(&a1, store[1], 8);
++            ((void (*)(id, SEL, id, uint64_t))objc_msgSend)(target, sn->sel, a0, a1);
++            break;
++        }
++        case FAST_V_QQ: {
++            uint64_t a0 = 0, a1 = 0;
++            memcpy(&a0, store[0], 8);
++            memcpy(&a1, store[1], 8);
++            ((void (*)(id, SEL, uint64_t, uint64_t))objc_msgSend)(target, sn->sel, a0, a1);
++            break;
++        }
++        case FAST_V_OQQ: {
++            id a0 = nil;
++            uint64_t a1 = 0, a2 = 0;
++            memcpy(&a0, store[0], sizeof a0);
++            memcpy(&a1, store[1], 8);
++            memcpy(&a2, store[2], 8);
++            ((void (*)(id, SEL, id, uint64_t, uint64_t))objc_msgSend)(target, sn->sel, a0, a1, a2);
++            break;
++        }
++        case FAST_V_PQQ: {
++            const void* a0 = NULL;
++            uint64_t a1 = 0, a2 = 0;
++            memcpy(&a0, store[0], sizeof a0);
++            memcpy(&a1, store[1], 8);
++            memcpy(&a2, store[2], 8);
++            ((void (*)(id, SEL, const void*, uint64_t, uint64_t))objc_msgSend)(target, sn->sel, a0, a1, a2);
++            break;
++        }
++        case FAST_V_SIZE2: {
++            MTLSize a0, a1;
++            memcpy(&a0, store[0], sizeof a0);
++            memcpy(&a1, store[1], sizeof a1);
++            ((void (*)(id, SEL, MTLSize, MTLSize))objc_msgSend)(target, sn->sel, a0, a1);
++            break;
++        }
++        case FAST_V_OQOQQ: {
++            id a0 = nil, a2 = nil;
++            uint64_t a1 = 0, a3 = 0, a4 = 0;
++            memcpy(&a0, store[0], sizeof a0);
++            memcpy(&a1, store[1], 8);
++            memcpy(&a2, store[2], sizeof a2);
++            memcpy(&a3, store[3], 8);
++            memcpy(&a4, store[4], 8);
++            ((void (*)(id, SEL, id, uint64_t, id, uint64_t, uint64_t))objc_msgSend)(target, sn->sel, a0, a1, a2, a3, a4);
++            break;
++        }
++        default:
++            if (m->useFFI) {
++                void* av[kMaxArgs + 2];
++                SEL   selv = sn->sel;
++                av[0] = &target;
++                av[1] = &selv;
++                for (uint32_t i = 0; i < nargs; i++) av[i + 2] = argp[i];
++                ffi_call(&m->cif, FFI_FN(objc_msgSend), rbuf, av);
++            } else {
++                NSInvocation* inv = m->inv;
++                for (uint32_t i = 0; i < nargs; i++) [inv setArgument:argp[i] atIndex:i + 2];
++                inv.target = target;
++                [inv invoke];
++                if (m->ret != 'v' && m->retLen <= sizeof rbuf) [inv getReturnValue:rbuf];
++            }
++            break;
+         }
+     } @catch (NSException* e) {
+         if (allocLease && ctx->memRelease) ctx->memRelease(ctx->memUser, allocLease);
+         for (uint32_t i = 0; i < nblocks; i++) [blocks[i] release];
+-        for (uint32_t i = 0; i < nargs; i++) free(outBytes[i]), free(objArrays[i]), [temps[i] release];
++        if (hasOutBytes) for (uint32_t i = 0; i < nargs; i++) free(outBytes[i]);
++        if (hasObjArray) for (uint32_t i = 0; i < nargs; i++) free(objArrays[i]);
++        if (hasTemp) for (uint32_t i = 0; i < nargs; i++) [temps[i] release];
+         if (m->isInit) [target release];
+         return fail(reply, [NSString stringWithFormat:@"%c[%@ %@] raised %@: %@", isClassMsg ? '+' : '-',
+                                                       isClassMsg ? cn->name : NSStringFromClass([target class]), sn->name, e.name, e.reason]);
+@@ -1527,7 +1704,8 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
+     }
+ 
+     for (uint32_t i = 0; i < nblocks; i++) [blocks[i] release];  // Metal copied what it keeps
+-    for (uint32_t i = 0; i < nargs; i++) free(objArrays[i]), [temps[i] release];
++    if (hasObjArray) for (uint32_t i = 0; i < nargs; i++) free(objArrays[i]);
++    if (hasTemp) for (uint32_t i = 0; i < nargs; i++) [temps[i] release];
+     if (want) put_u32(reply, 0);  // kind, patched below
+     uint32_t kind = MTLCPP_RET_VOID;
+     if (m->isEndEncoding) [ctx->openEncoders removeObject:target];
+@@ -1571,31 +1749,39 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
+     }
+ 
+     // Out-parameters (NSError** and friends): bind what came back to the guest's handles.
+-    uint32_t nout = 0;
+-    for (uint32_t i = 0; i < nargs; i++)
+-        if (args[i].kind == MTLCPP_ARG_OUTOBJ) nout++;
+-    if (want) put_u32(reply, nout);
+-    for (uint32_t i = 0; i < nargs; i++) {
+-        if (args[i].kind != MTLCPP_ARG_OUTOBJ) continue;
+-        uint64_t h = 0;
+-        memcpy(&h, args[i].bytes, 8);
+-        bind(ctx, h, outObjs[i], NO);
+-        if (want) {
+-            put_u32(reply, i);
+-            put_u32(reply, outObjs[i] ? 1 : 0);
++    if (hasOutObj) {
++        uint32_t nout = 0;
++        for (uint32_t i = 0; i < nargs; i++)
++            if (args[i].kind == MTLCPP_ARG_OUTOBJ) nout++;
++        if (want) put_u32(reply, nout);
++        for (uint32_t i = 0; i < nargs; i++) {
++            if (args[i].kind != MTLCPP_ARG_OUTOBJ) continue;
++            uint64_t h = 0;
++            memcpy(&h, args[i].bytes, 8);
++            bind(ctx, h, outObjs[i], NO);
++            if (want) {
++                put_u32(reply, i);
++                put_u32(reply, outObjs[i] ? 1 : 0);
++            }
+         }
++    } else if (want) {
++        put_u32(reply, 0);
+     }
+-    uint32_t nbytes = 0;
+-    for (uint32_t i = 0; i < nargs; i++)
+-        if (outBytes[i]) nbytes++;
+-    if (want) put_u32(reply, nbytes);
+-    for (uint32_t i = 0; i < nargs; i++) {
+-        if (!outBytes[i]) continue;
+-        if (want) {
+-            put_u32(reply, i);
+-            put_bytes(reply, outBytes[i], (uint32_t)outLen[i]);
++    if (hasOutBytes) {
++        uint32_t nbytes = 0;
++        for (uint32_t i = 0; i < nargs; i++)
++            if (outBytes[i]) nbytes++;
++        if (want) put_u32(reply, nbytes);
++        for (uint32_t i = 0; i < nargs; i++) {
++            if (!outBytes[i]) continue;
++            if (want) {
++                put_u32(reply, i);
++                put_bytes(reply, outBytes[i], (uint32_t)outLen[i]);
++            }
++            free(outBytes[i]);
+         }
+-        free(outBytes[i]);
++    } else if (want) {
++        put_u32(reply, 0);
+     }
+     if (want) {
+         uint32_t* k = (uint32_t*)reply.mutableBytes;
+@@ -1683,7 +1869,13 @@ static void batch_continue(MXContext* ctx, MXBatch* b) {
+                 continue;
+             }
+             // The wait runs on a global queue; the rest of the batch continues on the context's queue
+-            // after it. Other batches run on the context's queue meanwhile, as other threads would.
++            // after it. Copy any remaining unparsed bytes so the batch can outlive the caller's buffer.
++            if (!b->body && b->r.p < b->r.end) {
++                size_t rem = (size_t)(b->r.end - b->r.p);
++                b->body = [[NSData alloc] initWithBytes:b->r.p length:rem];
++                b->r.p = b->body.bytes;
++                b->r.end = (const uint8_t*)b->body.bytes + rem;
++            }
+             [b retain];
+             [ctx retain];
+             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+@@ -1720,11 +1912,10 @@ static void batch_continue(MXContext* ctx, MXBatch* b) {
+ void msgexec_run(void* c, const uint8_t* body, size_t len, msgexec_done_fn done, void* user) {
+     MXContext* ctx = (MXContext*)c;
+     MXBatch*   b = [[MXBatch alloc] init];
+-    b->body = [[NSData alloc] initWithBytes:body length:len];
+     b->reply = [[NSMutableData alloc] init];
+     b->done = done;
+     b->user = user;
+-    b->r = (Rd){b->body.bytes, (const uint8_t*)b->body.bytes + len, 0};
++    b->r = (Rd){body, body + len, 0};
+     @autoreleasepool {
+         b->flags = rd_u32(&b->r);
+         uint32_t ndefs = rd_u32(&b->r);
+-- 
+2.54.0 (Apple Git-157)
+

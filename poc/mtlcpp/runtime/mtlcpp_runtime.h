@@ -55,11 +55,14 @@ typedef int (*mtlcpp_backend_fn)(const mtlcpp_call* call, mtlcpp_val* ret, void*
 void mtlcpp_set_backend(mtlcpp_backend_fn fn, void* ctx);
 
 // Proxies for host objects, tagged with the C++ class they were returned as.
+const char* mtlcpp_intern(const char* s);
 id          mtlcpp_proxy(uint64_t handle, const char* cxx_class);
+id          mtlcpp_proxy_interned(uint64_t handle, const char* interned_cxx_class);
 uint64_t    mtlcpp_handle(const void* obj);
 uint64_t    mtlcpp_handle_resolved(const void* obj);  // also asks the host for an exported constant
 const char* mtlcpp_class_of(const void* obj);
 int         mtlcpp_proxy_ref(const void* obj, int delta);  // adjusts and returns the guest reference count
+int         mtlcpp_proxy_release_nonfinal(const void* obj);  // decrements if refs > 1; returns 1 if handled
 void        mtlcpp_proxy_free(const void* obj);            // after the last release
 id          mtlcpp_proxy_lookup(uint64_t handle);          // the live proxy for a handle, or NULL
 void        mtlcpp_proxy_set_memory(const void* obj, void* p, uint64_t len);  // guest-mapped contents
