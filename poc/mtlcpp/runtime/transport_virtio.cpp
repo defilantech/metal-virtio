@@ -216,6 +216,24 @@ void put_bytes(std::vector<uint8_t>& v, const void* p, uint32_t n) {
 
 void put_str(std::vector<uint8_t>& v, const char* s) { put_bytes(v, s ? s : "", s ? (uint32_t)strlen(s) : 0); }
 
+static int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool parse_quota_token(const char* hex, uint8_t out[32]) {
+    if (!hex) return false;
+    for (int i = 0; i < 32; i++) {
+        int hi = hex_nibble(hex[i * 2]);
+        int lo = hi >= 0 ? hex_nibble(hex[i * 2 + 1]) : -1;
+        if (hi < 0 || lo < 0) return false;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return hex[64] == '\0';
+}
+
 bool Transport::init() {
     if (ready || failed) return ready;
     failed = true;
@@ -249,6 +267,37 @@ bool Transport::init() {
     if (query(rec, nullptr, nullptr, nullptr) != 0) {
         ready = false;
         failed = true;
+        return false;
+    }
+    if (const char* tok_hex = getenv("METAL_VIRTIO_QUOTA_TOKEN"); tok_hex && tok_hex[0]) {
+        uint8_t tok[32];
+        if (!parse_quota_token(tok_hex, tok)) {
+            ready = false;
+            failed = true;
+            return false;
+        }
+        std::vector<uint8_t> arec;
+        put_u32(arec, MTLV_OP_QUOTA_ATTACH);
+        put_u32(arec, 44);
+        put_u32(arec, 0);
+        arec.insert(arec.end(), tok, tok + sizeof tok);
+        std::vector<uint8_t> out;
+        if (query(arec, &out, nullptr, nullptr) != 0) {
+            ready = false;
+            failed = true;
+            return false;
+        }
+        if (out.size() >= 16) {
+            uint64_t granted_mem = 0, granted_ap = 0;
+            memcpy(&granted_mem, out.data(), 8);
+            memcpy(&granted_ap, out.data() + 8, 8);
+            if (granted_mem > 0 && granted_mem < caps.recommended_max_working_set_size) {
+                caps.recommended_max_working_set_size = granted_mem;
+            }
+            if (granted_ap > 0 && granted_ap < caps.shm_size) {
+                caps.shm_size = granted_ap;
+            }
+        }
     }
     return ready;
 }

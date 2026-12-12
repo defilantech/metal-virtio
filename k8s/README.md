@@ -11,7 +11,8 @@ worker.
 | `image/` | arm64 llama-server/llama-bench with the mtlv backend (Debian trixie). `build.sh` stages the context and runs `container build`. Releases build and push it to ghcr.io from CI (`.github/workflows/release.yml`), tagged with the llama.cpp commit; a new package starts private, so the first push needs it made public in the org's package settings. | works: llama-bench in a `--gpus` container, see docs/poc-results.md |
 | `node/Dockerfile` | Container machine image: Ubuntu 24.04, systemd, snapd. | works: boots with `/dev/dri/renderD128` (`root:render 0660`) |
 | `node/setup-microk8s.sh` | Inside the machine: microk8s 1.36, label `accelerator=metal-vm`, optional taint. | works: node Ready (v1.36.2, containerd 2.2.3, kernel 6.18.5) |
-| `manifests/` | Device plugin (`devic.es/metal-gpu`), hostPath PV over the Mac's model folder (a `pvc://` source, nothing downloaded), Qwen3-8B and Qwen3.8-27B Models + InferenceServices, a NodePort for load tests. | works: both serve, llama-bench in the pod at native speed |
+| `device-plugin/` | Capacity-aware Go Kubernetes Device Plugin: probes `mtlv_caps` on `/dev/dri/renderD128`, advertises `metal-virtio.dev/gpu-memory-gib`, and optionally issues host-enforced per-pod `QuotaGroup` grants (`MTLV_OP_QUOTA_GRANT`). | unit-tested (`go test ./...`), `linux/arm64` static image |
+| `manifests/` | Device plugins (`10-device-plugin.yaml` for `devic.es/metal-gpu`, `11-capacity-device-plugin.yaml` for `metal-virtio.dev/gpu-memory-gib`), hostPath PV over the Mac's model folder (a `pvc://` source, nothing downloaded), Qwen3-8B and Qwen3.8-27B Models + InferenceServices, a NodePort for load tests, and a multi-pod capacity example (`34-multi-pod-capacity-example.yaml`). | works: both serve, llama-bench in the pod at native speed |
 | `bench/` | Benchmarks and tests: interleaved llama-bench, a concurrent load generator, correctness, sharing, limits, lifecycle. | see [bench/README.md](bench/README.md) |
 
 The node uses its own resource name and label, not `devic.es/dri-render`, so AMD Vulkan pods and
@@ -71,14 +72,17 @@ Full tables in [docs/poc-results.md](../docs/poc-results.md#overnight-run-2026-1
   `llama-server` are indistinguishable (44.4 vs 44.1 aggregate t/s at 4 concurrent) and return the
   same greedy output.
 - `test-backend-ops` in a `--gpus` container: identical to native (19,206 OK, 0 failed).
-- Multiple pods can share one node's device (set `count: 2` or higher on the device plugin): each
-  pod's `mtlv` context runs in its own sandboxed `mvgpu-exec` process with its own GPU address
-  space. Set `gpu-ctx-memory`, `gpu-ctx-aperture`, and/or `gpu-ctx-blobs` on the container machine
-  so one pod cannot exhaust the VM's GPU memory or shared-memory window for co-located pods (checked
-  by `k8s/bench/quotas.sh`). Note that quotas apply per DRM context (`open("/dev/dri/renderD128")`),
-  not per Kubernetes pod; preventing a hostile unprivileged pod from opening multiple contexts to
-  multiply its share requires pod-level identity or mediation (tracked in issue #33). An inference
-  pod needs little guest CPU or RAM because weights live in host memory outside the guest.
+- Multiple pods can share one node's device. For capacity-aware scheduling and host-enforced
+  per-pod quotas across multiple render-node FDs, deploy the capacity device plugin
+  (`k8s/device-plugin/`, `k8s/manifests/11-capacity-device-plugin.yaml`) with `--gpu-quota-admin-key`
+  on the container machine (see [docs/k8s-gpu-scheduling.md](../docs/k8s-gpu-scheduling.md)); it
+  advertises `metal-virtio.dev/gpu-memory-gib` and works with unmodified LLMKube via
+  `gpu.resourceName` + `gpu.count`. Without the capacity plugin, you can still set `count: 2` on
+  `10-device-plugin.yaml` and bound individual contexts with `gpu-ctx-memory`, `gpu-ctx-aperture`,
+  and `gpu-ctx-blobs` (checked by `k8s/bench/quotas.sh`), though per-context quotas alone do not
+  stop a hostile pod from opening multiple FDs. Each context runs in its own sandboxed `mvgpu-exec`
+  process with its own GPU address space. An inference pod needs little guest CPU or RAM because
+  weights live in host memory outside the guest.
 - Context up to 98304 fits the 8 GiB window for the 27B; 131072 fails cleanly at startup.
 
 Operational notes:

@@ -1,7 +1,7 @@
 # apple/container with `--gpus`
 
 The metal-virtio device running inside apple/container instead of the standalone VZ host in
-`host/`. Eight patches against apple/container **1.7.1** (`a15b4609`, which pins containerization
+`host/`. Nine patches against apple/container **1.7.1** (`a15b4609`, which pins containerization
 **0.54.0**). Prototype.
 
 ## What the patches do
@@ -93,6 +93,15 @@ The metal-virtio device running inside apple/container instead of the standalone
   shared-memory aperture mappings (returning `VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY` on map overflow),
   keyed by context generation so lingering resources from a destroyed context never charge a
   recreated one.
+
+`0009` adds host-enforced Kubernetes pod quota grants:
+
+- Adds `--gpu-quota-admin-key <path>` to `container run/create` and `container machine create`, and
+  `gpu-quota-admin-key=<path>` to `container machine set` (empty value disables enforcement).
+- When configured, unattached contexts are fail-closed (limited to 2 tiny bootstrap blobs for
+  `MTLV_OP_SETUP` and `MTLV_OP_QUOTA_ATTACH` or admin `MTLV_OP_QUOTA_GRANT`/`REVOKE`), and all DRM
+  contexts attached to the same 32-byte pod token share one memory, aperture, blob-count, and
+  context-count `QuotaGroup`. See [../docs/k8s-gpu-scheduling.md](../docs/k8s-gpu-scheduling.md).
 
 The guest needs a kernel with `CONFIG_DRM_VIRTIO_GPU`; container's default kernel (Kata's) doesn't
 have it. See [../kernel](../kernel).

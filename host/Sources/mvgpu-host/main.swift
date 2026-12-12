@@ -23,6 +23,7 @@ struct RunOptions {
     var gpuCtxMemory: String?
     var gpuCtxAperture: String?
     var gpuCtxBlobs: Int?
+    var gpuQuotaAdminKey: String?
 }
 
 func parseRun(_ args: ArraySlice<String>) -> RunOptions {
@@ -52,6 +53,7 @@ func parseRun(_ args: ArraySlice<String>) -> RunOptions {
         case "--gpu-ctx-memory": o.gpuCtxMemory = v()
         case "--gpu-ctx-aperture": o.gpuCtxAperture = v()
         case "--gpu-ctx-blobs": o.gpuCtxBlobs = Int(v())!
+        case "--gpu-quota-admin-key": o.gpuQuotaAdminKey = v()
         case "--no-gpu": o.noGPU = true
         default: fatalError("unknown option \(a)")
         }
@@ -166,6 +168,9 @@ func runVM(_ o: RunOptions) throws {
     if let n = o.gpuCtxBlobs {
         guard n > 0 else { throw ProtocolError("--gpu-ctx-blobs must be positive") }
         limits.maxBlobsPerContext = n
+    }
+    if let path = o.gpuQuotaAdminKey {
+        limits.quotaAdminKey = try Limits.loadAdminKey(fromPath: path)
     }
     try raiseFileLimit(for: limits)
     if !o.noGPU && !MetalExecutor.executorsInProcess {

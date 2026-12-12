@@ -96,6 +96,8 @@ final class MetalExecutor {
         var inFlight = 0
         /// Unique for this device's lifetime: a context recreated with the same id gets a new one.
         let gen: UInt64
+        /// Optional pod-level quota group this context attached to via MTLV_OP_QUOTA_ATTACH.
+        var quotaGroup: QuotaGroup?
 
         init(id: UInt32, name: String, gen: UInt64) {
             self.id = id
@@ -135,6 +137,9 @@ final class MetalExecutor {
     private(set) var resources: [UInt32: Resource] = [:]
     private(set) var contexts: [UInt32: Context] = [:]
     private var lastGen: UInt64 = 0
+    private var quotaGroups: [QuotaGroup] = []
+    private var lastGroupID: UInt64 = 0
+    static let maxQuotaGroups = 256
     var stats = Stats()
 
     init(limits: Limits? = nil) throws {
@@ -178,14 +183,117 @@ final class MetalExecutor {
         return w.data
     }
 
+    /// Quota bucket and active cap for `ctx`. When `limits.quotaAdminKey` is set and the context has
+    /// not yet attached to a pod grant, it is limited to the tiny bootstrap cap (just reply + status).
+    func quotaBucketAndCap(for ctx: Context) -> (QuotaBucket, QuotaCap) {
+        if let g = ctx.quotaGroup {
+            return (.group(g.id), g.cap(within: limits))
+        }
+        if limits.quotaAdminKey != nil {
+            return (.context(ctx.gen), QuotaCap.unattachedBootstrap)
+        }
+        return (.context(ctx.gen), QuotaCap.forContext(limits))
+    }
+
+    /// Effective GPU memory budget reported to `ctx`'s executor.
+    func effectiveMemoryBudget(for ctx: Context) -> UInt64 {
+        let (_, cap) = quotaBucketAndCap(for: ctx)
+        if let c = cap.maxBytes { return min(limits.maxBlobBytes, c) }
+        return limits.effectiveContextMemoryBytes
+    }
+
+    /// Registers a new pod quota grant after verifying the 32-byte admin key in constant time.
+    private func registerQuotaGrant(adminKey: Data, token: Data, maxBytes: UInt64, maxApertureBytes: UInt64,
+                                    maxBlobs: UInt32, maxContexts: UInt32) throws {
+        guard let expected = limits.quotaAdminKey else {
+            throw ProtocolError("pod quota grants are not enabled on this device")
+        }
+        guard Limits.constantTimeEqual(adminKey, expected) else {
+            throw ProtocolError("quota admin key refused")
+        }
+        guard token.count == 32, token.contains(where: { $0 != 0 }) else {
+            throw ProtocolError("invalid pod quota token")
+        }
+        guard !quotaGroups.contains(where: { Limits.constantTimeEqual($0.token, token) }) else {
+            throw ProtocolError("pod quota token already registered")
+        }
+        guard quotaGroups.count < MetalExecutor.maxQuotaGroups else {
+            throw ProtocolError("active pod quota grant limit (\(MetalExecutor.maxQuotaGroups)) reached")
+        }
+        lastGroupID += 1
+        let g = QuotaGroup(
+            id: lastGroupID,
+            token: token,
+            maxBytes: maxBytes > 0 ? maxBytes : nil,
+            maxApertureBytes: maxApertureBytes > 0 ? maxApertureBytes : nil,
+            maxBlobs: maxBlobs > 0 ? Int(maxBlobs) : nil,
+            maxContexts: maxContexts > 0 ? Int(maxContexts) : nil
+        )
+        quotaGroups.append(g)
+        log("gpu: pod quota grant id=\(g.id) registered (mem=\(g.maxBytes.map(Limits.formatBytes) ?? "default") "
+            + "aperture=\(g.maxApertureBytes.map(Limits.formatBytes) ?? "default") "
+            + "blobs=\(g.maxBlobs.map(String.init) ?? "default") ctxs=\(g.maxContexts.map(String.init) ?? "default"))")
+    }
+
+    /// Revokes an active pod quota grant so no new contexts can attach with `token`.
+    private func revokeQuotaGrant(adminKey: Data, token: Data) throws {
+        guard let expected = limits.quotaAdminKey else {
+            throw ProtocolError("pod quota grants are not enabled on this device")
+        }
+        guard Limits.constantTimeEqual(adminKey, expected) else {
+            throw ProtocolError("quota admin key refused")
+        }
+        if let idx = quotaGroups.firstIndex(where: { Limits.constantTimeEqual($0.token, token) }) {
+            let g = quotaGroups.remove(at: idx)
+            g.revoked = true
+            log("gpu: pod quota grant id=\(g.id) revoked")
+        }
+    }
+
+    /// Attaches `ctx` to an active pod `QuotaGroup`, atomically moving any bootstrap blobs/mappings.
+    private func attachQuotaGrant(_ ctx: Context, token: Data) throws -> QuotaGroup {
+        guard ctx.quotaGroup == nil else { throw ProtocolError("context \(ctx.id) is already attached to a quota grant") }
+        guard ctx.path == nil, ctx.exec == nil else {
+            throw ProtocolError("context \(ctx.id) must attach to a quota grant before running GPU work")
+        }
+        guard token.count == 32 else { throw ProtocolError("invalid pod quota token") }
+        var matched: QuotaGroup?
+        for g in quotaGroups where !g.revoked {
+            if Limits.constantTimeEqual(g.token, token) { matched = g }
+        }
+        guard let group = matched else { throw ProtocolError("unknown or revoked pod quota token") }
+        let maxCtx = group.maxContexts ?? limits.maxContexts
+        guard group.liveContexts < maxCtx else {
+            throw ProtocolError("per-pod context limit (\(maxCtx)) reached")
+        }
+        let dest: QuotaBucket = .group(group.id)
+        let cap = group.cap(within: limits)
+        let owned = resources.values.filter { $0.owner == ctx.id && $0.ownerGen == ctx.gen }
+        let blobLeases = owned.map(\.lease)
+        let apLeases = owned.compactMap(\.apertureLease)
+        if let refused = budget.transfer(blobLeases, to: dest, cap: cap) {
+            throw ProtocolError(refused)
+        }
+        if let refused = apertureBudget.transfer(apLeases, to: dest, cap: cap) {
+            // Roll back blob leases back to the context bucket on aperture transfer refusal.
+            _ = budget.transfer(blobLeases, to: .context(ctx.gen), cap: QuotaCap(label: "rollback"))
+            throw ProtocolError(refused)
+        }
+        ctx.quotaGroup = group
+        group.liveContexts += 1
+        log("gpu: ctx \(ctx.id) attached to pod quota grant id=\(group.id) (ctxs=\(group.liveContexts)/\(maxCtx))")
+        return group
+    }
+
     // MARK: resources
 
     func createResource(id: UInt32, size: Int, owner: UInt32) throws {
         guard resources[id] == nil else { throw ProtocolError("resource \(id) exists") }
         guard let ownerCtx = contexts[owner] else { throw ProtocolError("blob \(id) for context \(owner), which does not exist") }
         guard size > 0, size % pageSize == 0 else { throw ProtocolError("size \(size) not a multiple of \(pageSize)") }
-        if let refused = budget.reserve(UInt64(size), ownerGen: ownerCtx.gen, within: limits) { throw ProtocolError(refused) }
-        let lease = BlobLease(size: UInt64(size), budget: budget, ownerGen: ownerCtx.gen)
+        let (bucket, cap) = quotaBucketAndCap(for: ownerCtx)
+        if let refused = budget.reserve(UInt64(size), bucket: bucket, cap: cap, within: limits) { throw ProtocolError(refused) }
+        let lease = BlobLease(size: UInt64(size), budget: budget, bucket: bucket)
         // Shared memory rather than anonymous: the owning context's executor process maps the same
         // pages (handed over by descriptor) while this process maps them into the guest window.
         let fd = exec_shm_create(size)
@@ -204,14 +312,21 @@ final class MetalExecutor {
         stats.bytesAllocated += size
     }
 
-    /// Reserves `res.size` bytes against the owning context's aperture quota before mapping it into
-    /// the host-visible PCI BAR. Returns nil on success (attaching `res.apertureLease`), or the
-    /// refusal reason if the context's aperture quota would be exceeded.
+    /// Reserves `res.size` bytes against the owning context or pod group's aperture quota before
+    /// mapping it into the host-visible PCI BAR. Returns nil on success, or the refusal reason.
     func tryReserveAperture(for res: Resource) -> String? {
-        if let refused = apertureBudget.reserve(UInt64(res.size), ownerGen: res.ownerGen, within: limits) {
+        let bucket: QuotaBucket
+        let cap: QuotaCap
+        if let ctx = contexts[res.owner], ctx.gen == res.ownerGen {
+            (bucket, cap) = quotaBucketAndCap(for: ctx)
+        } else {
+            bucket = .context(res.ownerGen)
+            cap = QuotaCap.forContext(limits)
+        }
+        if let refused = apertureBudget.reserve(UInt64(res.size), bucket: bucket, cap: cap) {
             return refused
         }
-        res.apertureLease = ApertureLease(size: UInt64(res.size), ownerGen: res.ownerGen, budget: apertureBudget)
+        res.apertureLease = ApertureLease(size: UInt64(res.size), bucket: bucket, budget: apertureBudget)
         return nil
     }
 
@@ -406,7 +521,7 @@ final class MetalExecutor {
         let t0 = DispatchTime.now().uptimeNanoseconds
         do {
             let ex = try ExecutorProcess(path: MetalExecutor.executorPath, ctxID: ctx.id, deviceQueue: deviceQueue, owner: self)
-            ex.configureMemoryBudget(limits.effectiveContextMemoryBytes)
+            ex.configureMemoryBudget(effectiveMemoryBudget(for: ctx))
             ctx.exec = ex
             log(String(format: "ctx %u executor started (pid %d) in %.1f ms", ctx.id, ex.pid,
                        Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6))
@@ -440,12 +555,13 @@ final class MetalExecutor {
             ex.answerMemory(request: request, lease: nil)
             return
         }
-        if let refused = budget.reserveMemory(size, ownerGen: ctx.gen, within: limits) {
+        let (bucket, cap) = quotaBucketAndCap(for: ctx)
+        if let refused = budget.reserveMemory(size, bucket: bucket, cap: cap, within: limits) {
             log("ctx \(ex.ctxID) private GPU allocation of \(Limits.formatBytes(size)) refused: \(refused)")
             ex.answerMemory(request: request, lease: nil)
             return
         }
-        let lease = BlobLease(size: size, budget: budget, countsBlob: false, ownerGen: ctx.gen)
+        let lease = BlobLease(size: size, budget: budget, countsBlob: false, bucket: bucket)
         ex.answerMemory(request: request, lease: lease)
     }
 
@@ -471,8 +587,12 @@ final class MetalExecutor {
 
     func context(_ id: UInt32) -> Context? { contexts[id] }
 
-    /// Latches `ctx` to path `p` on its first path-specific op; refuses a context that already uses the other path.
+    /// Latches `ctx` to path `p` on its first path-specific op; refuses a context that already uses the other path,
+    /// or one that has not attached to a pod quota grant when pod quota grants are required.
     func claim(_ ctx: Context, _ p: Path) throws {
+        if limits.quotaAdminKey != nil && ctx.quotaGroup == nil {
+            throw ProtocolError("context \(ctx.id) must attach to a quota grant before running GPU work")
+        }
         if let have = ctx.path {
             guard have == p else { throw ProtocolError("context \(ctx.id) uses the \(have) path, not \(p)") }
             return
@@ -482,6 +602,10 @@ final class MetalExecutor {
 
     func destroyContext(_ id: UInt32) {
         guard let ctx = contexts.removeValue(forKey: id) else { return }
+        if let g = ctx.quotaGroup {
+            g.liveContexts = max(0, g.liveContexts - 1)
+            ctx.quotaGroup = nil
+        }
         ctx.exec?.terminate()
         if let m = ctx.msg {
             // A guest event wait still registered will never be answered; the device drops its fence.
@@ -506,6 +630,8 @@ final class MetalExecutor {
     /// any still-mapped memory alive until it is unmapped.
     func reset() {
         for id in Array(contexts.keys) { destroyContext(id) }
+        for g in quotaGroups { g.revoked = true }
+        quotaGroups.removeAll()
     }
 
     // MARK: replies and status
@@ -553,11 +679,18 @@ final class MetalExecutor {
         guard let user else { return 0 }
         let scope = Unmanaged<BlobScope>.fromOpaque(user).takeUnretainedValue()
         let exec = scope.exec
-        if let refused = exec.budget.reserveMemory(size, ownerGen: scope.ctxGen, within: exec.limits) {
+        var bucket: QuotaBucket = .context(scope.ctxGen)
+        var cap = QuotaCap.forContext(exec.limits)
+        exec.lookupQueue?.sync {
+            if let ctx = exec.contexts[scope.ctxID], ctx.gen == scope.ctxGen {
+                (bucket, cap) = exec.quotaBucketAndCap(for: ctx)
+            }
+        }
+        if let refused = exec.budget.reserveMemory(size, bucket: bucket, cap: cap, within: exec.limits) {
             log("ctx \(scope.ctxID) private GPU allocation of \(Limits.formatBytes(size)) refused: \(refused)")
             return 0
         }
-        let lease = BlobLease(size: size, budget: exec.budget, countsBlob: false, ownerGen: scope.ctxGen)
+        let lease = BlobLease(size: size, budget: exec.budget, countsBlob: false, bucket: bucket)
         inProcessLeaseLock.lock()
         let id = inProcessNextLease
         inProcessNextLease += 1
@@ -578,7 +711,7 @@ final class MetalExecutor {
         let scope = ensureBlobScope(ctx, deviceQueue: deviceQueue)
         let scopePtr = Unmanaged.passUnretained(scope).toOpaque()
         let m = msgexec_new(MetalExecutor.blobLookup, scopePtr, ctx.msgQueue)!
-        msgexec_set_memory_budget(m, limits.effectiveContextMemoryBytes, MetalExecutor.inProcessMemReserve, MetalExecutor.inProcessMemRelease, scopePtr)
+        msgexec_set_memory_budget(m, effectiveMemoryBudget(for: ctx), MetalExecutor.inProcessMemReserve, MetalExecutor.inProcessMemRelease, scopePtr)
         ctx.msg = m
         return m
     }
@@ -588,7 +721,7 @@ final class MetalExecutor {
         let scope = ensureBlobScope(ctx, deviceQueue: deviceQueue)
         let mv = mtlvexec_new(MetalExecutor.blobLookup, Unmanaged.passUnretained(scope).toOpaque(), ctx.msgQueue,
                               UInt32(limits.maxObjectsPerContext), UInt32(limits.maxInFlightPerContext))!
-        mtlvexec_set_memory_budget(mv, limits.effectiveContextMemoryBytes)
+        mtlvexec_set_memory_budget(mv, effectiveMemoryBudget(for: ctx))
         ctx.mtlv = mv
         return mv
     }
@@ -682,6 +815,38 @@ final class MetalExecutor {
                 ctx.replyRes = replyRes
                 ctx.statusRes = statusRes
                 reply(0)
+
+            case MV.opQuotaGrant:
+                let adminKey = try r.bytes(32)
+                let token = try r.bytes(32)
+                let maxBytes = try r.u64()
+                let maxAperture = try r.u64()
+                let maxBlobs = try r.u32()
+                let maxContexts = try r.u32()
+                try registerQuotaGrant(
+                    adminKey: adminKey,
+                    token: token,
+                    maxBytes: maxBytes,
+                    maxApertureBytes: maxAperture,
+                    maxBlobs: maxBlobs,
+                    maxContexts: maxContexts
+                )
+                reply(0)
+
+            case MV.opQuotaRevoke:
+                let adminKey = try r.bytes(32)
+                let token = try r.bytes(32)
+                try revokeQuotaGrant(adminKey: adminKey, token: token)
+                reply(0)
+
+            case MV.opQuotaAttach:
+                let token = try r.bytes(32)
+                let group = try attachQuotaGrant(ctx, token: token)
+                let cap = group.cap(within: limits)
+                var w = Writer()
+                w.u64(min(device.recommendedMaxWorkingSetSize, effectiveMemoryBudget(for: ctx)))
+                w.u64(cap.maxApertureBytes ?? 0)
+                reply(0, w.data)
 
             case MV.opLibraryNew, MV.opLibraryNames, MV.opPipelineNew, MV.opEventNew,
                  MV.opEventQuery, MV.opObjectFree, MV.opMemoryInfo:
