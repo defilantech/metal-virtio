@@ -65,6 +65,9 @@ enum mtlv_op {
     MTLV_OP_EVENT_QUERY      = 6,  /* seq, event_id -> u64 signaled value */
     MTLV_OP_OBJECT_FREE      = 7,  /* seq, type, id */
     MTLV_OP_MEMORY_INFO      = 8,  /* seq -> u64 current_allocated_size, u64 recommended_working_set */
+    MTLV_OP_QUOTA_GRANT      = 11, /* seq, admin_key[32], token[32], u64 max_bytes, u64 max_aperture, u32 max_blobs, u32 max_ctxs */
+    MTLV_OP_QUOTA_REVOKE     = 12, /* seq, admin_key[32], token[32] */
+    MTLV_OP_QUOTA_ATTACH     = 13, /* seq, token[32] -> u64 max_bytes, u64 max_aperture */
 
     /* ring 0 (command buffer) */
     MTLV_OP_CB_BEGIN         = 16, /* cb_seq, status_slot */

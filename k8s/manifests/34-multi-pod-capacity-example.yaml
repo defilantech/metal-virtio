@@ -1,0 +1,102 @@
+# Multi-pod capacity-aware GPU scheduling example for a shared Mac node VM.
+#
+# Requires 11-capacity-device-plugin.yaml advertising metal-virtio.dev/gpu-memory-gib
+# (one unit = 1 GiB of GPU working-set memory; aperture is partitioned proportionally).
+#
+# Example on a 32 GB Mac (about 21 GiB Metal working set minus 2 GiB reserve = 19 GiB advertised):
+#   - qwen3-8b-slot-a requests 8 GiB -> schedules and runs with an 8 GiB host-enforced quota.
+#   - qwen3-8b-slot-b requests 8 GiB -> schedules alongside slot-a (16 of 19 GiB allocated).
+#   - qwen3-8b-overflow requests 8 GiB -> stays Pending in kube-scheduler (only 3 GiB left)
+#     instead of landing on the node and colliding with the running pods at runtime.
+#
+# Unmodified LLMKube Model + InferenceService works with the exact same resource by setting:
+#   spec.hardware.accelerator: vulkan
+#   spec.hardware.gpu.resourceName: metal-virtio.dev/gpu-memory-gib
+#   spec.hardware.gpu.count: 8
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata:
+  name: qwen3-8b-capacity-a
+  namespace: metal-virtio
+spec:
+  source: pvc://mac-models/Qwen3-8B-Q4_K_M.gguf
+  format: gguf
+  quantization: Q4_K_M
+  hardware:
+    accelerator: vulkan
+    gpu:
+      enabled: true
+      count: 8
+      resourceName: metal-virtio.dev/gpu-memory-gib
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: InferenceService
+metadata:
+  name: qwen3-8b-capacity-a
+  namespace: metal-virtio
+spec:
+  modelRef: qwen3-8b-capacity-a
+  replicas: 1
+  image: docker.io/library/llmkube-llama-mtlv:dev
+  imagePullPolicy: IfNotPresent
+  contextSize: 8192
+  nodeSelector:
+    accelerator: metal-vm
+  resources:
+    cpu: "1"
+    memory: 3Gi
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: Model
+metadata:
+  name: qwen3-8b-capacity-b
+  namespace: metal-virtio
+spec:
+  source: pvc://mac-models/Qwen3-8B-Q4_K_M.gguf
+  format: gguf
+  quantization: Q4_K_M
+  hardware:
+    accelerator: vulkan
+    gpu:
+      enabled: true
+      count: 8
+      resourceName: metal-virtio.dev/gpu-memory-gib
+---
+apiVersion: inference.llmkube.dev/v1alpha1
+kind: InferenceService
+metadata:
+  name: qwen3-8b-capacity-b
+  namespace: metal-virtio
+spec:
+  modelRef: qwen3-8b-capacity-b
+  replicas: 1
+  image: docker.io/library/llmkube-llama-mtlv:dev
+  imagePullPolicy: IfNotPresent
+  contextSize: 8192
+  nodeSelector:
+    accelerator: metal-vm
+  resources:
+    cpu: "1"
+    memory: 3Gi
+---
+# Third workload that exceeds remaining capacity on a 32 GB Mac (19 GiB advertised, 16 GiB used):
+# stays Pending with Insufficient metal-virtio.dev/gpu-memory-gib rather than oversubscribing.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gpu-capacity-overflow-demo
+  namespace: metal-virtio
+spec:
+  nodeSelector:
+    accelerator: metal-vm
+  restartPolicy: Never
+  containers:
+    - name: probe
+      image: docker.io/library/llmkube-llama-mtlv:dev
+      imagePullPolicy: IfNotPresent
+      command: ["/bin/sh", "-c", "env | grep METAL_VIRTIO; ls -l /dev/dri/renderD128"]
+      resources:
+        limits:
+          metal-virtio.dev/gpu-memory-gib: "8"
+        requests:
+          metal-virtio.dev/gpu-memory-gib: "8"

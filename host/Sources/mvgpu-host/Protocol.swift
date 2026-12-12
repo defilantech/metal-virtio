@@ -62,6 +62,9 @@ enum MV {
     static let opMemoryInfo: UInt32 = 8
     static let opMsgBatch: UInt32 = 9  // metal-cpp messages, poc/mtlcpp/runtime/mtlcpp_wire.h
     static let opMsgEvents: UInt32 = 10  // metal-cpp callback events, sent on ring 0
+    static let opQuotaGrant: UInt32 = 11  // admin: register a per-pod QuotaGroup grant
+    static let opQuotaRevoke: UInt32 = 12  // admin: revoke a per-pod QuotaGroup grant
+    static let opQuotaAttach: UInt32 = 13  // pod context: attach to a granted QuotaGroup
 
     // ring 0 command buffer
     static let opCBBegin: UInt32 = 16

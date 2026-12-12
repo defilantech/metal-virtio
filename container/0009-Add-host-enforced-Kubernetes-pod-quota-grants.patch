@@ -1,0 +1,1233 @@
+From 3774ca71df5124306d9a4d546e757668a50ce10f Mon Sep 17 00:00:00 2001
+From: Christopher Maher <chris@mahercode.io>
+Date: Sat, 12 Dec 2026 11:26:33 -0800
+Subject: [PATCH] Add host-enforced Kubernetes pod quota grants
+
+Adds optional host-enforced pod quota grants authenticated by a host-loaded admin key so all render-node contexts opened by one Kubernetes pod share one GPU memory, aperture, blob, and context quota:
+
+- Sync ContainerMetalGPU (Limits.swift, MetalExecutor.swift, Protocol.swift) with metal-virtio.
+- Add --gpu-quota-admin-key to container run/create and container machine create, and gpu-quota-admin-key to container machine set.
+- Fail closed for unattached contexts when an admin key is configured and atomically transfer bootstrap blobs on MTLV_OP_QUOTA_ATTACH.
+---
+ .../Machine/MachineCreate.swift               |  11 +
+ .../Machine/MachineSet.swift                  |   3 +
+ Sources/ContainerMetalGPU/Limits.swift        | 357 ++++++++++++++----
+ Sources/ContainerMetalGPU/MetalExecutor.swift | 195 +++++++++-
+ .../ContainerMetalGPU/MetalGPUExtension.swift |  26 +-
+ Sources/ContainerMetalGPU/Protocol.swift      |   3 +
+ .../ContainerPersistence/MachineConfig.swift  |  58 ++-
+ .../Container/ContainerConfiguration.swift    |   4 +
+ .../ContainerAPIService/Client/Flags.swift    |  13 +
+ .../ContainerAPIService/Client/Utility.swift  |   5 +
+ .../Server/MachinesService.swift              |   3 +
+ .../RuntimeLinux/Server/RuntimeService.swift  |   4 +
+ 12 files changed, 595 insertions(+), 87 deletions(-)
+
+diff --git a/Sources/ContainerCommands/Machine/MachineCreate.swift b/Sources/ContainerCommands/Machine/MachineCreate.swift
+index 1a49869..1777d13 100644
+--- a/Sources/ContainerCommands/Machine/MachineCreate.swift
++++ b/Sources/ContainerCommands/Machine/MachineCreate.swift
+@@ -110,6 +110,12 @@ extension Application {
+         )
+         public var gpuCtxBlobs: Int?
+ 
++        @Option(
++            name: .long,
++            help: "Path to a 32-byte raw or 64-hex admin key requiring host-enforced pod quota grants"
++        )
++        public var gpuQuotaAdminKey: String?
++
+         @Argument(help: "Container image reference (e.g., alpine:3.22)")
+         var image: String
+ 
+@@ -135,7 +141,11 @@ extension Application {
+             if gpuCtxBlobs != nil && gpus == nil {
+                 throw ContainerizationError(.invalidArgument, message: "`--gpu-ctx-blobs` requires `--gpus`")
+             }
++            if gpuQuotaAdminKey != nil && gpus == nil {
++                throw ContainerizationError(.invalidArgument, message: "`--gpu-quota-admin-key` requires `--gpus`")
++            }
+             let resolvedKernel = try kernel.map { try MachineConfig.validateKernelPath($0) }
++            let resolvedQuotaAdminKey = try gpuQuotaAdminKey.map { try MachineConfig.validateQuotaAdminKeyPath($0) }
+ 
+             let progressConfig = try self.progressFlags.makeConfig(
+                 showTasks: true,
+@@ -165,6 +175,7 @@ extension Application {
+                     "gpu-ctx-memory": gpuCtxMemory,
+                     "gpu-ctx-aperture": gpuCtxAperture,
+                     "gpu-ctx-blobs": gpuCtxBlobs.map { "\($0)" },
++                    "gpu-quota-admin-key": resolvedQuotaAdminKey?.string,
+                 ].compactMapValues { $0 }
+             )
+ 
+diff --git a/Sources/ContainerCommands/Machine/MachineSet.swift b/Sources/ContainerCommands/Machine/MachineSet.swift
+index 8eace27..872b801 100644
+--- a/Sources/ContainerCommands/Machine/MachineSet.swift
++++ b/Sources/ContainerCommands/Machine/MachineSet.swift
+@@ -74,6 +74,9 @@ extension Application {
+             if let raw = kwargs["kernel"], !raw.isEmpty {
+                 validatedKwargs["kernel"] = try MachineConfig.validateKernelPath(raw).string
+             }
++            if let raw = kwargs["gpu-quota-admin-key"], !raw.isEmpty {
++                validatedKwargs["gpu-quota-admin-key"] = try MachineConfig.validateQuotaAdminKeyPath(raw).string
++            }
+ 
+             let newConfig = try snapshot.bootConfig.with(validatedKwargs)
+ 
+diff --git a/Sources/ContainerMetalGPU/Limits.swift b/Sources/ContainerMetalGPU/Limits.swift
+index 99d170f..e09fb3b 100644
+--- a/Sources/ContainerMetalGPU/Limits.swift
++++ b/Sources/ContainerMetalGPU/Limits.swift
+@@ -22,6 +22,9 @@ struct Limits {
+     /// Optional per-context cap on bytes mapped in the host-visible shared-memory aperture at once.
+     /// nil leaves each context bounded only by the aperture's total size (`shmSize`).
+     var maxApertureBytesPerContext: UInt64? = nil
++    /// Optional 32-byte admin key for Kubernetes pod quota grants (MTLV_OP_QUOTA_GRANT / REVOKE).
++    /// When set, contexts must attach to an active grant (MTLV_OP_QUOTA_ATTACH) before running GPU work.
++    var quotaAdminKey: Data? = nil
+     /// Bytes of one control request (Linux does not bound an EXECBUFFER's size).
+     var maxRequestBytes = 64 << 20
+     /// Command buffers a context may have outstanding.
+@@ -46,9 +49,62 @@ struct Limits {
+         if let m = maxBytesPerContext { parts.append("mem=\(Limits.formatBytes(m))") }
+         if let a = maxApertureBytesPerContext { parts.append("aperture=\(Limits.formatBytes(a))") }
+         if let b = maxBlobsPerContext { parts.append("blobs=\(b)") }
++        if quotaAdminKey != nil { parts.append("pod-grants=required") }
+         return parts.isEmpty ? nil : parts.joined(separator: ",")
+     }
+ 
++    /// Constant-time equality for 32-byte keys and tokens.
++    static func constantTimeEqual(_ a: Data, _ b: Data) -> Bool {
++        guard a.count == b.count, !a.isEmpty else { return false }
++        return a.withUnsafeBytes { pa in
++            b.withUnsafeBytes { pb in
++                timingsafe_bcmp(pa.baseAddress, pb.baseAddress, a.count) == 0
++            }
++        }
++    }
++
++    /// Decodes a 64-hex-character string into 32 bytes, or throws if malformed or all zeros.
++    static func decodeHexKey(_ raw: String, label: String = "key") throws -> Data {
++        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard s.count == 64 else {
++            throw ProtocolError("invalid \(label): expected 64 hex characters (32 bytes)")
++        }
++        var out = Data(capacity: 32)
++        var idx = s.startIndex
++        for _ in 0..<32 {
++            let next = s.index(idx, offsetBy: 2)
++            guard let byte = UInt8(s[idx..<next], radix: 16) else {
++                throw ProtocolError("invalid \(label): non-hex character")
++            }
++            out.append(byte)
++            idx = next
++        }
++        guard out.contains(where: { $0 != 0 }) else {
++            throw ProtocolError("invalid \(label): must not be all zeros")
++        }
++        return out
++    }
++
++    /// Loads a 32-byte quota admin key from a host file (either 64 hex chars or 32 raw bytes).
++    static func loadAdminKey(fromPath path: String) throws -> Data {
++        let raw: Data
++        do {
++            raw = try Data(contentsOf: URL(fileURLWithPath: path))
++        } catch {
++            throw ProtocolError("could not read quota admin key at '\(path)': \(error.localizedDescription)")
++        }
++        if raw.count == 32 {
++            guard raw.contains(where: { $0 != 0 }) else {
++                throw ProtocolError("invalid quota admin key at '\(path)': must not be all zeros")
++            }
++            return raw
++        }
++        if let text = String(data: raw, encoding: .utf8) {
++            return try decodeHexKey(text, label: "quota admin key")
++        }
++        throw ProtocolError("invalid quota admin key at '\(path)': expected 32 raw bytes or 64 hex characters")
++    }
++
+     /// Formats a byte count cleanly for logs and error messages.
+     static func formatBytes(_ bytes: UInt64) -> String {
+         let gib: UInt64 = 1 << 30
+@@ -107,6 +163,87 @@ func raiseFileLimit(for limits: Limits) throws {
+     }
+ }
+ 
++/// Accounting bucket for per-context or per-pod quotas. Contexts attached to a Kubernetes pod's
++/// `QuotaGroup` share one `.group(id)` bucket across all render-node FDs opened by that pod.
++enum QuotaBucket: Hashable {
++    case none
++    case context(UInt64)
++    case group(UInt64)
++}
++
++/// Cap enforced on one `QuotaBucket` (either a single DRM context or a multi-context pod group).
++struct QuotaCap {
++    var maxBytes: UInt64?
++    var maxBlobs: Int?
++    var maxApertureBytes: UInt64?
++    var label: String
++
++    static func forContext(_ limits: Limits) -> QuotaCap {
++        QuotaCap(
++            maxBytes: limits.maxBytesPerContext,
++            maxBlobs: limits.maxBlobsPerContext,
++            maxApertureBytes: limits.maxApertureBytesPerContext,
++            label: "per-context"
++        )
++    }
++
++    /// Strict bootstrap cap for an unattached context when pod quota grants are required: enough for
++    /// the reply and status blobs needed to call SETUP + QUOTA_ATTACH, nothing more.
++    static let unattachedBootstrap = QuotaCap(
++        maxBytes: 8 << 20,
++        maxBlobs: 2,
++        maxApertureBytes: 8 << 20,
++        label: "unattached bootstrap"
++    )
++}
++
++/// A Kubernetes pod's host-enforced quota grant, registered by the node device plugin / DRA driver
++/// using the host's admin key. All contexts a pod attaches with `token` share one budget.
++final class QuotaGroup {
++    let id: UInt64
++    let token: Data
++    let maxBytes: UInt64?
++    let maxApertureBytes: UInt64?
++    let maxBlobs: Int?
++    let maxContexts: Int?
++    var liveContexts = 0
++    var revoked = false
++
++    init(id: UInt64, token: Data, maxBytes: UInt64?, maxApertureBytes: UInt64?, maxBlobs: Int?, maxContexts: Int?) {
++        self.id = id
++        self.token = token
++        self.maxBytes = maxBytes
++        self.maxApertureBytes = maxApertureBytes
++        self.maxBlobs = maxBlobs
++        self.maxContexts = maxContexts
++    }
++
++    func cap(within limits: Limits) -> QuotaCap {
++        func tighter(_ a: UInt64?, _ b: UInt64?) -> UInt64? {
++            switch (a, b) {
++            case let (x?, y?): return min(x, y)
++            case let (x?, nil): return x
++            case let (nil, y?): return y
++            case (nil, nil): return nil
++            }
++        }
++        func tighterInt(_ a: Int?, _ b: Int?) -> Int? {
++            switch (a, b) {
++            case let (x?, y?): return min(x, y)
++            case let (x?, nil): return x
++            case let (nil, y?): return y
++            case (nil, nil): return nil
++            }
++        }
++        return QuotaCap(
++            maxBytes: tighter(maxBytes, limits.maxBytesPerContext),
++            maxBlobs: tighterInt(maxBlobs, limits.maxBlobsPerContext),
++            maxApertureBytes: tighter(maxApertureBytes, limits.maxApertureBytesPerContext),
++            label: "per-pod"
++        )
++    }
++}
++
+ /// GPU memory and blob count, held from creation until the backing MTLBuffer or private Metal
+ /// allocation is actually freed. A guest's UNREF only takes a blob out of the table; a command
+ /// buffer still running (or waiting on an event) keeps the buffer, its pages and its descriptor,
+@@ -114,7 +251,7 @@ func raiseFileLimit(for limits: Limits) throws {
+ /// textures, heaps, acceleration structures, tensors) count against `maxBlobBytes` too, without
+ /// consuming a blob slot. Releases run in deallocators on arbitrary threads, hence the lock.
+ final class BlobBudget {
+-    private struct ContextUsage {
++    private struct BucketUsage {
+         var bytes: UInt64 = 0
+         var privateBytes: UInt64 = 0
+         var blobs = 0
+@@ -124,90 +261,154 @@ final class BlobBudget {
+     private var heldBytes: UInt64 = 0
+     private var heldPrivateBytes: UInt64 = 0
+     private var heldCount = 0
+-    private var byContext: [UInt64: ContextUsage] = [:]
++    private var byBucket: [QuotaBucket: BucketUsage] = [:]
+ 
+     var bytes: UInt64 { lock.lock(); defer { lock.unlock() }; return heldBytes }
+     var privateBytes: UInt64 { lock.lock(); defer { lock.unlock() }; return heldPrivateBytes }
+     var count: Int { lock.lock(); defer { lock.unlock() }; return heldCount }
+ 
+-    func bytes(forGen gen: UInt64) -> UInt64 { lock.lock(); defer { lock.unlock() }; return byContext[gen]?.bytes ?? 0 }
+-    func privateBytes(forGen gen: UInt64) -> UInt64 { lock.lock(); defer { lock.unlock() }; return byContext[gen]?.privateBytes ?? 0 }
+-    func count(forGen gen: UInt64) -> Int { lock.lock(); defer { lock.unlock() }; return byContext[gen]?.blobs ?? 0 }
++    func bytes(for bucket: QuotaBucket) -> UInt64 { lock.lock(); defer { lock.unlock() }; return byBucket[bucket]?.bytes ?? 0 }
++    func privateBytes(for bucket: QuotaBucket) -> UInt64 { lock.lock(); defer { lock.unlock() }; return byBucket[bucket]?.privateBytes ?? 0 }
++    func count(for bucket: QuotaBucket) -> Int { lock.lock(); defer { lock.unlock() }; return byBucket[bucket]?.blobs ?? 0 }
++
++    func bytes(forGen gen: UInt64) -> UInt64 { bytes(for: .context(gen)) }
++    func privateBytes(forGen gen: UInt64) -> UInt64 { privateBytes(for: .context(gen)) }
++    func count(forGen gen: UInt64) -> Int { count(for: .context(gen)) }
+ 
+     /// Takes `size` bytes and one blob slot, or says which limit refused it.
+-    func reserve(_ size: UInt64, ownerGen: UInt64 = 0, within limits: Limits) -> String? {
++    func reserve(_ size: UInt64, bucket: QuotaBucket = .none, cap: QuotaCap? = nil, within limits: Limits) -> String? {
+         lock.lock(); defer { lock.unlock() }
+         guard heldCount < limits.maxBlobs else { return "blob limit (\(limits.maxBlobs)) reached" }
+-        var ctx = byContext[ownerGen] ?? ContextUsage()
+-        if ownerGen != 0, let cap = limits.maxBlobsPerContext, ctx.blobs >= cap {
+-            return "per-context blob limit (\(cap)) reached"
++        let activeCap = cap ?? QuotaCap.forContext(limits)
++        var usage = byBucket[bucket] ?? BucketUsage()
++        if bucket != .none, let blobCap = activeCap.maxBlobs, usage.blobs >= blobCap {
++            return "\(activeCap.label) blob limit (\(blobCap)) reached"
+         }
+         guard heldBytes <= limits.maxBlobBytes, size <= limits.maxBlobBytes - heldBytes else {
+             return "GPU memory budget (\(Limits.formatBytes(limits.maxBlobBytes))) reached"
+         }
+-        if ownerGen != 0, let cap = limits.maxBytesPerContext {
+-            guard ctx.bytes <= cap, size <= cap - ctx.bytes else {
+-                return "per-context GPU memory quota (\(Limits.formatBytes(cap))) reached"
++        if bucket != .none, let memCap = activeCap.maxBytes {
++            guard usage.bytes <= memCap, size <= memCap - usage.bytes else {
++                return "\(activeCap.label) GPU memory quota (\(Limits.formatBytes(memCap))) reached"
+             }
+         }
+         heldBytes += size
+         heldCount += 1
+-        if ownerGen != 0 {
+-            ctx.bytes += size
+-            ctx.blobs += 1
+-            byContext[ownerGen] = ctx
++        if bucket != .none {
++            usage.bytes += size
++            usage.blobs += 1
++            byBucket[bucket] = usage
+         }
+         return nil
+     }
+ 
+-    func release(_ size: UInt64, ownerGen: UInt64 = 0) {
++    func release(_ size: UInt64, bucket: QuotaBucket = .none) {
+         lock.lock(); defer { lock.unlock() }
+         heldBytes -= size
+         heldCount -= 1
+-        if ownerGen != 0, var ctx = byContext[ownerGen] {
+-            ctx.bytes -= size
+-            ctx.blobs -= 1
+-            if ctx.bytes == 0 && ctx.blobs == 0 {
+-                byContext.removeValue(forKey: ownerGen)
++        if bucket != .none, var usage = byBucket[bucket] {
++            usage.bytes -= size
++            usage.blobs -= 1
++            if usage.bytes == 0 && usage.blobs == 0 {
++                byBucket.removeValue(forKey: bucket)
+             } else {
+-                byContext[ownerGen] = ctx
++                byBucket[bucket] = usage
+             }
+         }
+     }
+ 
+     /// Takes `size` bytes for a private Metal allocation inside an executor, or says why it was refused.
+-    func reserveMemory(_ size: UInt64, ownerGen: UInt64 = 0, within limits: Limits) -> String? {
++    func reserveMemory(_ size: UInt64, bucket: QuotaBucket = .none, cap: QuotaCap? = nil, within limits: Limits) -> String? {
+         lock.lock(); defer { lock.unlock() }
+         guard heldBytes <= limits.maxBlobBytes, size <= limits.maxBlobBytes - heldBytes else {
+             return "GPU memory budget (\(Limits.formatBytes(limits.maxBlobBytes))) reached"
+         }
+-        var ctx = byContext[ownerGen] ?? ContextUsage()
+-        if ownerGen != 0, let cap = limits.maxBytesPerContext {
+-            guard ctx.bytes <= cap, size <= cap - ctx.bytes else {
+-                return "per-context GPU memory quota (\(Limits.formatBytes(cap))) reached"
++        let activeCap = cap ?? QuotaCap.forContext(limits)
++        var usage = byBucket[bucket] ?? BucketUsage()
++        if bucket != .none, let memCap = activeCap.maxBytes {
++            guard usage.bytes <= memCap, size <= memCap - usage.bytes else {
++                return "\(activeCap.label) GPU memory quota (\(Limits.formatBytes(memCap))) reached"
+             }
+         }
+         heldBytes += size
+         heldPrivateBytes += size
+-        if ownerGen != 0 {
+-            ctx.bytes += size
+-            ctx.privateBytes += size
+-            byContext[ownerGen] = ctx
++        if bucket != .none {
++            usage.bytes += size
++            usage.privateBytes += size
++            byBucket[bucket] = usage
+         }
+         return nil
+     }
+ 
+-    func releaseMemory(_ size: UInt64, ownerGen: UInt64 = 0) {
++    func releaseMemory(_ size: UInt64, bucket: QuotaBucket = .none) {
+         lock.lock(); defer { lock.unlock() }
+         heldBytes -= size
+         heldPrivateBytes -= size
+-        if ownerGen != 0, var ctx = byContext[ownerGen] {
+-            ctx.bytes -= size
+-            ctx.privateBytes -= size
+-            if ctx.bytes == 0 && ctx.blobs == 0 {
+-                byContext.removeValue(forKey: ownerGen)
++        if bucket != .none, var usage = byBucket[bucket] {
++            usage.bytes -= size
++            usage.privateBytes -= size
++            if usage.bytes == 0 && usage.blobs == 0 {
++                byBucket.removeValue(forKey: bucket)
+             } else {
+-                byContext[ownerGen] = ctx
++                byBucket[bucket] = usage
++            }
++        }
++    }
++
++    /// Atomically moves bootstrap blob leases from a context bucket to a pod group bucket on QUOTA_ATTACH.
++    func transfer(_ leases: [BlobLease], to dest: QuotaBucket, cap: QuotaCap) -> String? {
++        lock.lock(); defer { lock.unlock() }
++        var addBytes: UInt64 = 0
++        var addBlobs = 0
++        for l in leases where l.bucket != dest {
++            addBytes += l.size
++            if l.countsBlob { addBlobs += 1 }
++        }
++        var dstUsage = byBucket[dest] ?? BucketUsage()
++        if let blobCap = cap.maxBlobs, dstUsage.blobs + addBlobs > blobCap {
++            return "\(cap.label) blob limit (\(blobCap)) reached"
++        }
++        if let memCap = cap.maxBytes, dstUsage.bytes > memCap || addBytes > memCap - dstUsage.bytes {
++            return "\(cap.label) GPU memory quota (\(Limits.formatBytes(memCap))) reached"
++        }
++        for l in leases {
++            let src = l.bucket
++            if src == dest { continue }
++            if src != .none, var srcUsage = byBucket[src] {
++                srcUsage.bytes -= l.size
++                if l.countsBlob { srcUsage.blobs -= 1 } else { srcUsage.privateBytes -= l.size }
++                if srcUsage.bytes == 0 && srcUsage.blobs == 0 {
++                    byBucket.removeValue(forKey: src)
++                } else {
++                    byBucket[src] = srcUsage
++                }
++            }
++            dstUsage.bytes += l.size
++            if l.countsBlob { dstUsage.blobs += 1 } else { dstUsage.privateBytes += l.size }
++            l.bucket = dest
++        }
++        if dstUsage.bytes > 0 || dstUsage.blobs > 0 {
++            byBucket[dest] = dstUsage
++        }
++        return nil
++    }
++
++    fileprivate func releaseLease(_ lease: BlobLease) {
++        lock.lock(); defer { lock.unlock() }
++        let bucket = lease.bucket
++        heldBytes -= lease.size
++        if lease.countsBlob {
++            heldCount -= 1
++        } else {
++            heldPrivateBytes -= lease.size
++        }
++        if bucket != .none, var usage = byBucket[bucket] {
++            usage.bytes -= lease.size
++            if lease.countsBlob { usage.blobs -= 1 } else { usage.privateBytes -= lease.size }
++            if usage.bytes == 0 && usage.blobs == 0 {
++                byBucket.removeValue(forKey: bucket)
++            } else {
++                byBucket[bucket] = usage
+             }
+         }
+     }
+@@ -218,56 +419,78 @@ final class BlobBudget {
+ final class BlobLease {
+     let size: UInt64
+     let countsBlob: Bool
+-    let ownerGen: UInt64
++    fileprivate var bucket: QuotaBucket
+     private let budget: BlobBudget
+ 
+-    init(size: UInt64, budget: BlobBudget, countsBlob: Bool = true, ownerGen: UInt64 = 0) {
++    init(size: UInt64, budget: BlobBudget, countsBlob: Bool = true, bucket: QuotaBucket = .none) {
+         self.size = size
+         self.countsBlob = countsBlob
+-        self.ownerGen = ownerGen
++        self.bucket = bucket
+         self.budget = budget
+     }
+ 
+     deinit {
+-        if countsBlob {
+-            budget.release(size, ownerGen: ownerGen)
+-        } else {
+-            budget.releaseMemory(size, ownerGen: ownerGen)
+-        }
++        budget.releaseLease(self)
+     }
+ }
+ 
+-/// Tracks live host-visible shared-memory aperture mappings per context generation so one context on
+-/// a shared node VM cannot fill the 8-16 GiB PCI BAR and starve co-located contexts (design.md 7.1).
++/// Tracks live host-visible shared-memory aperture mappings per context or pod group so one tenant
++/// on a shared node VM cannot fill the 8-16 GiB PCI BAR and starve co-located tenants (design.md 7.1).
+ final class ApertureBudget {
+     private let lock = NSLock()
+     private var totalBytes: UInt64 = 0
+-    private var byContext: [UInt64: UInt64] = [:]
++    private var byBucket: [QuotaBucket: UInt64] = [:]
+ 
+     var bytes: UInt64 { lock.lock(); defer { lock.unlock() }; return totalBytes }
+-    func bytes(forGen gen: UInt64) -> UInt64 { lock.lock(); defer { lock.unlock() }; return byContext[gen] ?? 0 }
++    func bytes(for bucket: QuotaBucket) -> UInt64 { lock.lock(); defer { lock.unlock() }; return byBucket[bucket] ?? 0 }
++    func bytes(forGen gen: UInt64) -> UInt64 { bytes(for: .context(gen)) }
+ 
+-    func reserve(_ size: UInt64, ownerGen: UInt64, within limits: Limits) -> String? {
++    func reserve(_ size: UInt64, bucket: QuotaBucket, cap: QuotaCap) -> String? {
+         lock.lock(); defer { lock.unlock() }
+-        if let cap = limits.maxApertureBytesPerContext {
+-            let held = byContext[ownerGen] ?? 0
+-            guard held <= cap, size <= cap - held else {
+-                return "per-context aperture quota (\(Limits.formatBytes(cap))) reached"
++        if bucket != .none, let apCap = cap.maxApertureBytes {
++            let held = byBucket[bucket] ?? 0
++            guard held <= apCap, size <= apCap - held else {
++                return "\(cap.label) aperture quota (\(Limits.formatBytes(apCap))) reached"
+             }
+         }
+         totalBytes += size
+-        byContext[ownerGen, default: 0] += size
++        if bucket != .none {
++            byBucket[bucket, default: 0] += size
++        }
++        return nil
++    }
++
++    func transfer(_ leases: [ApertureLease], to dest: QuotaBucket, cap: QuotaCap) -> String? {
++        lock.lock(); defer { lock.unlock() }
++        var addBytes: UInt64 = 0
++        for l in leases where l.bucket != dest { addBytes += l.size }
++        var dstBytes = byBucket[dest] ?? 0
++        if let apCap = cap.maxApertureBytes, dstBytes > apCap || addBytes > apCap - dstBytes {
++            return "\(cap.label) aperture quota (\(Limits.formatBytes(apCap))) reached"
++        }
++        for l in leases {
++            let src = l.bucket
++            if src == dest { continue }
++            if src != .none, let cur = byBucket[src] {
++                if cur <= l.size { byBucket.removeValue(forKey: src) }
++                else { byBucket[src] = cur - l.size }
++            }
++            dstBytes += l.size
++            l.bucket = dest
++        }
++        if dstBytes > 0 { byBucket[dest] = dstBytes }
+         return nil
+     }
+ 
+-    func release(_ size: UInt64, ownerGen: UInt64) {
++    fileprivate func releaseLease(_ lease: ApertureLease) {
+         lock.lock(); defer { lock.unlock() }
+-        totalBytes -= size
+-        if let cur = byContext[ownerGen] {
+-            if cur <= size {
+-                byContext.removeValue(forKey: ownerGen)
++        let bucket = lease.bucket
++        totalBytes -= lease.size
++        if bucket != .none, let cur = byBucket[bucket] {
++            if cur <= lease.size {
++                byBucket.removeValue(forKey: bucket)
+             } else {
+-                byContext[ownerGen] = cur - size
++                byBucket[bucket] = cur - lease.size
+             }
+         }
+     }
+@@ -276,16 +499,16 @@ final class ApertureBudget {
+ /// Holds one aperture mapping reservation until the mapping fails or is unmapped.
+ final class ApertureLease {
+     let size: UInt64
+-    let ownerGen: UInt64
++    fileprivate var bucket: QuotaBucket
+     private let budget: ApertureBudget
+ 
+-    init(size: UInt64, ownerGen: UInt64, budget: ApertureBudget) {
++    init(size: UInt64, bucket: QuotaBucket, budget: ApertureBudget) {
+         self.size = size
+-        self.ownerGen = ownerGen
++        self.bucket = bucket
+         self.budget = budget
+     }
+ 
+     deinit {
+-        budget.release(size, ownerGen: ownerGen)
++        budget.releaseLease(self)
+     }
+ }
+diff --git a/Sources/ContainerMetalGPU/MetalExecutor.swift b/Sources/ContainerMetalGPU/MetalExecutor.swift
+index ada50d9..42bacd1 100644
+--- a/Sources/ContainerMetalGPU/MetalExecutor.swift
++++ b/Sources/ContainerMetalGPU/MetalExecutor.swift
+@@ -96,6 +96,8 @@ final class MetalExecutor {
+         var inFlight = 0
+         /// Unique for this device's lifetime: a context recreated with the same id gets a new one.
+         let gen: UInt64
++        /// Optional pod-level quota group this context attached to via MTLV_OP_QUOTA_ATTACH.
++        var quotaGroup: QuotaGroup?
+ 
+         init(id: UInt32, name: String, gen: UInt64) {
+             self.id = id
+@@ -135,6 +137,9 @@ final class MetalExecutor {
+     private(set) var resources: [UInt32: Resource] = [:]
+     private(set) var contexts: [UInt32: Context] = [:]
+     private var lastGen: UInt64 = 0
++    private var quotaGroups: [QuotaGroup] = []
++    private var lastGroupID: UInt64 = 0
++    static let maxQuotaGroups = 256
+     var stats = Stats()
+ 
+     init(limits: Limits? = nil) throws {
+@@ -178,14 +183,117 @@ final class MetalExecutor {
+         return w.data
+     }
+ 
++    /// Quota bucket and active cap for `ctx`. When `limits.quotaAdminKey` is set and the context has
++    /// not yet attached to a pod grant, it is limited to the tiny bootstrap cap (just reply + status).
++    func quotaBucketAndCap(for ctx: Context) -> (QuotaBucket, QuotaCap) {
++        if let g = ctx.quotaGroup {
++            return (.group(g.id), g.cap(within: limits))
++        }
++        if limits.quotaAdminKey != nil {
++            return (.context(ctx.gen), QuotaCap.unattachedBootstrap)
++        }
++        return (.context(ctx.gen), QuotaCap.forContext(limits))
++    }
++
++    /// Effective GPU memory budget reported to `ctx`'s executor.
++    func effectiveMemoryBudget(for ctx: Context) -> UInt64 {
++        let (_, cap) = quotaBucketAndCap(for: ctx)
++        if let c = cap.maxBytes { return min(limits.maxBlobBytes, c) }
++        return limits.effectiveContextMemoryBytes
++    }
++
++    /// Registers a new pod quota grant after verifying the 32-byte admin key in constant time.
++    private func registerQuotaGrant(adminKey: Data, token: Data, maxBytes: UInt64, maxApertureBytes: UInt64,
++                                    maxBlobs: UInt32, maxContexts: UInt32) throws {
++        guard let expected = limits.quotaAdminKey else {
++            throw ProtocolError("pod quota grants are not enabled on this device")
++        }
++        guard Limits.constantTimeEqual(adminKey, expected) else {
++            throw ProtocolError("quota admin key refused")
++        }
++        guard token.count == 32, token.contains(where: { $0 != 0 }) else {
++            throw ProtocolError("invalid pod quota token")
++        }
++        guard !quotaGroups.contains(where: { Limits.constantTimeEqual($0.token, token) }) else {
++            throw ProtocolError("pod quota token already registered")
++        }
++        guard quotaGroups.count < MetalExecutor.maxQuotaGroups else {
++            throw ProtocolError("active pod quota grant limit (\(MetalExecutor.maxQuotaGroups)) reached")
++        }
++        lastGroupID += 1
++        let g = QuotaGroup(
++            id: lastGroupID,
++            token: token,
++            maxBytes: maxBytes > 0 ? maxBytes : nil,
++            maxApertureBytes: maxApertureBytes > 0 ? maxApertureBytes : nil,
++            maxBlobs: maxBlobs > 0 ? Int(maxBlobs) : nil,
++            maxContexts: maxContexts > 0 ? Int(maxContexts) : nil
++        )
++        quotaGroups.append(g)
++        log("gpu: pod quota grant id=\(g.id) registered (mem=\(g.maxBytes.map(Limits.formatBytes) ?? "default") "
++            + "aperture=\(g.maxApertureBytes.map(Limits.formatBytes) ?? "default") "
++            + "blobs=\(g.maxBlobs.map(String.init) ?? "default") ctxs=\(g.maxContexts.map(String.init) ?? "default"))")
++    }
++
++    /// Revokes an active pod quota grant so no new contexts can attach with `token`.
++    private func revokeQuotaGrant(adminKey: Data, token: Data) throws {
++        guard let expected = limits.quotaAdminKey else {
++            throw ProtocolError("pod quota grants are not enabled on this device")
++        }
++        guard Limits.constantTimeEqual(adminKey, expected) else {
++            throw ProtocolError("quota admin key refused")
++        }
++        if let idx = quotaGroups.firstIndex(where: { Limits.constantTimeEqual($0.token, token) }) {
++            let g = quotaGroups.remove(at: idx)
++            g.revoked = true
++            log("gpu: pod quota grant id=\(g.id) revoked")
++        }
++    }
++
++    /// Attaches `ctx` to an active pod `QuotaGroup`, atomically moving any bootstrap blobs/mappings.
++    private func attachQuotaGrant(_ ctx: Context, token: Data) throws -> QuotaGroup {
++        guard ctx.quotaGroup == nil else { throw ProtocolError("context \(ctx.id) is already attached to a quota grant") }
++        guard ctx.path == nil, ctx.exec == nil else {
++            throw ProtocolError("context \(ctx.id) must attach to a quota grant before running GPU work")
++        }
++        guard token.count == 32 else { throw ProtocolError("invalid pod quota token") }
++        var matched: QuotaGroup?
++        for g in quotaGroups where !g.revoked {
++            if Limits.constantTimeEqual(g.token, token) { matched = g }
++        }
++        guard let group = matched else { throw ProtocolError("unknown or revoked pod quota token") }
++        let maxCtx = group.maxContexts ?? limits.maxContexts
++        guard group.liveContexts < maxCtx else {
++            throw ProtocolError("per-pod context limit (\(maxCtx)) reached")
++        }
++        let dest: QuotaBucket = .group(group.id)
++        let cap = group.cap(within: limits)
++        let owned = resources.values.filter { $0.owner == ctx.id && $0.ownerGen == ctx.gen }
++        let blobLeases = owned.map(\.lease)
++        let apLeases = owned.compactMap(\.apertureLease)
++        if let refused = budget.transfer(blobLeases, to: dest, cap: cap) {
++            throw ProtocolError(refused)
++        }
++        if let refused = apertureBudget.transfer(apLeases, to: dest, cap: cap) {
++            // Roll back blob leases back to the context bucket on aperture transfer refusal.
++            _ = budget.transfer(blobLeases, to: .context(ctx.gen), cap: QuotaCap(label: "rollback"))
++            throw ProtocolError(refused)
++        }
++        ctx.quotaGroup = group
++        group.liveContexts += 1
++        log("gpu: ctx \(ctx.id) attached to pod quota grant id=\(group.id) (ctxs=\(group.liveContexts)/\(maxCtx))")
++        return group
++    }
++
+     // MARK: resources
+ 
+     func createResource(id: UInt32, size: Int, owner: UInt32) throws {
+         guard resources[id] == nil else { throw ProtocolError("resource \(id) exists") }
+         guard let ownerCtx = contexts[owner] else { throw ProtocolError("blob \(id) for context \(owner), which does not exist") }
+         guard size > 0, size % pageSize == 0 else { throw ProtocolError("size \(size) not a multiple of \(pageSize)") }
+-        if let refused = budget.reserve(UInt64(size), ownerGen: ownerCtx.gen, within: limits) { throw ProtocolError(refused) }
+-        let lease = BlobLease(size: UInt64(size), budget: budget, ownerGen: ownerCtx.gen)
++        let (bucket, cap) = quotaBucketAndCap(for: ownerCtx)
++        if let refused = budget.reserve(UInt64(size), bucket: bucket, cap: cap, within: limits) { throw ProtocolError(refused) }
++        let lease = BlobLease(size: UInt64(size), budget: budget, bucket: bucket)
+         // Shared memory rather than anonymous: the owning context's executor process maps the same
+         // pages (handed over by descriptor) while this process maps them into the guest window.
+         let fd = exec_shm_create(size)
+@@ -204,14 +312,21 @@ final class MetalExecutor {
+         stats.bytesAllocated += size
+     }
+ 
+-    /// Reserves `res.size` bytes against the owning context's aperture quota before mapping it into
+-    /// the host-visible PCI BAR. Returns nil on success (attaching `res.apertureLease`), or the
+-    /// refusal reason if the context's aperture quota would be exceeded.
++    /// Reserves `res.size` bytes against the owning context or pod group's aperture quota before
++    /// mapping it into the host-visible PCI BAR. Returns nil on success, or the refusal reason.
+     func tryReserveAperture(for res: Resource) -> String? {
+-        if let refused = apertureBudget.reserve(UInt64(res.size), ownerGen: res.ownerGen, within: limits) {
++        let bucket: QuotaBucket
++        let cap: QuotaCap
++        if let ctx = contexts[res.owner], ctx.gen == res.ownerGen {
++            (bucket, cap) = quotaBucketAndCap(for: ctx)
++        } else {
++            bucket = .context(res.ownerGen)
++            cap = QuotaCap.forContext(limits)
++        }
++        if let refused = apertureBudget.reserve(UInt64(res.size), bucket: bucket, cap: cap) {
+             return refused
+         }
+-        res.apertureLease = ApertureLease(size: UInt64(res.size), ownerGen: res.ownerGen, budget: apertureBudget)
++        res.apertureLease = ApertureLease(size: UInt64(res.size), bucket: bucket, budget: apertureBudget)
+         return nil
+     }
+ 
+@@ -406,7 +521,7 @@ final class MetalExecutor {
+         let t0 = DispatchTime.now().uptimeNanoseconds
+         do {
+             let ex = try ExecutorProcess(path: MetalExecutor.executorPath, ctxID: ctx.id, deviceQueue: deviceQueue, owner: self)
+-            ex.configureMemoryBudget(limits.effectiveContextMemoryBytes)
++            ex.configureMemoryBudget(effectiveMemoryBudget(for: ctx))
+             ctx.exec = ex
+             log(String(format: "ctx %u executor started (pid %d) in %.1f ms", ctx.id, ex.pid,
+                        Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6))
+@@ -440,12 +555,13 @@ final class MetalExecutor {
+             ex.answerMemory(request: request, lease: nil)
+             return
+         }
+-        if let refused = budget.reserveMemory(size, ownerGen: ctx.gen, within: limits) {
++        let (bucket, cap) = quotaBucketAndCap(for: ctx)
++        if let refused = budget.reserveMemory(size, bucket: bucket, cap: cap, within: limits) {
+             log("ctx \(ex.ctxID) private GPU allocation of \(Limits.formatBytes(size)) refused: \(refused)")
+             ex.answerMemory(request: request, lease: nil)
+             return
+         }
+-        let lease = BlobLease(size: size, budget: budget, countsBlob: false, ownerGen: ctx.gen)
++        let lease = BlobLease(size: size, budget: budget, countsBlob: false, bucket: bucket)
+         ex.answerMemory(request: request, lease: lease)
+     }
+ 
+@@ -471,8 +587,12 @@ final class MetalExecutor {
+ 
+     func context(_ id: UInt32) -> Context? { contexts[id] }
+ 
+-    /// Latches `ctx` to path `p` on its first path-specific op; refuses a context that already uses the other path.
++    /// Latches `ctx` to path `p` on its first path-specific op; refuses a context that already uses the other path,
++    /// or one that has not attached to a pod quota grant when pod quota grants are required.
+     func claim(_ ctx: Context, _ p: Path) throws {
++        if limits.quotaAdminKey != nil && ctx.quotaGroup == nil {
++            throw ProtocolError("context \(ctx.id) must attach to a quota grant before running GPU work")
++        }
+         if let have = ctx.path {
+             guard have == p else { throw ProtocolError("context \(ctx.id) uses the \(have) path, not \(p)") }
+             return
+@@ -482,6 +602,10 @@ final class MetalExecutor {
+ 
+     func destroyContext(_ id: UInt32) {
+         guard let ctx = contexts.removeValue(forKey: id) else { return }
++        if let g = ctx.quotaGroup {
++            g.liveContexts = max(0, g.liveContexts - 1)
++            ctx.quotaGroup = nil
++        }
+         ctx.exec?.terminate()
+         if let m = ctx.msg {
+             // A guest event wait still registered will never be answered; the device drops its fence.
+@@ -506,6 +630,8 @@ final class MetalExecutor {
+     /// any still-mapped memory alive until it is unmapped.
+     func reset() {
+         for id in Array(contexts.keys) { destroyContext(id) }
++        for g in quotaGroups { g.revoked = true }
++        quotaGroups.removeAll()
+     }
+ 
+     // MARK: replies and status
+@@ -553,11 +679,18 @@ final class MetalExecutor {
+         guard let user else { return 0 }
+         let scope = Unmanaged<BlobScope>.fromOpaque(user).takeUnretainedValue()
+         let exec = scope.exec
+-        if let refused = exec.budget.reserveMemory(size, ownerGen: scope.ctxGen, within: exec.limits) {
++        var bucket: QuotaBucket = .context(scope.ctxGen)
++        var cap = QuotaCap.forContext(exec.limits)
++        exec.lookupQueue?.sync {
++            if let ctx = exec.contexts[scope.ctxID], ctx.gen == scope.ctxGen {
++                (bucket, cap) = exec.quotaBucketAndCap(for: ctx)
++            }
++        }
++        if let refused = exec.budget.reserveMemory(size, bucket: bucket, cap: cap, within: exec.limits) {
+             log("ctx \(scope.ctxID) private GPU allocation of \(Limits.formatBytes(size)) refused: \(refused)")
+             return 0
+         }
+-        let lease = BlobLease(size: size, budget: exec.budget, countsBlob: false, ownerGen: scope.ctxGen)
++        let lease = BlobLease(size: size, budget: exec.budget, countsBlob: false, bucket: bucket)
+         inProcessLeaseLock.lock()
+         let id = inProcessNextLease
+         inProcessNextLease += 1
+@@ -578,7 +711,7 @@ final class MetalExecutor {
+         let scope = ensureBlobScope(ctx, deviceQueue: deviceQueue)
+         let scopePtr = Unmanaged.passUnretained(scope).toOpaque()
+         let m = msgexec_new(MetalExecutor.blobLookup, scopePtr, ctx.msgQueue)!
+-        msgexec_set_memory_budget(m, limits.effectiveContextMemoryBytes, MetalExecutor.inProcessMemReserve, MetalExecutor.inProcessMemRelease, scopePtr)
++        msgexec_set_memory_budget(m, effectiveMemoryBudget(for: ctx), MetalExecutor.inProcessMemReserve, MetalExecutor.inProcessMemRelease, scopePtr)
+         ctx.msg = m
+         return m
+     }
+@@ -588,7 +721,7 @@ final class MetalExecutor {
+         let scope = ensureBlobScope(ctx, deviceQueue: deviceQueue)
+         let mv = mtlvexec_new(MetalExecutor.blobLookup, Unmanaged.passUnretained(scope).toOpaque(), ctx.msgQueue,
+                               UInt32(limits.maxObjectsPerContext), UInt32(limits.maxInFlightPerContext))!
+-        mtlvexec_set_memory_budget(mv, limits.effectiveContextMemoryBytes)
++        mtlvexec_set_memory_budget(mv, effectiveMemoryBudget(for: ctx))
+         ctx.mtlv = mv
+         return mv
+     }
+@@ -683,6 +816,38 @@ final class MetalExecutor {
+                 ctx.statusRes = statusRes
+                 reply(0)
+ 
++            case MV.opQuotaGrant:
++                let adminKey = try r.bytes(32)
++                let token = try r.bytes(32)
++                let maxBytes = try r.u64()
++                let maxAperture = try r.u64()
++                let maxBlobs = try r.u32()
++                let maxContexts = try r.u32()
++                try registerQuotaGrant(
++                    adminKey: adminKey,
++                    token: token,
++                    maxBytes: maxBytes,
++                    maxApertureBytes: maxAperture,
++                    maxBlobs: maxBlobs,
++                    maxContexts: maxContexts
++                )
++                reply(0)
++
++            case MV.opQuotaRevoke:
++                let adminKey = try r.bytes(32)
++                let token = try r.bytes(32)
++                try revokeQuotaGrant(adminKey: adminKey, token: token)
++                reply(0)
++
++            case MV.opQuotaAttach:
++                let token = try r.bytes(32)
++                let group = try attachQuotaGrant(ctx, token: token)
++                let cap = group.cap(within: limits)
++                var w = Writer()
++                w.u64(min(device.recommendedMaxWorkingSetSize, effectiveMemoryBudget(for: ctx)))
++                w.u64(cap.maxApertureBytes ?? 0)
++                reply(0, w.data)
++
+             case MV.opLibraryNew, MV.opLibraryNames, MV.opPipelineNew, MV.opEventNew,
+                  MV.opEventQuery, MV.opObjectFree, MV.opMemoryInfo:
+                 try claim(ctx, .mtlv)
+diff --git a/Sources/ContainerMetalGPU/MetalGPUExtension.swift b/Sources/ContainerMetalGPU/MetalGPUExtension.swift
+index 2fb252f..c5641d3 100644
+--- a/Sources/ContainerMetalGPU/MetalGPUExtension.swift
++++ b/Sources/ContainerMetalGPU/MetalGPUExtension.swift
+@@ -42,6 +42,16 @@ public final class MetalGPUExtension: VZInstanceExtension, @unchecked Sendable {
+         }
+     }
+ 
++    /// Check that a quota admin key file is readable and contains a valid 32-byte raw or
++    /// 64-character hex key. Throws `ContainerizationError(.invalidArgument)` on error.
++    public static func validateQuotaAdminKey(atPath path: String) throws {
++        do {
++            _ = try Limits.loadAdminKey(fromPath: path)
++        } catch {
++            throw ContainerizationError(.invalidArgument, message: "invalid gpu-quota-admin-key '\(path)': \(error)")
++        }
++    }
++
+     let gpu: MetalVirtioGPU
+ 
+     public init(
+@@ -49,7 +59,8 @@ public final class MetalGPUExtension: VZInstanceExtension, @unchecked Sendable {
+         memoryBudgetBytes: UInt64? = nil,
+         contextMemoryBudgetBytes: UInt64? = nil,
+         contextApertureBytes: UInt64? = nil,
+-        contextBlobLimit: Int? = nil
++        contextBlobLimit: Int? = nil,
++        quotaAdminKeyPath: String? = nil
+     ) throws {
+         guard let device = MTLCreateSystemDefaultDevice() else { throw ProtocolError("no Metal device") }
+         var limits = Limits.defaults(for: device)
+@@ -77,6 +88,13 @@ public final class MetalGPUExtension: VZInstanceExtension, @unchecked Sendable {
+             }
+             limits.maxBlobsPerContext = contextBlobLimit
+         }
++        if let quotaAdminKeyPath {
++            do {
++                limits.quotaAdminKey = try Limits.loadAdminKey(fromPath: quotaAdminKeyPath)
++            } catch {
++                throw ContainerizationError(.invalidArgument, message: "invalid gpu-quota-admin-key '\(quotaAdminKeyPath)': \(error)")
++            }
++        }
+         // launchd starts the runtime helper with 256 open files; every blob and executor holds one.
+         try raiseFileLimit(for: limits)
+         self.gpu = try MetalVirtioGPU(shmSize: sharedMemoryBytes, limits: limits)
+@@ -119,6 +137,7 @@ public struct MetalGPUVirtualMachineManager: VirtualMachineManager {
+     let contextMemoryBudgetBytes: UInt64?
+     let contextApertureBytes: UInt64?
+     let contextBlobLimit: Int?
++    let quotaAdminKeyPath: String?
+ 
+     public init(
+         base: VZVirtualMachineManager,
+@@ -127,6 +146,7 @@ public struct MetalGPUVirtualMachineManager: VirtualMachineManager {
+         contextMemoryBudgetBytes: UInt64? = nil,
+         contextApertureBytes: UInt64? = nil,
+         contextBlobLimit: Int? = nil,
++        quotaAdminKeyPath: String? = nil,
+         logger: Logger? = nil
+     ) {
+         self.base = base
+@@ -135,6 +155,7 @@ public struct MetalGPUVirtualMachineManager: VirtualMachineManager {
+         self.contextMemoryBudgetBytes = contextMemoryBudgetBytes
+         self.contextApertureBytes = contextApertureBytes
+         self.contextBlobLimit = contextBlobLimit
++        self.quotaAdminKeyPath = quotaAdminKeyPath
+         if let logger {
+             metalGPULogSink = { line in logger.info("\(line)") }
+         }
+@@ -148,7 +169,8 @@ public struct MetalGPUVirtualMachineManager: VirtualMachineManager {
+                 memoryBudgetBytes: memoryBudgetBytes,
+                 contextMemoryBudgetBytes: contextMemoryBudgetBytes,
+                 contextApertureBytes: contextApertureBytes,
+-                contextBlobLimit: contextBlobLimit
++                contextBlobLimit: contextBlobLimit,
++                quotaAdminKeyPath: quotaAdminKeyPath
+             )
+         )
+         return try base.create(config: StandardVMConfig(configuration: vmConfig))
+diff --git a/Sources/ContainerMetalGPU/Protocol.swift b/Sources/ContainerMetalGPU/Protocol.swift
+index 1ff89de..ee7ea21 100644
+--- a/Sources/ContainerMetalGPU/Protocol.swift
++++ b/Sources/ContainerMetalGPU/Protocol.swift
+@@ -62,6 +62,9 @@ enum MV {
+     static let opMemoryInfo: UInt32 = 8
+     static let opMsgBatch: UInt32 = 9  // metal-cpp messages, poc/mtlcpp/runtime/mtlcpp_wire.h
+     static let opMsgEvents: UInt32 = 10  // metal-cpp callback events, sent on ring 0
++    static let opQuotaGrant: UInt32 = 11  // admin: register a per-pod QuotaGroup grant
++    static let opQuotaRevoke: UInt32 = 12  // admin: revoke a per-pod QuotaGroup grant
++    static let opQuotaAttach: UInt32 = 13  // pod context: attach to a granted QuotaGroup
+ 
+     // ring 0 command buffer
+     static let opCBBegin: UInt32 = 16
+diff --git a/Sources/ContainerPersistence/MachineConfig.swift b/Sources/ContainerPersistence/MachineConfig.swift
+index d7248b3..2d91f4c 100644
+--- a/Sources/ContainerPersistence/MachineConfig.swift
++++ b/Sources/ContainerPersistence/MachineConfig.swift
+@@ -68,6 +68,8 @@ public struct MachineConfig: Codable, Sendable {
+     public let gpuCtxAperture: MemorySize?
+     /// Optional per-context blob count quota inside a shared VM.
+     public let gpuCtxBlobs: Int?
++    /// Optional host path to a 32-byte raw or 64-hex admin key requiring pod quota grants.
++    public let gpuQuotaAdminKeyPath: FilePath?
+ 
+     /// Default size of the GPU's shared-memory region, in GiB. 8 GiB maps whatever the guest memory.
+     public static let defaultGPUShmGiB = 8
+@@ -84,6 +86,7 @@ public struct MachineConfig: Codable, Sendable {
+         case gpuCtxMemory
+         case gpuCtxAperture
+         case gpuCtxBlobs
++        case gpuQuotaAdminKeyPath
+     }
+ 
+     /// Settable keys and their descriptions, for CLI help text generation.
+@@ -99,6 +102,7 @@ public struct MachineConfig: Codable, Sendable {
+         ("gpu-ctx-memory", "<size>", "Per-context GPU memory quota on a shared VM (e.g., 4G, 512M). Empty value resets to uncapped beyond gpu-memory."),
+         ("gpu-ctx-aperture", "<size>", "Per-context shared-memory aperture quota on a shared VM (e.g., 4G, 2G). Empty value resets to full gpu-shm."),
+         ("gpu-ctx-blobs", "<count>", "Per-context live blob limit on a shared VM (positive integer). Empty value resets to the VM-wide limit."),
++        ("gpu-quota-admin-key", "<path>", "Path to a 32-byte raw or 64-hex admin key requiring host-enforced pod quota grants. Empty value disables pod grant enforcement."),
+     ]
+ 
+     public init(
+@@ -112,7 +116,8 @@ public struct MachineConfig: Codable, Sendable {
+         gpuMemory: MemorySize? = nil,
+         gpuCtxMemory: MemorySize? = nil,
+         gpuCtxAperture: MemorySize? = nil,
+-        gpuCtxBlobs: Int? = nil
++        gpuCtxBlobs: Int? = nil,
++        gpuQuotaAdminKeyPath: FilePath? = nil
+     ) throws {
+         self.cpus = cpus ?? Self.defaultCPUs
+         self.memory = memory ?? Self.defaultMemory
+@@ -125,6 +130,7 @@ public struct MachineConfig: Codable, Sendable {
+         self.gpuCtxMemory = gpuCtxMemory
+         self.gpuCtxAperture = gpuCtxAperture
+         self.gpuCtxBlobs = gpuCtxBlobs
++        self.gpuQuotaAdminKeyPath = gpuQuotaAdminKeyPath
+ 
+         try self.validate()
+     }
+@@ -146,6 +152,7 @@ public struct MachineConfig: Codable, Sendable {
+         let gpuCtxMemory = try container.decodeIfPresent(MemorySize.self, forKey: .gpuCtxMemory)
+         let gpuCtxAperture = try container.decodeIfPresent(MemorySize.self, forKey: .gpuCtxAperture)
+         let gpuCtxBlobs = try container.decodeIfPresent(Int.self, forKey: .gpuCtxBlobs)
++        let gpuQuotaAdminKeyPath = try container.decodeIfPresent(String.self, forKey: .gpuQuotaAdminKeyPath).map { FilePath($0) }
+ 
+         try self.init(
+             cpus: cpus,
+@@ -158,7 +165,8 @@ public struct MachineConfig: Codable, Sendable {
+             gpuMemory: gpuMemory,
+             gpuCtxMemory: gpuCtxMemory,
+             gpuCtxAperture: gpuCtxAperture,
+-            gpuCtxBlobs: gpuCtxBlobs)
++            gpuCtxBlobs: gpuCtxBlobs,
++            gpuQuotaAdminKeyPath: gpuQuotaAdminKeyPath)
+     }
+ 
+     public func encode(to encoder: any Encoder) throws {
+@@ -174,6 +182,7 @@ public struct MachineConfig: Codable, Sendable {
+         try container.encodeIfPresent(gpuCtxMemory, forKey: .gpuCtxMemory)
+         try container.encodeIfPresent(gpuCtxAperture, forKey: .gpuCtxAperture)
+         try container.encodeIfPresent(gpuCtxBlobs, forKey: .gpuCtxBlobs)
++        try container.encodeIfPresent(gpuQuotaAdminKeyPath?.string, forKey: .gpuQuotaAdminKeyPath)
+     }
+ 
+     private func validate() throws {
+@@ -314,6 +323,12 @@ extension MachineConfig {
+         } else {
+             gpuCtxBlobs = self.gpuCtxBlobs
+         }
++        let gpuQuotaAdminKeyPath: FilePath?
++        if let raw = kwargs["gpu-quota-admin-key"] {
++            gpuQuotaAdminKeyPath = raw.isEmpty ? nil : FilePath(raw)
++        } else {
++            gpuQuotaAdminKeyPath = self.gpuQuotaAdminKeyPath
++        }
+         // Empty string explicitly clears the kernel override; absent key leaves it unchanged.
+         let kernelPath: FilePath?
+         if let raw = kwargs["kernel"] {
+@@ -333,7 +348,8 @@ extension MachineConfig {
+             gpuMemory: gpuMemory,
+             gpuCtxMemory: gpuCtxMemory,
+             gpuCtxAperture: gpuCtxAperture,
+-            gpuCtxBlobs: gpuCtxBlobs
++            gpuCtxBlobs: gpuCtxBlobs,
++            gpuQuotaAdminKeyPath: gpuQuotaAdminKeyPath
+         )
+     }
+ 
+@@ -407,4 +423,40 @@ extension MachineConfig {
+         }
+         return FilePath(absolute)
+     }
++
++    /// Resolves a GPU quota admin key path to absolute and checks that it points to a readable,
++    /// non-empty regular file. The host device parses the 32-byte raw or 64-hex key at boot.
++    public static func validateQuotaAdminKeyPath(_ path: String) throws -> FilePath {
++        let absolute = URL(fileURLWithPath: path).path
++        let fm = FileManager.default
++
++        var isDirectory: ObjCBool = false
++        guard fm.fileExists(atPath: absolute, isDirectory: &isDirectory) else {
++            throw ContainerizationError(
++                .invalidArgument,
++                message: "GPU quota admin key not found at '\(absolute)'"
++            )
++        }
++        guard !isDirectory.boolValue else {
++            throw ContainerizationError(
++                .invalidArgument,
++                message: "GPU quota admin key path '\(absolute)' is a directory, expected a file"
++            )
++        }
++        guard fm.isReadableFile(atPath: absolute) else {
++            throw ContainerizationError(
++                .invalidArgument,
++                message: "GPU quota admin key at '\(absolute)' is not readable"
++            )
++        }
++        let attrs = try fm.attributesOfItem(atPath: absolute)
++        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
++        guard size > 0 && size <= 1024 else {
++            throw ContainerizationError(
++                .invalidArgument,
++                message: "GPU quota admin key at '\(absolute)' must be a 32-byte raw or 64-character hex file"
++            )
++        }
++        return FilePath(absolute)
++    }
+ }
+diff --git a/Sources/ContainerResource/Container/ContainerConfiguration.swift b/Sources/ContainerResource/Container/ContainerConfiguration.swift
+index d2e7b34..eaacaa3 100644
+--- a/Sources/ContainerResource/Container/ContainerConfiguration.swift
++++ b/Sources/ContainerResource/Container/ContainerConfiguration.swift
+@@ -60,6 +60,8 @@ public struct ContainerConfiguration: Sendable, Codable {
+     public var gpuCtxApertureBytes: UInt64? = nil
+     /// Optional per-context live blob count quota (nil = VM-wide limit).
+     public var gpuCtxBlobs: Int? = nil
++    /// Optional host path to a 32-byte raw or 64-hex admin key requiring pod quota grants.
++    public var gpuQuotaAdminKeyPath: String? = nil
+     /// Enable SSH agent socket forwarding from host to container.
+     public var ssh: Bool = false
+     /// Whether to mount the rootfs as read-only.
+@@ -107,6 +109,7 @@ public struct ContainerConfiguration: Sendable, Codable {
+         case gpuCtxMemoryBytes
+         case gpuCtxApertureBytes
+         case gpuCtxBlobs
++        case gpuQuotaAdminKeyPath
+         case ssh
+         case readOnly
+         case useInit
+@@ -151,6 +154,7 @@ public struct ContainerConfiguration: Sendable, Codable {
+         gpuCtxMemoryBytes = try container.decodeIfPresent(UInt64.self, forKey: .gpuCtxMemoryBytes)
+         gpuCtxApertureBytes = try container.decodeIfPresent(UInt64.self, forKey: .gpuCtxApertureBytes)
+         gpuCtxBlobs = try container.decodeIfPresent(Int.self, forKey: .gpuCtxBlobs)
++        gpuQuotaAdminKeyPath = try container.decodeIfPresent(String.self, forKey: .gpuQuotaAdminKeyPath)
+         ssh = try container.decodeIfPresent(Bool.self, forKey: .ssh) ?? false
+         readOnly = try container.decodeIfPresent(Bool.self, forKey: .readOnly) ?? false
+         useInit = try container.decodeIfPresent(Bool.self, forKey: .useInit) ?? false
+diff --git a/Sources/Services/ContainerAPIService/Client/Flags.swift b/Sources/Services/ContainerAPIService/Client/Flags.swift
+index a870496..1a6e881 100644
+--- a/Sources/Services/ContainerAPIService/Client/Flags.swift
++++ b/Sources/Services/ContainerAPIService/Client/Flags.swift
+@@ -415,6 +415,16 @@ public struct Flags {
+         )
+         public var gpuCtxBlobs: Int?
+ 
++        @Option(
++            name: .long,
++            help: .init("Path to a 32-byte raw or 64-hex admin key requiring host-enforced pod quota grants", valueName: "path"),
++            completion: .file(),
++            transform: { str in
++                URL(fileURLWithPath: str, relativeTo: .currentDirectory()).absoluteURL.path(percentEncoded: false)
++            }
++        )
++        public var gpuQuotaAdminKey: String?
++
+         @Option(name: [.customLong("volume"), .short], help: "Bind mount a volume into the container")
+         public var volumes: [String] = []
+ 
+@@ -480,6 +490,9 @@ public struct Flags {
+                     throw ValidationError("invalid `--gpu-ctx-blobs` '\(gpuCtxBlobs)': must be greater than 0")
+                 }
+             }
++            if gpuQuotaAdminKey != nil && gpus == nil {
++                throw ValidationError("`--gpu-quota-admin-key` requires `--gpus`")
++            }
+             if dnsDisabled {
+                 let hasDNSConfig =
+                     !dns.nameservers.isEmpty
+diff --git a/Sources/Services/ContainerAPIService/Client/Utility.swift b/Sources/Services/ContainerAPIService/Client/Utility.swift
+index c9cfaf6..0654310 100644
+--- a/Sources/Services/ContainerAPIService/Client/Utility.swift
++++ b/Sources/Services/ContainerAPIService/Client/Utility.swift
+@@ -89,6 +89,7 @@ public struct Utility {
+         var gpuCtxMemoryBytes: UInt64?
+         var gpuCtxApertureBytes: UInt64?
+         var gpuCtxBlobs: Int?
++        var gpuQuotaAdminKeyPath: String?
+         if management.gpus != nil {
+             try MachineConfig.validateGPUShm(
+                 shmGiB: management.gpuShm ?? MachineConfig.defaultGPUShmGiB,
+@@ -121,6 +122,9 @@ public struct Utility {
+                 }
+                 gpuCtxBlobs = count
+             }
++            if let rawKeyPath = management.gpuQuotaAdminKey {
++                gpuQuotaAdminKeyPath = try MachineConfig.validateQuotaAdminKeyPath(rawKeyPath).string
++            }
+         }
+ 
+         let scheme = try RequestScheme(registry.scheme)
+@@ -246,6 +250,7 @@ public struct Utility {
+         config.gpuCtxMemoryBytes = gpuCtxMemoryBytes
+         config.gpuCtxApertureBytes = gpuCtxApertureBytes
+         config.gpuCtxBlobs = gpuCtxBlobs
++        config.gpuQuotaAdminKeyPath = gpuQuotaAdminKeyPath
+ 
+         // Parse network specifications with properties
+         let parsedNetworks = try management.networks.map { try Parser.network($0) }
+diff --git a/Sources/Services/MachineAPIService/Server/MachinesService.swift b/Sources/Services/MachineAPIService/Server/MachinesService.swift
+index 2213a34..689670f 100644
+--- a/Sources/Services/MachineAPIService/Server/MachinesService.swift
++++ b/Sources/Services/MachineAPIService/Server/MachinesService.swift
+@@ -371,6 +371,9 @@ public actor MachinesService {
+             config.gpuCtxMemoryBytes = bootConfig.gpuCtxMemory?.toUInt64(unit: .bytes)
+             config.gpuCtxApertureBytes = bootConfig.gpuCtxAperture?.toUInt64(unit: .bytes)
+             config.gpuCtxBlobs = bootConfig.gpuCtxBlobs
++            if let keyPath = bootConfig.gpuQuotaAdminKeyPath {
++                config.gpuQuotaAdminKeyPath = try MachineConfig.validateQuotaAdminKeyPath(keyPath.string).string
++            }
+             config.resources.cpus = bootConfig.cpus
+             config.resources.cpuOverhead = 0
+             config.resources.memoryInBytes = bootConfig.memory.toUInt64(unit: .bytes)
+diff --git a/Sources/Services/RuntimeLinux/Server/RuntimeService.swift b/Sources/Services/RuntimeLinux/Server/RuntimeService.swift
+index a3830ba..32bffa8 100644
+--- a/Sources/Services/RuntimeLinux/Server/RuntimeService.swift
++++ b/Sources/Services/RuntimeLinux/Server/RuntimeService.swift
+@@ -203,6 +203,9 @@ public actor RuntimeService {
+                 if let ctxBlobs = config.gpuCtxBlobs, ctxBlobs <= 0 {
+                     throw ContainerizationError(.invalidArgument, message: "gpu-ctx-blobs must be greater than 0")
+                 }
++                if let keyPath = config.gpuQuotaAdminKeyPath {
++                    try MetalGPUExtension.validateQuotaAdminKey(atPath: keyPath)
++                }
+                 vmm = MetalGPUVirtualMachineManager(
+                     base: baseVMM,
+                     sharedMemoryBytes: UInt64(config.gpuShmGiB) << 30,
+@@ -210,6 +213,7 @@ public actor RuntimeService {
+                     contextMemoryBudgetBytes: config.gpuCtxMemoryBytes,
+                     contextApertureBytes: config.gpuCtxApertureBytes,
+                     contextBlobLimit: config.gpuCtxBlobs,
++                    quotaAdminKeyPath: config.gpuQuotaAdminKeyPath,
+                     logger: self.log)
+             } else {
+                 vmm = baseVMM
+-- 
+2.54.0 (Apple Git-157)
+

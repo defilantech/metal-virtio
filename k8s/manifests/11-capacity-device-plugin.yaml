@@ -1,0 +1,83 @@
+# Capacity-aware Kubernetes Device Plugin for metal-virtio shared Mac GPU nodes.
+#
+# Replaces 10-device-plugin.yaml when sharing one Mac node VM across multiple GPU pods.
+# Queries /dev/dri/renderD128 (mtlv_caps) at startup, advertises discrete GiB units of GPU
+# working-set memory as metal-virtio.dev/gpu-memory-gib, and optionally registers host-enforced
+# per-pod QuotaGroup grants (MTLV_OP_QUOTA_GRANT) so all DRM contexts opened by a pod share one
+# memory, aperture, blob, and context quota.
+#
+# Build and import into microk8s on the Mac node:
+#   container build --platform linux/arm64 -t metal-virtio-device-plugin:dev k8s/device-plugin
+#   container image save --platform linux/arm64 -o k8s/out/metal-virtio-device-plugin.tar metal-virtio-device-plugin:dev
+#   container machine run -i -n macnode -- sudo /snap/bin/microk8s ctr image import - < k8s/out/metal-virtio-device-plugin.tar
+#
+# To enable host-enforced pod quota grants (recommended for multi-pod nodes):
+#   1. Generate a 32-byte key on the Mac: openssl rand -hex 32 > ~/metal-virtio-quota-admin.key
+#   2. Pass --gpu-quota-admin-key ~/metal-virtio-quota-admin.key on container machine create
+#      (or container machine set --name macnode gpu-quota-admin-key=~/metal-virtio-quota-admin.key).
+#   3. Copy the same key into the node VM root-only:
+#        container machine run -i -n macnode -- sudo sh -c 'mkdir -p /etc/metal-virtio && cat > /etc/metal-virtio/quota-admin.key && chmod 600 /etc/metal-virtio/quota-admin.key' < ~/metal-virtio-quota-admin.key
+#   4. Uncomment the --admin-key-file arg and quota-admin-key volume below.
+#
+# Label the Mac node: kubectl label node <node> accelerator=metal-vm
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: metal-virtio-capacity-device-plugin
+  namespace: kube-system
+  labels:
+    app: metal-virtio-capacity-device-plugin
+spec:
+  selector:
+    matchLabels:
+      app: metal-virtio-capacity-device-plugin
+  template:
+    metadata:
+      labels:
+        app: metal-virtio-capacity-device-plugin
+    spec:
+      nodeSelector:
+        accelerator: metal-vm
+      priorityClassName: system-node-critical
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: device-plugin
+          image: docker.io/library/metal-virtio-device-plugin:dev
+          imagePullPolicy: IfNotPresent
+          args:
+            - --resource-name=metal-virtio.dev/gpu-memory-gib
+            - --render-node=/dev/dri/renderD128
+            - --unit-mib=1024
+            - --reserve-gib=2
+            - --min-aperture-mib=256
+            - --max-blobs-per-pod=256
+            - --max-contexts-per-pod=4
+            # Uncomment to require host-enforced per-pod quota grants (fail-closed):
+            # - --admin-key-file=/etc/metal-virtio/quota-admin.key
+          securityContext:
+            # Needs read/write access to /dev/dri/renderD128 and kubelet's device-plugin socket.
+            privileged: true
+          volumeMounts:
+            - name: device-plugin
+              mountPath: /var/lib/kubelet/device-plugins
+            - name: dri
+              mountPath: /dev/dri
+            # Uncomment alongside --admin-key-file above:
+            # - name: quota-admin-key
+            #   mountPath: /etc/metal-virtio/quota-admin.key
+            #   readOnly: true
+      volumes:
+        - name: device-plugin
+          hostPath:
+            path: /var/lib/kubelet/device-plugins
+            type: Directory
+        - name: dri
+          hostPath:
+            path: /dev/dri
+            type: Directory
+        # Uncomment alongside --admin-key-file above:
+        # - name: quota-admin-key
+        #   hostPath:
+        #     path: /etc/metal-virtio/quota-admin.key
+        #     type: File

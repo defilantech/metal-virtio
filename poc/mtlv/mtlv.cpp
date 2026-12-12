@@ -129,6 +129,24 @@ static int64_t getparam(int fd, uint64_t p) {
     return v;
 }
 
+static int hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool parse_quota_token(const char * hex, uint8_t out[32]) {
+    if (!hex) return false;
+    for (int i = 0; i < 32; i++) {
+        int hi = hex_nibble(hex[i * 2]);
+        int lo = hi >= 0 ? hex_nibble(hex[i * 2 + 1]) : -1;
+        if (hi < 0 || lo < 0) return false;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return hex[64] == '\0';
+}
+
 bool DeviceImpl::init() {
     const char * node = getenv("MTLV_RENDER_NODE");
     fd = open(node ? node : "/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
@@ -166,6 +184,31 @@ bool DeviceImpl::init() {
     std::vector<uint8_t> p;
     { Rec r(p, MTLV_OP_SETUP); r.u32(0); r.u32(reply.res); r.u32(status.res); }
     if (query(p, nullptr) != 0) die("SETUP");
+
+    if (const char * tok_hex = getenv("METAL_VIRTIO_QUOTA_TOKEN"); tok_hex && tok_hex[0]) {
+        uint8_t tok[32];
+        if (!parse_quota_token(tok_hex, tok)) {
+            fprintf(stderr, "mtlv: invalid METAL_VIRTIO_QUOTA_TOKEN (expected 64 hex chars)\n");
+            return false;
+        }
+        std::vector<uint8_t> ap, out;
+        { Rec r(ap, MTLV_OP_QUOTA_ATTACH); r.u32(0); r.bytes(tok, sizeof tok); }
+        if (query(ap, &out) != 0) {
+            fprintf(stderr, "mtlv: QUOTA_ATTACH refused\n");
+            return false;
+        }
+        if (out.size() >= 16) {
+            uint64_t granted_mem = 0, granted_ap = 0;
+            memcpy(&granted_mem, out.data(), 8);
+            memcpy(&granted_ap, out.data() + 8, 8);
+            if (granted_mem > 0 && granted_mem < caps.recommended_max_working_set_size) {
+                caps.recommended_max_working_set_size = granted_mem;
+            }
+            if (granted_ap > 0 && granted_ap < caps.shm_size) {
+                caps.shm_size = granted_ap;
+            }
+        }
+    }
     return true;
 }
 

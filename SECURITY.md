@@ -34,7 +34,15 @@ network and memory), the device's process, and other guest contexts' GPU memory.
   queue per context. For shared Kubernetes node VMs, optional per-context quotas (`--gpu-ctx-memory`
   / `gpu-ctx-memory=...`, `--gpu-ctx-aperture` / `gpu-ctx-aperture=...`, and `--gpu-ctx-blobs` /
   `gpu-ctx-blobs=...`) cap each context's GPU memory, mapped shared-memory aperture, and blob count
-  so one context cannot starve co-located contexts. Crossing any limit fails that request. Blobs
+  so one context cannot starve co-located contexts. For multi-pod Kubernetes nodes where an
+  unprivileged pod might open multiple `/dev/dri/renderD128` descriptors, `--gpu-quota-admin-key` /
+  `gpu-quota-admin-key=...` switches the device into fail-closed pod-grant mode: unattached
+  contexts are capped at 2 small bootstrap blobs and cannot run GPU work, the root-only node
+  device plugin (`k8s/device-plugin/`) authenticates `MTLV_OP_QUOTA_GRANT` / `REVOKE` with the
+  32-byte admin key (compared in constant time with `timingsafe_bcmp`), and every context opened
+  by a pod attaches via `METAL_VIRTIO_QUOTA_TOKEN` to share one memory, aperture, blob-count, and
+  context-count `QuotaGroup` ([docs/k8s-gpu-scheduling.md](docs/k8s-gpu-scheduling.md)). Crossing any
+  limit fails that request. Blobs
   count until their memory is actually freed in both the device and the executor that mapped them
   (a command buffer still running keeps them), private `metal-cpp` allocations (buffers, textures,
   heaps, acceleration structures, tensors) reserve against the same budgets until deallocated, and
@@ -109,11 +117,11 @@ network and memory), the device's process, and other guest contexts' GPU memory.
 - Guest shaders still reach the host's Metal shader compiler and GPU driver, as web content does
   through WebGPU.
 - The executor enters its sandbox with `sandbox_init`, which macOS has deprecated.
-- Per-context quotas (`gpu-ctx-memory`, `gpu-ctx-aperture`, `gpu-ctx-blobs`) are enforced per DRM
-  context (`open("/dev/dri/renderD128")`), not per Kubernetes pod: they prevent accidental
-  starvation between co-located pods, but a hostile unprivileged pod on a shared node VM could still
-  open multiple render-node FDs to multiply its share unless paired with pod-level identity or
-  mediation (tracked in issue #33).
+- Per-context quotas (`gpu-ctx-memory`, `gpu-ctx-aperture`, `gpu-ctx-blobs`) without
+  `--gpu-quota-admin-key` are enforced per DRM context (`open("/dev/dri/renderD128")`), not per
+  Kubernetes pod: enable `--gpu-quota-admin-key` with `k8s/device-plugin/` on shared node VMs to
+  bind all contexts opened by a pod into one host-enforced `QuotaGroup`. Note that guest root (such
+  as a privileged pod on the node VM) remains inside the node VM trust boundary.
 - Executors run without Metal's on-disk shader cache (it is shared by every app of the user), so
   they recompile shaders.
 - Argument-table indexes are checked against Metal's per-function maximums (31 buffers, 128 textures,
