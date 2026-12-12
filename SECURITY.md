@@ -41,8 +41,10 @@ network and memory), the device's process, and other guest contexts' GPU memory.
   device plugin (`k8s/device-plugin/`) authenticates `MTLV_OP_QUOTA_GRANT` / `REVOKE` with the
   32-byte admin key (compared in constant time with `timingsafe_bcmp`), and every context opened
   by a pod attaches via `METAL_VIRTIO_QUOTA_TOKEN` to share one memory, aperture, blob-count, and
-  context-count `QuotaGroup` ([docs/k8s-gpu-scheduling.md](docs/k8s-gpu-scheduling.md)). Crossing any
-  limit fails that request. Blobs
+  context-count `QuotaGroup` ([docs/k8s-gpu-scheduling.md](docs/k8s-gpu-scheduling.md)). Optional
+  per-context active command-buffer shaping (`--gpu-ctx-max-active-cbs` /
+  `gpu-ctx-max-active-cbs=...`) caps how many command buffers a context dispatches into Metal at
+  once (queuing extras up to 32 in host FIFO order). Crossing any limit fails that request. Blobs
   count until their memory is actually freed in both the device and the executor that mapped them
   (a command buffer still running keeps them), private `metal-cpp` allocations (buffers, textures,
   heaps, acceleration structures, tensors) reserve against the same budgets until deallocated, and
@@ -116,6 +118,9 @@ network and memory), the device's process, and other guest contexts' GPU memory.
 
 - Guest shaders still reach the host's Metal shader compiler and GPU driver, as web content does
   through WebGPU.
+- Metal does not hard-partition GPU compute cores across processes: a co-located context running
+  sustained heavy compute shaders can still degrade another context's tail latency, at the same
+  rate as two native macOS Metal processes ([docs/results/2026-12-12-m6-contention/](docs/results/2026-12-12-m6-contention/README.md)).
 - The executor enters its sandbox with `sandbox_init`, which macOS has deprecated.
 - Per-context quotas (`gpu-ctx-memory`, `gpu-ctx-aperture`, `gpu-ctx-blobs`) without
   `--gpu-quota-admin-key` are enforced per DRM context (`open("/dev/dri/renderD128")`), not per

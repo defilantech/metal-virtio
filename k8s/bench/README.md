@@ -27,6 +27,7 @@ Images: `llmkube-llama-mtlv:dev` and, for correctness runs, `llmkube-llama-mtlv:
 | `greedy.sh` | greedy output native vs container (`llama-simple`), native server vs pod (temperature 0) |
 | `sharing.sh` | two `--gpus` containers at once; two pods sharing one node's device |
 | `quotas.sh` | two pods sharing one node VM with `gpu-ctx-memory` / `gpu-ctx-aperture`: rogue pod hits its quota cleanly while a co-located serving pod stays up |
+| `contention.sh` | interactive decode p50/p95/p99 latency on Pod A solo vs. under heavy prefill from Pod B (plus optional native two-process baseline); see also `scripts/bench-metal-contention.swift` and [../../docs/results/2026-12-12-m6-contention/](../../docs/results/2026-12-12-m6-contention/README.md) |
 | `context-limits.sh` | 27B at 65536 and 98304 context with a 25k-token prompt; memory breakdown |
 | `host-memory.sh` | where a loaded 27B shows up in host memory statistics |
 | `lifecycle.sh` | ten back-to-back GPU containers, pod delete, node machine stop and start |

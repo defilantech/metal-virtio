@@ -1,0 +1,59 @@
+{
+  "device" : "Apple M6",
+  "interactiveIters" : 1512,
+  "noisy25msIters" : 25343,
+  "noisy5msIters" : 4903,
+  "results" : [
+    {
+      "label" : "native-solo",
+      "maxMs" : 1.172125,
+      "meanMs" : 0.3687348566666665,
+      "p50Ms" : 0.331333,
+      "p95Ms" : 0.485917,
+      "p99Ms" : 0.956292,
+      "samples" : 300,
+      "throughputOpsPerSec" : 2707.688142018243
+    },
+    {
+      "label" : "native-2proc-5ms-depth1",
+      "maxMs" : 1.5265,
+      "meanMs" : 0.7259359799999998,
+      "p50Ms" : 0.675458,
+      "p95Ms" : 1.039042,
+      "p99Ms" : 1.282125,
+      "samples" : 300,
+      "throughputOpsPerSec" : 1375.6464323077498
+    },
+    {
+      "label" : "native-2proc-5ms-depth8",
+      "maxMs" : 1.865041,
+      "meanMs" : 0.7240072166666663,
+      "p50Ms" : 0.669791,
+      "p95Ms" : 1.018917,
+      "p99Ms" : 1.359208,
+      "samples" : 300,
+      "throughputOpsPerSec" : 1379.08287541078
+    },
+    {
+      "label" : "native-2proc-25ms-depth1",
+      "maxMs" : 8.211,
+      "meanMs" : 2.670736549999998,
+      "p50Ms" : 2.500708,
+      "p95Ms" : 5.49775,
+      "p99Ms" : 7.930042,
+      "samples" : 300,
+      "throughputOpsPerSec" : 374.2713600950613
+    },
+    {
+      "label" : "native-2proc-25ms-depth8",
+      "maxMs" : 8.221625,
+      "meanMs" : 2.5618976533333324,
+      "p50Ms" : 2.527791,
+      "p95Ms" : 4.908,
+      "p99Ms" : 5.973458,
+      "samples" : 300,
+      "throughputOpsPerSec" : 390.1518940914685
+    }
+  ],
+  "samples" : 300
+}
