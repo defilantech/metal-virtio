@@ -22,6 +22,8 @@ enum {
     EXEC_MSG_MTLV_CONFIG = 5, // payload: u32 max_objects, u32 max_in_flight
     EXEC_MSG_MTLV_QUERY = 6,  // id: query; payload: raw ring-1 mtlv query record
     EXEC_MSG_MTLV_CB = 7,     // id: cb; payload: raw ring-0 mtlv command buffer records
+    EXEC_MSG_MEM_CONFIG = 8,  // payload: u64 max_gpu_bytes (configured GPU memory budget)
+    EXEC_MSG_MEM_RESULT = 9,  // id: request; payload: u32 ok, u32 pad, u64 lease_id
     // executor -> VM process
     EXEC_MSG_REPLY = 10,      // id: batch or query; payload: i32 err, then the reply bytes
     EXEC_MSG_EVENTS = 11,     // id: wait; payload: u32 count, then the event records
@@ -29,6 +31,8 @@ enum {
     EXEC_MSG_HELLO = 13,      // payload: text (the sandbox self-check), logged by the VM process
     EXEC_MSG_MTLV_CB_DONE = 14, // id: cb; payload: u32 seq, u32 slot, i32 err, u32 dispatches, err_msg bytes
     EXEC_MSG_BLOB_FREED = 15,   // id: lease_id; payload: u32 res (MTLBuffer deallocator ran)
+    EXEC_MSG_MEM_RESERVE = 16,  // id: request; payload: u64 size (private GPU allocation request)
+    EXEC_MSG_MEM_RELEASE = 17,  // id: lease_id; payload: empty (private GPU allocation freed)
 };
 
 // The largest message either side accepts. A batch is at most one control request (64 MiB, the device's

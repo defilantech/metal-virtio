@@ -156,7 +156,7 @@ final class MetalExecutor {
         name.append(Data(count: 128 - name.count))
         w.append(name)
         w.u64(UInt64(device.maxBufferLength))
-        w.u64(device.recommendedMaxWorkingSetSize)
+        w.u64(min(device.recommendedMaxWorkingSetSize, limits.maxBlobBytes))
         w.u64(UInt64(device.maxThreadgroupMemoryLength))
         w.u32(device.hasUnifiedMemory ? 1 : 0)
         w.u32(UInt32(device.location.rawValue))
@@ -390,6 +390,7 @@ final class MetalExecutor {
         let t0 = DispatchTime.now().uptimeNanoseconds
         do {
             let ex = try ExecutorProcess(path: MetalExecutor.executorPath, ctxID: ctx.id, deviceQueue: deviceQueue, owner: self)
+            ex.configureMemoryBudget(limits.maxBlobBytes)
             ctx.exec = ex
             log(String(format: "ctx %u executor started (pid %d) in %.1f ms", ctx.id, ex.pid,
                        Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6))
@@ -415,6 +416,21 @@ final class MetalExecutor {
             log("ctx \(ex.ctxID) executor asked for blob \(res), which it does not own: refused")
             ex.answerBlob(request: request, res: res, fd: nil, size: 0, lease: nil)
         }
+    }
+
+    /// An executor asks to reserve private GPU memory (metal-cpp newBuffer/newTexture/newHeap/...).
+    func grantMemory(to ex: ExecutorProcess, request: UInt64, size: UInt64) {
+        guard let ctx = contexts[ex.ctxID], ctx.exec === ex else {
+            ex.answerMemory(request: request, lease: nil)
+            return
+        }
+        if let refused = budget.reserveMemory(size, within: limits) {
+            log("ctx \(ex.ctxID) private GPU allocation of \(Limits.formatBytes(size)) refused: \(refused)")
+            ex.answerMemory(request: request, lease: nil)
+            return
+        }
+        let lease = BlobLease(size: size, budget: budget, countsBlob: false)
+        ex.answerMemory(request: request, lease: lease)
     }
 
     /// Removes every resource (device reset); same ownership rule as removeResource.
@@ -511,10 +527,42 @@ final class MetalExecutor {
         return scope
     }
 
+    /// Process-global lease table for MVGPU_EXEC=inprocess private GPU allocations, so a Metal
+    /// object's deallocator releasing a lease after a context closes can never touch freed memory.
+    private static let inProcessLeaseLock = NSLock()
+    private static var inProcessNextLease: UInt64 = 1
+    private static var inProcessLeases: [UInt64: BlobLease] = [:]
+
+    private static let inProcessMemReserve: msgexec_mem_reserve_fn = { user, size, outLease in
+        guard let user else { return 0 }
+        let scope = Unmanaged<BlobScope>.fromOpaque(user).takeUnretainedValue()
+        let exec = scope.exec
+        if let refused = exec.budget.reserveMemory(size, within: exec.limits) {
+            log("ctx \(scope.ctxID) private GPU allocation of \(Limits.formatBytes(size)) refused: \(refused)")
+            return 0
+        }
+        let lease = BlobLease(size: size, budget: exec.budget, countsBlob: false)
+        inProcessLeaseLock.lock()
+        let id = inProcessNextLease
+        inProcessNextLease += 1
+        inProcessLeases[id] = lease
+        inProcessLeaseLock.unlock()
+        outLease?.pointee = id
+        return 1
+    }
+
+    private static let inProcessMemRelease: msgexec_mem_release_fn = { _, leaseID in
+        inProcessLeaseLock.lock()
+        inProcessLeases.removeValue(forKey: leaseID)
+        inProcessLeaseLock.unlock()
+    }
+
     private func messageExecutor(_ ctx: Context, deviceQueue: DispatchQueue) -> UnsafeMutableRawPointer {
         if let m = ctx.msg { return m }
         let scope = ensureBlobScope(ctx, deviceQueue: deviceQueue)
-        let m = msgexec_new(MetalExecutor.blobLookup, Unmanaged.passUnretained(scope).toOpaque(), ctx.msgQueue)!
+        let scopePtr = Unmanaged.passUnretained(scope).toOpaque()
+        let m = msgexec_new(MetalExecutor.blobLookup, scopePtr, ctx.msgQueue)!
+        msgexec_set_memory_budget(m, limits.maxBlobBytes, MetalExecutor.inProcessMemReserve, MetalExecutor.inProcessMemRelease, scopePtr)
         ctx.msg = m
         return m
     }
@@ -524,6 +572,7 @@ final class MetalExecutor {
         let scope = ensureBlobScope(ctx, deviceQueue: deviceQueue)
         let mv = mtlvexec_new(MetalExecutor.blobLookup, Unmanaged.passUnretained(scope).toOpaque(), ctx.msgQueue,
                               UInt32(limits.maxObjectsPerContext), UInt32(limits.maxInFlightPerContext))!
+        mtlvexec_set_memory_budget(mv, limits.maxBlobBytes)
         ctx.mtlv = mv
         return mv
     }

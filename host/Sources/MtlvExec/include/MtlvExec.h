@@ -31,6 +31,10 @@ void* mtlvexec_new(mtlvexec_blob_fn blob, void* user, dispatch_queue_t queue,
 // Updates per-context limits before work runs. Call on `queue`.
 void mtlvexec_configure(void* ctx, uint32_t max_objects, uint32_t max_in_flight);
 
+// Sets the device's GPU memory budget (in bytes) reported by MEMORY_INFO; 0 means uncapped beyond
+// the Metal device's recommendedMaxWorkingSetSize. Call on `queue`.
+void mtlvexec_set_memory_budget(void* ctx, uint64_t max_gpu_bytes);
+
 // Signals every event any in-flight command buffer waits on and marks the context dead (frees once
 // pending async work finishes). Call on `queue`.
 void mtlvexec_free(void* ctx);

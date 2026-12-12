@@ -21,9 +21,45 @@ struct Limits {
     /// Libraries, pipelines and events one context may hold (compiles in flight count too).
     var maxObjectsPerContext = 4096
 
-    /// The defaults: blob memory is bounded by what Metal recommends this device keep resident.
+    /// The defaults: GPU memory is bounded by what Metal recommends this device keep resident.
     static func defaults(for device: MTLDevice) -> Limits {
         Limits(maxBlobBytes: device.recommendedMaxWorkingSetSize)
+    }
+
+    /// Formats a byte count cleanly for logs and error messages.
+    static func formatBytes(_ bytes: UInt64) -> String {
+        let gib: UInt64 = 1 << 30
+        let mib: UInt64 = 1 << 20
+        let kib: UInt64 = 1 << 10
+        if bytes >= gib && bytes % gib == 0 { return "\(bytes / gib) GiB" }
+        if bytes >= mib && bytes % mib == 0 { return "\(bytes / mib) MiB" }
+        if bytes >= kib && bytes % kib == 0 { return "\(bytes / kib) KiB" }
+        return "\(bytes) bytes"
+    }
+
+    /// Parses a positive memory size with a power-of-two suffix (for example 4g, 4GiB, 512m, 512MiB).
+    static func parseByteSize(_ raw: String) throws -> UInt64 {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let suffixes: [(String, UInt64)] = [
+            ("gib", 1 << 30), ("gb", 1 << 30), ("g", 1 << 30),
+            ("mib", 1 << 20), ("mb", 1 << 20), ("m", 1 << 20),
+            ("kib", 1 << 10), ("kb", 1 << 10), ("k", 1 << 10),
+        ]
+        var numPart = s
+        var scale: UInt64 = 1
+        for (suffix, mult) in suffixes where s.hasSuffix(suffix) {
+            numPart = String(s.dropLast(suffix.count))
+            scale = mult
+            break
+        }
+        guard !numPart.isEmpty, let count = UInt64(numPart), count > 0 else {
+            throw ProtocolError("invalid GPU memory budget '\(raw)' (use a positive size such as 4g or 512m)")
+        }
+        let (bytes, overflow) = count.multipliedReportingOverflow(by: scale)
+        guard !overflow else {
+            throw ProtocolError("GPU memory budget '\(raw)' overflows 64-bit byte count")
+        }
+        return bytes
     }
 }
 
@@ -48,23 +84,29 @@ func raiseFileLimit(for limits: Limits) throws {
     }
 }
 
-/// Blob memory and blob count, held from creation until the blob's MTLBuffer is actually freed. A guest's
-/// UNREF only takes a blob out of the table; a command buffer still running (or waiting on an event) keeps
-/// the buffer, its pages and its descriptor, so the blob has to keep counting until then. The release runs
-/// in the buffer's deallocator, on whatever thread frees it, hence the lock.
+/// GPU memory and blob count, held from creation until the backing MTLBuffer or private Metal
+/// allocation is actually freed. A guest's UNREF only takes a blob out of the table; a command
+/// buffer still running (or waiting on an event) keeps the buffer, its pages and its descriptor,
+/// so it has to keep counting until then. Private allocations created inside mvgpu-exec (buffers,
+/// textures, heaps, acceleration structures, tensors) count against `maxBlobBytes` too, without
+/// consuming a blob slot. Releases run in deallocators on arbitrary threads, hence the lock.
 final class BlobBudget {
     private let lock = NSLock()
     private var heldBytes: UInt64 = 0
+    private var heldPrivateBytes: UInt64 = 0
     private var heldCount = 0
 
     var bytes: UInt64 { lock.lock(); defer { lock.unlock() }; return heldBytes }
+    var privateBytes: UInt64 { lock.lock(); defer { lock.unlock() }; return heldPrivateBytes }
     var count: Int { lock.lock(); defer { lock.unlock() }; return heldCount }
 
-    /// Takes `size` bytes and one blob, or says which limit refused it.
+    /// Takes `size` bytes and one blob slot, or says which limit refused it.
     func reserve(_ size: UInt64, within limits: Limits) -> String? {
         lock.lock(); defer { lock.unlock() }
         guard heldCount < limits.maxBlobs else { return "blob limit (\(limits.maxBlobs)) reached" }
-        guard size <= limits.maxBlobBytes - heldBytes else { return "blob memory limit (\(limits.maxBlobBytes >> 20) MiB) reached" }
+        guard size <= limits.maxBlobBytes - heldBytes else {
+            return "GPU memory budget (\(Limits.formatBytes(limits.maxBlobBytes))) reached"
+        }
         heldBytes += size
         heldCount += 1
         return nil
@@ -75,18 +117,43 @@ final class BlobBudget {
         heldBytes -= size
         heldCount -= 1
     }
+
+    /// Takes `size` bytes for a private Metal allocation inside an executor, or says why it was refused.
+    func reserveMemory(_ size: UInt64, within limits: Limits) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        guard size <= limits.maxBlobBytes - heldBytes else {
+            return "GPU memory budget (\(Limits.formatBytes(limits.maxBlobBytes))) reached"
+        }
+        heldBytes += size
+        heldPrivateBytes += size
+        return nil
+    }
+
+    func releaseMemory(_ size: UInt64) {
+        lock.lock(); defer { lock.unlock() }
+        heldBytes -= size
+        heldPrivateBytes -= size
+    }
 }
 
-/// Holds one blob's reservation in `BlobBudget` until every owner (the device's Resource and any
-/// executor process that mapped its pages) has released it.
+/// Holds one reservation in `BlobBudget` until every owner (the device's Resource and any executor
+/// process holding its pages, or a private Metal allocation inside an executor) has released it.
 final class BlobLease {
     let size: UInt64
+    let countsBlob: Bool
     private let budget: BlobBudget
 
-    init(size: UInt64, budget: BlobBudget) {
+    init(size: UInt64, budget: BlobBudget, countsBlob: Bool = true) {
         self.size = size
+        self.countsBlob = countsBlob
         self.budget = budget
     }
 
-    deinit { budget.release(size) }
+    deinit {
+        if countsBlob {
+            budget.release(size)
+        } else {
+            budget.releaseMemory(size)
+        }
+    }
 }

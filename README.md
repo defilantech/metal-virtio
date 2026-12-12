@@ -226,10 +226,11 @@ bin/container run --rm --gpus all --kernel /path/to/vmlinux-arm64-gpu \
   sampling and the ANE, which `mtlv` doesn't forward. I haven't tried it on the metal-cpp path.
 - **Small models pay for the boundary:** about 4 to 5% on generation for Qwen3-0.6B (2.6 ms per
   token), within noise from 8B up.
-- **Also missing:** a per-container GPU memory budget, pause/resume and save/restore with the device
-  attached, and bridged networking for machines (joining a cluster takes a route via the Mac and a
-  Calico setting, see [k8s/join/](k8s/join/README.md)). The guest kernel needs `CONFIG_DRM_VIRTIO_GPU`,
-  which apple/container's default kernel lacks.
+- **Also missing:** pause/resume and save/restore with the device
+  attached, per-pod GPU memory/aperture quotas inside a shared Kubernetes node VM, and bridged
+  networking for machines (joining a cluster takes a route via the Mac and a Calico setting, see
+  [k8s/join/](k8s/join/README.md)). The guest kernel needs `CONFIG_DRM_VIRTIO_GPU`, which
+  apple/container's default kernel lacks.
 
 ## Security model
 
@@ -240,9 +241,11 @@ not done, and how to report a problem privately. In short:
   release Metal doesn't range-check its arguments, some of its checks are assertions that end the
   process, and Swift traps on overflow. Bad input fails that request, not the device.
 - A guest names blobs by number and may use only its own context's, by id and by generation, so ids
-  reused after a guest reboot don't match. Limits per VM: 64 contexts, 32 executors, 16,384 blobs, blob
-  memory up to the device's recommended working set, 64 MiB per request, a command queue and 32
-  outstanding command buffers per context. A blob counts until its memory is actually freed.
+  reused after a guest reboot don't match. Limits per VM: 64 contexts, 32 executors, 16,384 blobs,
+  GPU memory budget (defaulting to the device's recommended working set, configurable via
+  `--gpu-memory` / `gpu-memory=...`, counting both virtio-gpu blobs and private `metal-cpp`
+  executor allocations), 64 MiB per request, a command queue and 32 outstanding command buffers per
+  context. Each allocation counts until its memory is actually freed.
 - On the metal-cpp path, a message runs only if its (class or protocol, selector) pair is on an
   allowlist generated from metal-cpp, every argument's kind fits the method's real type, and every
   object argument is the class or protocol metal-cpp declares. Every index, offset or range argument
@@ -277,7 +280,7 @@ not done, and how to report a problem privately. In short:
 | `poc/mlx/` | MLX on the metal-cpp runtime: the Linux patch, the guest build script, check and model programs. |
 | `scripts/`, `poc/memcheck.c`, `poc/execcheck.c` | Set up, run and reach the VM, probe region sizes, interleaved native vs VM `llama-bench`, the host-swap harness and its memory checkers. |
 | `.github/workflows/` | PR checks (`ci.yml`, `dco.yml`), automated releases (`release-please.yml`), and arm64 release artifacts (`release.yml`: llama.cpp image + guest kernels with build provenance). |
-| `container/` | Six patches for apple/container 1.7.1: the device as a `VZInstanceExtension` and `--gpus`; the sandboxed executor; the security hardening; the `gpu-shm` region size; per-context sandboxed executors for `mtlv`; shared-memory region validation. |
+| `container/` | Seven patches for apple/container 1.7.1: the device as a `VZInstanceExtension` and `--gpus`; the sandboxed executor; the security hardening; the `gpu-shm` region size; per-context sandboxed executors for `mtlv`; shared-memory region validation; per-container `--gpu-memory` budget. |
 | `kernel/` | Guest kernels for container VMs: apple/containerization's `config-arm64` plus `CONFIG_DRM_VIRTIO_GPU`, and a Kubernetes-node fragment. |
 | `k8s/` | LLMKube on a Mac node: images, manifests, benchmarks, and joining an existing cluster. |
 | `docs/` | Design, results and raw outputs. |

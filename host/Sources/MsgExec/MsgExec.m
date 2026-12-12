@@ -32,6 +32,16 @@ enum { kMaxArgs = 32, kMaxValue = 64 /* bytes of a by-value argument on the libf
 
 enum { FN_NONE, FN_CREATE_DEVICE, FN_COPY_DEVICES, FN_BLOB_BUFFER, FN_DROP, FN_CONSTANT };
 
+enum {
+    ALLOC_NONE = 0,
+    ALLOC_ARG0_LEN,    // newBufferWithLength:options:, placementSparse, newAccelerationStructureWithSize:
+    ALLOC_ARG1_LEN,    // newBufferWithBytes:length:options:
+    ALLOC_HEAP_DESC,   // newHeapWithDescriptor:
+    ALLOC_TEX_DESC,    // newTextureWithDescriptor:
+    ALLOC_ACCEL_DESC,  // newAccelerationStructureWithDescriptor:
+    ALLOC_TENSOR_DESC, // newTensorWithDescriptor:error:, newTensorWithDescriptor:attachments:error:
+};
+
 typedef struct {
     NSString* name;  // retained; nil while undefined
     SEL       sel;   // only for selector names on the allowlist
@@ -51,6 +61,8 @@ typedef struct {
     NSUInteger         retLen;
     BOOL               owned, isInit, isAlloc;
     BOOL               isEndEncoding;
+    BOOL               isRecommendedWorkingSet;
+    uint8_t            allocKind;
     int                blocking;  // 1: waitUntilCompleted/Scheduled, 2: waitUntilSignaledValue:timeoutMS:
     int8_t             returnsEncoder;  // -1 unknown, 0 no, 1 yes (seen once a result comes back)
     BOOL               constant;        // a getter fixed for the object's lifetime (constant_getter)
@@ -143,11 +155,15 @@ typedef struct {
 
 @interface MXContext : NSObject {
 @public
-    HSlot*               slots;
-    size_t               slotCap, slotCount;
-    msgexec_blob_fn      blob;
-    void*                blobUser;
-    MXName*              names;
+    HSlot*                 slots;
+    size_t                 slotCap, slotCount;
+    msgexec_blob_fn        blob;
+    void*                  blobUser;
+    uint64_t               maxGpuBytes;
+    msgexec_mem_reserve_fn memReserve;
+    msgexec_mem_release_fn memRelease;
+    void*                  memUser;
+    MXName*                names;
     uint32_t             nameCap;
     MXMethod**           methods;  // open addressing on (class, selector)
     size_t               methodCap, methodCount;
@@ -592,6 +608,27 @@ static MXMethod* method_for(MXContext* ctx, id target, BOOL isClassMsg, MXName* 
     m->isInit = !isClassMsg && [sn->name hasPrefix:@"init"];
     m->isAlloc = isClassMsg && [sn->name isEqualToString:@"alloc"];
     m->isEndEncoding = !isClassMsg && [sn->name isEqualToString:@"endEncoding"];
+    if (!isClassMsg && [target conformsToProtocol:@protocol(MTLDevice)]) {
+        NSString* s = sn->name;
+        if ([s isEqualToString:@"recommendedMaxWorkingSetSize"]) {
+            m->isRecommendedWorkingSet = YES;
+        } else if ([s isEqualToString:@"newBufferWithLength:options:"] ||
+                   [s isEqualToString:@"newBufferWithLength:options:placementSparsePageSize:"] ||
+                   [s isEqualToString:@"newAccelerationStructureWithSize:"]) {
+            m->allocKind = ALLOC_ARG0_LEN;
+        } else if ([s isEqualToString:@"newBufferWithBytes:length:options:"]) {
+            m->allocKind = ALLOC_ARG1_LEN;
+        } else if ([s isEqualToString:@"newHeapWithDescriptor:"]) {
+            m->allocKind = ALLOC_HEAP_DESC;
+        } else if ([s isEqualToString:@"newTextureWithDescriptor:"]) {
+            m->allocKind = ALLOC_TEX_DESC;
+        } else if ([s isEqualToString:@"newAccelerationStructureWithDescriptor:"]) {
+            m->allocKind = ALLOC_ACCEL_DESC;
+        } else if ([s isEqualToString:@"newTensorWithDescriptor:error:"] ||
+                   [s isEqualToString:@"newTensorWithDescriptor:attachments:error:"]) {
+            m->allocKind = ALLOC_TENSOR_DESC;
+        }
+    }
     m->returnsEncoder = -1;
     m->constant = m->allowed && constant_getter(target, isClassMsg, sn->name);
     if (m->allowed) {
@@ -939,6 +976,113 @@ static int32_t fail(NSMutableData* out, NSString* msg) {
     return -1;
 }
 
+static const char kMemLeaseKey = 0;
+
+// Attached via associated object to every private Metal allocation created by MsgExec, so the
+// GPU memory reservation stays held until the Metal object is actually deallocated (including
+// while retained by in-flight command buffers or texture views).
+@interface MXMemLease : NSObject {
+@public
+    msgexec_mem_release_fn releaseFn;
+    void*                  user;
+    uint64_t               leaseId;
+}
+@end
+
+@implementation MXMemLease
+- (void)dealloc {
+    if (releaseFn && leaseId) releaseFn(user, leaseId);
+    [super dealloc];
+}
+@end
+
+static BOOL round_gpu_alloc(uint64_t raw, uint64_t* out) {
+    if (raw == 0) {
+        *out = 0;
+        return YES;
+    }
+    uint64_t page = (uint64_t)getpagesize();
+    if (page == 0) page = 16384;
+    if (raw > UINT64_MAX - (page - 1)) return NO;
+    *out = (raw + page - 1) & ~(page - 1);
+    return YES;
+}
+
+// Estimates the host GPU memory bytes an MTLDevice allocation selector will consume.
+// Returns NO on arithmetic overflow (treated as budget exceeded).
+static BOOL estimate_device_alloc(const MXMethod* m, id target, uint64_t store[kMaxArgs][kMaxValue / 8],
+                                  uint32_t nargs, uint64_t* outBytes) {
+    *outBytes = 0;
+    uint64_t raw = 0;
+    switch (m->allocKind) {
+    case ALLOC_ARG0_LEN:
+        if (nargs < 1) return YES;
+        memcpy(&raw, store[0], m->size[0] < 8 ? m->size[0] : 8);
+        return round_gpu_alloc(raw, outBytes);
+    case ALLOC_ARG1_LEN:
+        if (nargs < 2) return YES;
+        memcpy(&raw, store[1], m->size[1] < 8 ? m->size[1] : 8);
+        return round_gpu_alloc(raw, outBytes);
+    case ALLOC_HEAP_DESC: {
+        if (nargs < 1) return YES;
+        id desc = nil;
+        memcpy(&desc, store[0], sizeof desc);
+        if (!desc || ![desc isKindOfClass:[MTLHeapDescriptor class]]) return YES;
+        raw = (uint64_t)[(MTLHeapDescriptor*)desc size];
+        return round_gpu_alloc(raw, outBytes);
+    }
+    case ALLOC_TEX_DESC: {
+        if (nargs < 1) return YES;
+        id desc = nil;
+        memcpy(&desc, store[0], sizeof desc);
+        if (!desc || ![desc isKindOfClass:[MTLTextureDescriptor class]]) return YES;
+        @try {
+            MTLSizeAndAlign sa = [(id<MTLDevice>)target heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor*)desc];
+            raw = (uint64_t)sa.size;
+        } @catch (NSException* e) {
+            (void)e;
+            raw = 0;
+        }
+        return round_gpu_alloc(raw, outBytes);
+    }
+    case ALLOC_ACCEL_DESC: {
+        if (nargs < 1) return YES;
+        id desc = nil;
+        memcpy(&desc, store[0], sizeof desc);
+        if (!desc || ![desc isKindOfClass:[MTLAccelerationStructureDescriptor class]]) return YES;
+        @try {
+            MTLAccelerationStructureSizes sz =
+                [(id<MTLDevice>)target accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor*)desc];
+            raw = (uint64_t)sz.accelerationStructureSize;
+        } @catch (NSException* e) {
+            (void)e;
+            raw = 0;
+        }
+        return round_gpu_alloc(raw, outBytes);
+    }
+    case ALLOC_TENSOR_DESC: {
+        if (nargs < 1) return YES;
+        id desc = nil;
+        memcpy(&desc, store[0], sizeof desc);
+        if (!desc) return YES;
+        if (@available(macOS 26.0, *)) {
+            if ([target respondsToSelector:@selector(tensorSizeAndAlignWithDescriptor:)]) {
+                @try {
+                    MTLSizeAndAlign sa = [(id<MTLDevice>)target tensorSizeAndAlignWithDescriptor:(MTLTensorDescriptor*)desc];
+                    raw = (uint64_t)sa.size;
+                } @catch (NSException* e) {
+                    (void)e;
+                    raw = 0;
+                }
+            }
+        }
+        return round_gpu_alloc(raw, outBytes);
+    }
+    default:
+        return YES;
+    }
+}
+
 void* msgexec_new(msgexec_blob_fn blob, void* user, dispatch_queue_t queue) {
     load_allowlist();
     MXContext* ctx = [[MXContext alloc] init];
@@ -949,6 +1093,17 @@ void* msgexec_new(msgexec_blob_fn blob, void* user, dispatch_queue_t queue) {
     ctx->openEncoders = [[NSHashTable hashTableWithOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality] retain];
     ctx->blobUser = user;
     return ctx;
+}
+
+void msgexec_set_memory_budget(void* c, uint64_t max_gpu_bytes,
+                               msgexec_mem_reserve_fn reserve,
+                               msgexec_mem_release_fn release, void* user) {
+    if (!c) return;
+    MXContext* ctx = (MXContext*)c;
+    ctx->maxGpuBytes = max_gpu_bytes;
+    ctx->memReserve = reserve;
+    ctx->memRelease = release;
+    ctx->memUser = user;
 }
 
 void msgexec_free(void* c) { [(MXContext*)c release]; }
@@ -1284,6 +1439,54 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
         return MX_PENDING;
     }
 
+    // Reserve GPU memory before invoking a private MTLDevice allocation selector. If the budget
+    // would be exceeded, return nil (Metal's standard allocation failure) without calling Metal.
+    uint64_t allocLease = 0;
+    if (m->allocKind != ALLOC_NONE && ctx->memReserve) {
+        uint64_t needBytes = 0;
+        BOOL     allowed = estimate_device_alloc(m, target, store, nargs, &needBytes);
+        if (allowed && needBytes > 0) {
+            allowed = ctx->memReserve(ctx->memUser, needBytes, &allocLease) != 0;
+        }
+        if (!allowed) {
+            for (uint32_t i = 0; i < nblocks; i++) [blocks[i] release];
+            for (uint32_t i = 0; i < nargs; i++) free(outBytes[i]), free(objArrays[i]), [temps[i] release];
+            bind(ctx, retHandle, nil, NO);
+            if (want) {
+                put_u32(reply, MTLCPP_RET_OBJECT);
+                uint32_t present = 0;
+                put_bytes(reply, &present, 4);
+                uint32_t nout = 0;
+                for (uint32_t i = 0; i < nargs; i++)
+                    if (args[i].kind == MTLCPP_ARG_OUTOBJ) nout++;
+                put_u32(reply, nout);
+                for (uint32_t i = 0; i < nargs; i++) {
+                    if (args[i].kind != MTLCPP_ARG_OUTOBJ) continue;
+                    uint64_t h = 0;
+                    memcpy(&h, args[i].bytes, 8);
+                    NSError* errObj = [NSError errorWithDomain:@"metal-virtio"
+                                                          code:ENOMEM
+                                                      userInfo:@{NSLocalizedDescriptionKey : @"GPU memory budget exceeded"}];
+                    bind(ctx, h, errObj, NO);
+                    put_u32(reply, i);
+                    put_u32(reply, 1);
+                }
+                put_u32(reply, 0);  // byte outputs
+            } else {
+                for (uint32_t i = 0; i < nargs; i++) {
+                    if (args[i].kind != MTLCPP_ARG_OUTOBJ) continue;
+                    uint64_t h = 0;
+                    memcpy(&h, args[i].bytes, 8);
+                    NSError* errObj = [NSError errorWithDomain:@"metal-virtio"
+                                                          code:ENOMEM
+                                                      userInfo:@{NSLocalizedDescriptionKey : @"GPU memory budget exceeded"}];
+                    bind(ctx, h, errObj, NO);
+                }
+            }
+            return 0;
+        }
+    }
+
     // init consumes the reference the caller owns: take the table's reference for it.
     if (m->isInit) {
         [target retain];
@@ -1306,11 +1509,21 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
             if (m->ret != 'v' && m->retLen <= sizeof rbuf) [inv getReturnValue:rbuf];
         }
     } @catch (NSException* e) {
+        if (allocLease && ctx->memRelease) ctx->memRelease(ctx->memUser, allocLease);
         for (uint32_t i = 0; i < nblocks; i++) [blocks[i] release];
         for (uint32_t i = 0; i < nargs; i++) free(outBytes[i]), free(objArrays[i]), [temps[i] release];
         if (m->isInit) [target release];
         return fail(reply, [NSString stringWithFormat:@"%c[%@ %@] raised %@: %@", isClassMsg ? '+' : '-',
                                                       isClassMsg ? cn->name : NSStringFromClass([target class]), sn->name, e.name, e.reason]);
+    }
+
+    if (m->isRecommendedWorkingSet && ctx->maxGpuBytes > 0 && m->retLen == 8) {
+        uint64_t ws = 0;
+        memcpy(&ws, rbuf, 8);
+        if (ctx->maxGpuBytes < ws) {
+            ws = ctx->maxGpuBytes;
+            memcpy(rbuf, &ws, 8);
+        }
     }
 
     for (uint32_t i = 0; i < nblocks; i++) [blocks[i] release];  // Metal copied what it keeps
@@ -1321,6 +1534,19 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
     if (m->ret == '@') {
         id result = nil;
         memcpy(&result, rbuf, sizeof result);
+        if (allocLease) {
+            if (result && ctx->memRelease) {
+                MXMemLease* ml = [[MXMemLease alloc] init];
+                ml->releaseFn = ctx->memRelease;
+                ml->user = ctx->memUser;
+                ml->leaseId = allocLease;
+                objc_setAssociatedObject(result, &kMemLeaseKey, ml, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                [ml release];
+            } else if (ctx->memRelease) {
+                ctx->memRelease(ctx->memUser, allocLease);
+            }
+            allocLease = 0;
+        }
         if (result && m->returnsEncoder < 0) m->returnsEncoder = [result conformsToProtocol:@protocol(MTLCommandEncoder)] ? 1 : 0;
         if (result && m->returnsEncoder == 1) [ctx->openEncoders addObject:result];
         bind(ctx, retHandle, result, m->owned);

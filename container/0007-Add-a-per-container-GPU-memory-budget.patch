@@ -1,0 +1,1225 @@
+From af0cf15b996a461384079fd840c7db1bc3552d21 Mon Sep 17 00:00:00 2001
+From: Christopher Maher <chris@mahercode.io>
+Date: Sat, 12 Dec 2026 10:54:53 -0800
+Subject: [PATCH] Add a per-container GPU memory budget
+
+Adds a configurable per-container / per-machine GPU memory budget enforced across both virtio-gpu blobs and private metal-cpp allocations created inside mvgpu-exec (buffers, textures, heaps, acceleration structures, tensors):
+
+- Sync ContainerMetalGPU, ExecIPC, MtlvExec, MsgExec and mvgpu-exec with metal-virtio.
+- Add --gpu-memory <size> to container run/create and container machine create, and gpu-memory=<size> to container machine set (default: Metal's recommendedMaxWorkingSetSize).
+- Clamp working-set size reported to guests (caps, MEMORY_INFO, recommendedMaxWorkingSetSize) and log the configured budget at device attach and context creation.
+---
+ .../Machine/MachineCreate.swift               |  10 +
+ .../ContainerMetalGPU/ExecutorProcess.swift   |  40 ++-
+ Sources/ContainerMetalGPU/Limits.swift        |  89 ++++++-
+ Sources/ContainerMetalGPU/MetalExecutor.swift |  53 +++-
+ .../ContainerMetalGPU/MetalGPUExtension.swift |  25 +-
+ Sources/ContainerMetalGPU/VirtioGPU.swift     |   4 +-
+ .../ContainerPersistence/MachineConfig.swift  |  32 ++-
+ .../Container/ContainerConfiguration.swift    |   4 +
+ Sources/ExecIPC/include/ExecIPC.h             |   4 +
+ Sources/MsgExec/MsgExec.m                     | 236 +++++++++++++++++-
+ Sources/MsgExec/include/MsgExec.h             |  12 +
+ Sources/MtlvExec/MtlvExec.m                   |  11 +-
+ Sources/MtlvExec/include/MtlvExec.h           |   4 +
+ .../ContainerAPIService/Client/Flags.swift    |  20 ++
+ .../ContainerAPIService/Client/Utility.swift  |   9 +
+ .../Server/MachinesService.swift              |   1 +
+ .../RuntimeLinux/Server/RuntimeService.swift  |   4 +
+ Sources/mvgpu-exec/main.m                     |  80 +++++-
+ 18 files changed, 608 insertions(+), 30 deletions(-)
+
+diff --git a/Sources/ContainerCommands/Machine/MachineCreate.swift b/Sources/ContainerCommands/Machine/MachineCreate.swift
+index f5ff6dc..746c404 100644
+--- a/Sources/ContainerCommands/Machine/MachineCreate.swift
++++ b/Sources/ContainerCommands/Machine/MachineCreate.swift
+@@ -86,6 +86,12 @@ extension Application {
+         )
+         public var gpuShm: Int?
+ 
++        @Option(
++            name: .long,
++            help: "GPU memory budget for blobs and private allocations (e.g., 4G, 512M). Default: Metal's recommended working set"
++        )
++        public var gpuMemory: String?
++
+         @Argument(help: "Container image reference (e.g., alpine:3.22)")
+         var image: String
+ 
+@@ -99,6 +105,9 @@ extension Application {
+             if gpuShm != nil && gpus == nil {
+                 throw ContainerizationError(.invalidArgument, message: "`--gpu-shm` requires `--gpus`")
+             }
++            if gpuMemory != nil && gpus == nil {
++                throw ContainerizationError(.invalidArgument, message: "`--gpu-memory` requires `--gpus`")
++            }
+             let resolvedKernel = try kernel.map { try MachineConfig.validateKernelPath($0) }
+ 
+             let progressConfig = try self.progressFlags.makeConfig(
+@@ -125,6 +134,7 @@ extension Application {
+                     "kernel": resolvedKernel?.string,
+                     "gpu": gpus != nil ? "true" : nil,
+                     "gpu-shm": gpuShm.map { "\($0)" },
++                    "gpu-memory": gpuMemory,
+                 ].compactMapValues { $0 }
+             )
+ 
+diff --git a/Sources/ContainerMetalGPU/ExecutorProcess.swift b/Sources/ContainerMetalGPU/ExecutorProcess.swift
+index 231dbc1..8c89442 100644
+--- a/Sources/ContainerMetalGPU/ExecutorProcess.swift
++++ b/Sources/ContainerMetalGPU/ExecutorProcess.swift
+@@ -29,9 +29,10 @@ final class ExecutorProcess {
+     private var mtlvCBs: [UInt64: (seq: UInt32, slot: UInt32, done: (UInt32, UInt32, Int32, String?, UInt32) -> Void)] = [:]
+     private var eventWaits: [UInt64: (UInt32, Data) -> Void] = [:]
+     private(set) var blobsGiven = Set<UInt32>()
+-    /// Blob budget leases held by this executor until it reports EXEC_MSG_BLOB_FREED or is reaped.
++    /// Blob and private-allocation budget leases held by this executor until freed or reaped.
+     private let leaseLock = NSLock()
+     private var leasedBlobs: [UInt64: BlobLease] = [:]
++    private var leasedMemory: [UInt64: BlobLease] = [:]
+     private(set) var mtlvConfigured = false
+     private(set) var stopped: String?
+     /// The executor's sandbox self-check, as its HELLO reported it.
+@@ -157,11 +158,41 @@ final class ExecutorProcess {
+         if first {
+             leaseLock.lock()
+             leasedBlobs.removeAll()
++            leasedMemory.removeAll()
+             leaseLock.unlock()
+             try? FileManager.default.removeItem(atPath: privateDir)
+         }
+     }
+ 
++    /// Configures the device's GPU memory budget in this executor (reported by MEMORY_INFO and
++    /// recommendedMaxWorkingSetSize).
++    func configureMemoryBudget(_ maxGpuBytes: UInt64) {
++        var w = Writer()
++        w.u64(maxGpuBytes)
++        _ = send(UInt32(EXEC_MSG_MEM_CONFIG), 0, w.data)
++    }
++
++    /// Answers a private GPU memory reservation request from this executor.
++    func answerMemory(request: UInt64, lease: BlobLease?) {
++        var leaseID: UInt64 = 0
++        if let lease {
++            leaseID = nextLeaseID
++            nextLeaseID += 1
++            leaseLock.lock()
++            leasedMemory[leaseID] = lease
++            leaseLock.unlock()
++        }
++        var w = Writer()
++        w.u32(lease != nil ? 1 : 0)
++        w.u32(0)
++        w.u64(leaseID)
++        if !send(UInt32(EXEC_MSG_MEM_RESULT), request, w.data), leaseID != 0 {
++            leaseLock.lock()
++            leasedMemory.removeValue(forKey: leaseID)
++            leaseLock.unlock()
++        }
++    }
++
+     /// Configures mtlv per-context limits in this executor (once, before its first mtlv work).
+     func configureMtlv(maxObjects: UInt32, maxInFlight: UInt32) {
+         guard !mtlvConfigured else { return }
+@@ -381,6 +412,13 @@ final class ExecutorProcess {
+                 leaseLock.lock()
+                 leasedBlobs.removeValue(forKey: id)
+                 leaseLock.unlock()
++            case Int(EXEC_MSG_MEM_RESERVE):
++                let size: UInt64 = data.count >= 8 ? UInt64(littleEndian: data.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }) : 0
++                deviceQueue.async { self.owner?.grantMemory(to: self, request: id, size: size) }
++            case Int(EXEC_MSG_MEM_RELEASE):
++                leaseLock.lock()
++                leasedMemory.removeValue(forKey: id)
++                leaseLock.unlock()
+             case Int(EXEC_MSG_HELLO):
+                 let text = String(decoding: data, as: UTF8.self)
+                 log("ctx \(ctxID) executor \(text)")
+diff --git a/Sources/ContainerMetalGPU/Limits.swift b/Sources/ContainerMetalGPU/Limits.swift
+index be1522b..0b86de2 100644
+--- a/Sources/ContainerMetalGPU/Limits.swift
++++ b/Sources/ContainerMetalGPU/Limits.swift
+@@ -21,10 +21,46 @@ struct Limits {
+     /// Libraries, pipelines and events one context may hold (compiles in flight count too).
+     var maxObjectsPerContext = 4096
+ 
+-    /// The defaults: blob memory is bounded by what Metal recommends this device keep resident.
++    /// The defaults: GPU memory is bounded by what Metal recommends this device keep resident.
+     static func defaults(for device: MTLDevice) -> Limits {
+         Limits(maxBlobBytes: device.recommendedMaxWorkingSetSize)
+     }
++
++    /// Formats a byte count cleanly for logs and error messages.
++    static func formatBytes(_ bytes: UInt64) -> String {
++        let gib: UInt64 = 1 << 30
++        let mib: UInt64 = 1 << 20
++        let kib: UInt64 = 1 << 10
++        if bytes >= gib && bytes % gib == 0 { return "\(bytes / gib) GiB" }
++        if bytes >= mib && bytes % mib == 0 { return "\(bytes / mib) MiB" }
++        if bytes >= kib && bytes % kib == 0 { return "\(bytes / kib) KiB" }
++        return "\(bytes) bytes"
++    }
++
++    /// Parses a positive memory size with a power-of-two suffix (for example 4g, 4GiB, 512m, 512MiB).
++    static func parseByteSize(_ raw: String) throws -> UInt64 {
++        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
++        let suffixes: [(String, UInt64)] = [
++            ("gib", 1 << 30), ("gb", 1 << 30), ("g", 1 << 30),
++            ("mib", 1 << 20), ("mb", 1 << 20), ("m", 1 << 20),
++            ("kib", 1 << 10), ("kb", 1 << 10), ("k", 1 << 10),
++        ]
++        var numPart = s
++        var scale: UInt64 = 1
++        for (suffix, mult) in suffixes where s.hasSuffix(suffix) {
++            numPart = String(s.dropLast(suffix.count))
++            scale = mult
++            break
++        }
++        guard !numPart.isEmpty, let count = UInt64(numPart), count > 0 else {
++            throw ProtocolError("invalid GPU memory budget '\(raw)' (use a positive size such as 4g or 512m)")
++        }
++        let (bytes, overflow) = count.multipliedReportingOverflow(by: scale)
++        guard !overflow else {
++            throw ProtocolError("GPU memory budget '\(raw)' overflows 64-bit byte count")
++        }
++        return bytes
++    }
+ }
+ 
+ /// Raises this process's open-file limit far enough for the blob and executor caps (launchd's default is
+@@ -48,23 +84,29 @@ func raiseFileLimit(for limits: Limits) throws {
+     }
+ }
+ 
+-/// Blob memory and blob count, held from creation until the blob's MTLBuffer is actually freed. A guest's
+-/// UNREF only takes a blob out of the table; a command buffer still running (or waiting on an event) keeps
+-/// the buffer, its pages and its descriptor, so the blob has to keep counting until then. The release runs
+-/// in the buffer's deallocator, on whatever thread frees it, hence the lock.
++/// GPU memory and blob count, held from creation until the backing MTLBuffer or private Metal
++/// allocation is actually freed. A guest's UNREF only takes a blob out of the table; a command
++/// buffer still running (or waiting on an event) keeps the buffer, its pages and its descriptor,
++/// so it has to keep counting until then. Private allocations created inside mvgpu-exec (buffers,
++/// textures, heaps, acceleration structures, tensors) count against `maxBlobBytes` too, without
++/// consuming a blob slot. Releases run in deallocators on arbitrary threads, hence the lock.
+ final class BlobBudget {
+     private let lock = NSLock()
+     private var heldBytes: UInt64 = 0
++    private var heldPrivateBytes: UInt64 = 0
+     private var heldCount = 0
+ 
+     var bytes: UInt64 { lock.lock(); defer { lock.unlock() }; return heldBytes }
++    var privateBytes: UInt64 { lock.lock(); defer { lock.unlock() }; return heldPrivateBytes }
+     var count: Int { lock.lock(); defer { lock.unlock() }; return heldCount }
+ 
+-    /// Takes `size` bytes and one blob, or says which limit refused it.
++    /// Takes `size` bytes and one blob slot, or says which limit refused it.
+     func reserve(_ size: UInt64, within limits: Limits) -> String? {
+         lock.lock(); defer { lock.unlock() }
+         guard heldCount < limits.maxBlobs else { return "blob limit (\(limits.maxBlobs)) reached" }
+-        guard size <= limits.maxBlobBytes - heldBytes else { return "blob memory limit (\(limits.maxBlobBytes >> 20) MiB) reached" }
++        guard size <= limits.maxBlobBytes - heldBytes else {
++            return "GPU memory budget (\(Limits.formatBytes(limits.maxBlobBytes))) reached"
++        }
+         heldBytes += size
+         heldCount += 1
+         return nil
+@@ -75,18 +117,43 @@ final class BlobBudget {
+         heldBytes -= size
+         heldCount -= 1
+     }
++
++    /// Takes `size` bytes for a private Metal allocation inside an executor, or says why it was refused.
++    func reserveMemory(_ size: UInt64, within limits: Limits) -> String? {
++        lock.lock(); defer { lock.unlock() }
++        guard size <= limits.maxBlobBytes - heldBytes else {
++            return "GPU memory budget (\(Limits.formatBytes(limits.maxBlobBytes))) reached"
++        }
++        heldBytes += size
++        heldPrivateBytes += size
++        return nil
++    }
++
++    func releaseMemory(_ size: UInt64) {
++        lock.lock(); defer { lock.unlock() }
++        heldBytes -= size
++        heldPrivateBytes -= size
++    }
+ }
+ 
+-/// Holds one blob's reservation in `BlobBudget` until every owner (the device's Resource and any
+-/// executor process that mapped its pages) has released it.
++/// Holds one reservation in `BlobBudget` until every owner (the device's Resource and any executor
++/// process holding its pages, or a private Metal allocation inside an executor) has released it.
+ final class BlobLease {
+     let size: UInt64
++    let countsBlob: Bool
+     private let budget: BlobBudget
+ 
+-    init(size: UInt64, budget: BlobBudget) {
++    init(size: UInt64, budget: BlobBudget, countsBlob: Bool = true) {
+         self.size = size
++        self.countsBlob = countsBlob
+         self.budget = budget
+     }
+ 
+-    deinit { budget.release(size) }
++    deinit {
++        if countsBlob {
++            budget.release(size)
++        } else {
++            budget.releaseMemory(size)
++        }
++    }
+ }
+diff --git a/Sources/ContainerMetalGPU/MetalExecutor.swift b/Sources/ContainerMetalGPU/MetalExecutor.swift
+index e4273a8..52cd9a9 100644
+--- a/Sources/ContainerMetalGPU/MetalExecutor.swift
++++ b/Sources/ContainerMetalGPU/MetalExecutor.swift
+@@ -156,7 +156,7 @@ final class MetalExecutor {
+         name.append(Data(count: 128 - name.count))
+         w.append(name)
+         w.u64(UInt64(device.maxBufferLength))
+-        w.u64(device.recommendedMaxWorkingSetSize)
++        w.u64(min(device.recommendedMaxWorkingSetSize, limits.maxBlobBytes))
+         w.u64(UInt64(device.maxThreadgroupMemoryLength))
+         w.u32(device.hasUnifiedMemory ? 1 : 0)
+         w.u32(UInt32(device.location.rawValue))
+@@ -390,6 +390,7 @@ final class MetalExecutor {
+         let t0 = DispatchTime.now().uptimeNanoseconds
+         do {
+             let ex = try ExecutorProcess(path: MetalExecutor.executorPath, ctxID: ctx.id, deviceQueue: deviceQueue, owner: self)
++            ex.configureMemoryBudget(limits.maxBlobBytes)
+             ctx.exec = ex
+             log(String(format: "ctx %u executor started (pid %d) in %.1f ms", ctx.id, ex.pid,
+                        Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6))
+@@ -417,6 +418,21 @@ final class MetalExecutor {
+         }
+     }
+ 
++    /// An executor asks to reserve private GPU memory (metal-cpp newBuffer/newTexture/newHeap/...).
++    func grantMemory(to ex: ExecutorProcess, request: UInt64, size: UInt64) {
++        guard let ctx = contexts[ex.ctxID], ctx.exec === ex else {
++            ex.answerMemory(request: request, lease: nil)
++            return
++        }
++        if let refused = budget.reserveMemory(size, within: limits) {
++            log("ctx \(ex.ctxID) private GPU allocation of \(Limits.formatBytes(size)) refused: \(refused)")
++            ex.answerMemory(request: request, lease: nil)
++            return
++        }
++        let lease = BlobLease(size: size, budget: budget, countsBlob: false)
++        ex.answerMemory(request: request, lease: lease)
++    }
++
+     /// Removes every resource (device reset); same ownership rule as removeResource.
+     func takeAllResources() -> [Resource] {
+         let all = Array(resources.values)
+@@ -511,10 +527,42 @@ final class MetalExecutor {
+         return scope
+     }
+ 
++    /// Process-global lease table for MVGPU_EXEC=inprocess private GPU allocations, so a Metal
++    /// object's deallocator releasing a lease after a context closes can never touch freed memory.
++    private static let inProcessLeaseLock = NSLock()
++    private static var inProcessNextLease: UInt64 = 1
++    private static var inProcessLeases: [UInt64: BlobLease] = [:]
++
++    private static let inProcessMemReserve: msgexec_mem_reserve_fn = { user, size, outLease in
++        guard let user else { return 0 }
++        let scope = Unmanaged<BlobScope>.fromOpaque(user).takeUnretainedValue()
++        let exec = scope.exec
++        if let refused = exec.budget.reserveMemory(size, within: exec.limits) {
++            log("ctx \(scope.ctxID) private GPU allocation of \(Limits.formatBytes(size)) refused: \(refused)")
++            return 0
++        }
++        let lease = BlobLease(size: size, budget: exec.budget, countsBlob: false)
++        inProcessLeaseLock.lock()
++        let id = inProcessNextLease
++        inProcessNextLease += 1
++        inProcessLeases[id] = lease
++        inProcessLeaseLock.unlock()
++        outLease?.pointee = id
++        return 1
++    }
++
++    private static let inProcessMemRelease: msgexec_mem_release_fn = { _, leaseID in
++        inProcessLeaseLock.lock()
++        inProcessLeases.removeValue(forKey: leaseID)
++        inProcessLeaseLock.unlock()
++    }
++
+     private func messageExecutor(_ ctx: Context, deviceQueue: DispatchQueue) -> UnsafeMutableRawPointer {
+         if let m = ctx.msg { return m }
+         let scope = ensureBlobScope(ctx, deviceQueue: deviceQueue)
+-        let m = msgexec_new(MetalExecutor.blobLookup, Unmanaged.passUnretained(scope).toOpaque(), ctx.msgQueue)!
++        let scopePtr = Unmanaged.passUnretained(scope).toOpaque()
++        let m = msgexec_new(MetalExecutor.blobLookup, scopePtr, ctx.msgQueue)!
++        msgexec_set_memory_budget(m, limits.maxBlobBytes, MetalExecutor.inProcessMemReserve, MetalExecutor.inProcessMemRelease, scopePtr)
+         ctx.msg = m
+         return m
+     }
+@@ -524,6 +572,7 @@ final class MetalExecutor {
+         let scope = ensureBlobScope(ctx, deviceQueue: deviceQueue)
+         let mv = mtlvexec_new(MetalExecutor.blobLookup, Unmanaged.passUnretained(scope).toOpaque(), ctx.msgQueue,
+                               UInt32(limits.maxObjectsPerContext), UInt32(limits.maxInFlightPerContext))!
++        mtlvexec_set_memory_budget(mv, limits.maxBlobBytes)
+         ctx.mtlv = mv
+         return mv
+     }
+diff --git a/Sources/ContainerMetalGPU/MetalGPUExtension.swift b/Sources/ContainerMetalGPU/MetalGPUExtension.swift
+index 66147d2..c9ec7a4 100644
+--- a/Sources/ContainerMetalGPU/MetalGPUExtension.swift
++++ b/Sources/ContainerMetalGPU/MetalGPUExtension.swift
+@@ -44,9 +44,18 @@ public final class MetalGPUExtension: VZInstanceExtension, @unchecked Sendable {
+ 
+     let gpu: MetalVirtioGPU
+ 
+-    public init(sharedMemoryBytes: UInt64 = MetalGPUExtension.defaultSharedMemoryBytes) throws {
++    public init(
++        sharedMemoryBytes: UInt64 = MetalGPUExtension.defaultSharedMemoryBytes,
++        memoryBudgetBytes: UInt64? = nil
++    ) throws {
+         guard let device = MTLCreateSystemDefaultDevice() else { throw ProtocolError("no Metal device") }
+-        let limits = Limits.defaults(for: device)
++        var limits = Limits.defaults(for: device)
++        if let memoryBudgetBytes {
++            guard memoryBudgetBytes > 0 else {
++                throw ContainerizationError(.invalidArgument, message: "gpu-memory must be greater than 0")
++            }
++            limits.maxBlobBytes = memoryBudgetBytes
++        }
+         // launchd starts the runtime helper with 256 open files; every blob and executor holds one.
+         try raiseFileLimit(for: limits)
+         self.gpu = try MetalVirtioGPU(shmSize: sharedMemoryBytes, limits: limits)
+@@ -69,7 +78,7 @@ public final class MetalGPUExtension: VZInstanceExtension, @unchecked Sendable {
+             throw ContainerizationError(.invalidArgument, message: "\(error)")
+         }
+         config.customVirtioDevices.append(gpu.makeConfiguration())
+-        log("gpu: attached Metal virtio-gpu device (shm=\(gpu.shmSize >> 30)GiB, metal=\(gpu.exec.device.name))")
++        log("gpu: attached Metal virtio-gpu device (shm=\(gpu.shmSize >> 30)GiB, mem-budget=\(Limits.formatBytes(gpu.exec.limits.maxBlobBytes)), metal=\(gpu.exec.device.name))")
+     }
+ 
+     public func willStop(_ instance: VZVirtualMachineInstance) async throws {
+@@ -84,14 +93,17 @@ public final class MetalGPUExtension: VZInstanceExtension, @unchecked Sendable {
+ public struct MetalGPUVirtualMachineManager: VirtualMachineManager {
+     let base: VZVirtualMachineManager
+     let sharedMemoryBytes: UInt64
++    let memoryBudgetBytes: UInt64?
+ 
+     public init(
+         base: VZVirtualMachineManager,
+         sharedMemoryBytes: UInt64 = MetalGPUExtension.defaultSharedMemoryBytes,
++        memoryBudgetBytes: UInt64? = nil,
+         logger: Logger? = nil
+     ) {
+         self.base = base
+         self.sharedMemoryBytes = sharedMemoryBytes
++        self.memoryBudgetBytes = memoryBudgetBytes
+         if let logger {
+             metalGPULogSink = { line in logger.info("\(line)") }
+         }
+@@ -99,7 +111,12 @@ public struct MetalGPUVirtualMachineManager: VirtualMachineManager {
+ 
+     public func create(config: some VMCreationConfig) async throws -> any VirtualMachineInstance {
+         var vmConfig = config.configuration
+-        vmConfig.extensions.append(try MetalGPUExtension(sharedMemoryBytes: sharedMemoryBytes))
++        vmConfig.extensions.append(
++            try MetalGPUExtension(
++                sharedMemoryBytes: sharedMemoryBytes,
++                memoryBudgetBytes: memoryBudgetBytes
++            )
++        )
+         return try base.create(config: StandardVMConfig(configuration: vmConfig))
+     }
+ }
+diff --git a/Sources/ContainerMetalGPU/VirtioGPU.swift b/Sources/ContainerMetalGPU/VirtioGPU.swift
+index df57f93..79fcbe1 100644
+--- a/Sources/ContainerMetalGPU/VirtioGPU.swift
++++ b/Sources/ContainerMetalGPU/VirtioGPU.swift
+@@ -115,7 +115,7 @@ final class MetalVirtioGPU: NSObject, VZCustomVirtioDeviceConfigurationDelegate,
+         self.device = device
+         device.delegate = self
+         let regions = device.sharedMemoryRegions.map { "id=\($0.regionID) size=\($0.size >> 20)MiB" }
+-        log("gpu: device created, shm regions: \(regions), metal: \(exec.device.name)")
++        log("gpu: device created, shm regions: \(regions), memory budget: \(Limits.formatBytes(exec.limits.maxBlobBytes)), metal: \(exec.device.name)")
+     }
+ 
+     // MARK: VZCustomVirtioDeviceDelegate
+@@ -222,7 +222,7 @@ final class MetalVirtioGPU: NSObject, VZCustomVirtioDeviceConfigurationDelegate,
+                 let capset = contextInit & 0xff
+                 do {
+                     try exec.createContext(id: hdr.ctxID, capset: capset, name: name)
+-                    log("gpu: ctx \(hdr.ctxID) created capset=\(capset) name=\(name)")
++                    log("gpu: ctx \(hdr.ctxID) created capset=\(capset) name=\(name) mem-budget=\(Limits.formatBytes(exec.limits.maxBlobBytes))")
+                     respond(el, hdr, VGPU.respOkNodata)
+                 } catch {
+                     log("gpu: ctx create failed: \(error)")
+diff --git a/Sources/ContainerPersistence/MachineConfig.swift b/Sources/ContainerPersistence/MachineConfig.swift
+index cd16d18..fccb4ac 100644
+--- a/Sources/ContainerPersistence/MachineConfig.swift
++++ b/Sources/ContainerPersistence/MachineConfig.swift
+@@ -60,6 +60,8 @@ public struct MachineConfig: Codable, Sendable {
+     public let gpu: Bool
+     /// Size of the GPU's host-visible shared-memory region, in GiB (1, 2, 4, 8 or 16).
+     public let gpuShmGiB: Int
++    /// Optional per-machine GPU memory budget (blobs + private executor allocations). nil = Metal's recommended working set.
++    public let gpuMemory: MemorySize?
+ 
+     /// Default size of the GPU's shared-memory region, in GiB. 8 GiB maps whatever the guest memory.
+     public static let defaultGPUShmGiB = 8
+@@ -72,6 +74,7 @@ public struct MachineConfig: Codable, Sendable {
+         case kernelPath
+         case gpu
+         case gpuShmGiB
++        case gpuMemory
+     }
+ 
+     /// Settable keys and their descriptions, for CLI help text generation.
+@@ -83,6 +86,7 @@ public struct MachineConfig: Codable, Sendable {
+         ("kernel", "<path>", "Path to a custom kernel binary. Empty value resets to the system default."),
+         ("gpu", "<bool>", "Attach the host GPU through the Metal virtio-gpu device (true|false). Requires macOS 27 and a kernel with CONFIG_DRM_VIRTIO_GPU."),
+         ("gpu-shm", "<GiB>", "Size of the GPU's shared-memory region in GiB (1, 2, 4, 8 or 16). 16 needs memory whose size plus 2G is a multiple of 16G (14G and 30G tested). Default: 8"),
++        ("gpu-memory", "<size>", "GPU memory budget for blobs and private allocations (e.g., 4G, 512M). Empty value resets to Metal's recommended working set."),
+     ]
+ 
+     public init(
+@@ -92,7 +96,8 @@ public struct MachineConfig: Codable, Sendable {
+         virtualization: Bool?,
+         kernelPath: FilePath?,
+         gpu: Bool? = nil,
+-        gpuShmGiB: Int? = nil
++        gpuShmGiB: Int? = nil,
++        gpuMemory: MemorySize? = nil
+     ) throws {
+         self.cpus = cpus ?? Self.defaultCPUs
+         self.memory = memory ?? Self.defaultMemory
+@@ -101,6 +106,7 @@ public struct MachineConfig: Codable, Sendable {
+         self.kernelPath = kernelPath
+         self.gpu = gpu ?? false
+         self.gpuShmGiB = gpuShmGiB ?? Self.defaultGPUShmGiB
++        self.gpuMemory = gpuMemory
+ 
+         try self.validate()
+     }
+@@ -118,6 +124,7 @@ public struct MachineConfig: Codable, Sendable {
+         let kernelPath = try container.decodeIfPresent(String.self, forKey: .kernelPath).map { FilePath($0) }
+         let gpu = try container.decodeIfPresent(Bool.self, forKey: .gpu)
+         let gpuShmGiB = try container.decodeIfPresent(Int.self, forKey: .gpuShmGiB)
++        let gpuMemory = try container.decodeIfPresent(MemorySize.self, forKey: .gpuMemory)
+ 
+         try self.init(
+             cpus: cpus,
+@@ -126,7 +133,8 @@ public struct MachineConfig: Codable, Sendable {
+             virtualization: virtualization,
+             kernelPath: kernelPath,
+             gpu: gpu,
+-            gpuShmGiB: gpuShmGiB)
++            gpuShmGiB: gpuShmGiB,
++            gpuMemory: gpuMemory)
+     }
+ 
+     public func encode(to encoder: any Encoder) throws {
+@@ -138,6 +146,7 @@ public struct MachineConfig: Codable, Sendable {
+         try container.encodeIfPresent(kernelPath?.string, forKey: .kernelPath)
+         try container.encode(gpu, forKey: .gpu)
+         try container.encode(gpuShmGiB, forKey: .gpuShmGiB)
++        try container.encodeIfPresent(gpuMemory, forKey: .gpuMemory)
+     }
+ 
+     private func validate() throws {
+@@ -165,6 +174,15 @@ public struct MachineConfig: Codable, Sendable {
+                 )
+             }
+         }
++
++        if let gpuMemory = self.gpuMemory {
++            guard gpuMemory.toUInt64(unit: .bytes) > 0 else {
++                throw ContainerizationError(
++                    .invalidArgument,
++                    message: "invalid gpu-memory value '\(gpuMemory)'. Must be greater than 0."
++                )
++            }
++        }
+     }
+ 
+     /// Validate that a GPU shared-memory region size can map in the guest's 64-bit PCI MMIO window
+@@ -220,6 +238,13 @@ extension MachineConfig {
+         let virtualization = try kwargs["virtualization"].map { try Self.parseBool($0, for: "virtualization") }
+         let gpu = try kwargs["gpu"].map { try Self.parseBool($0, for: "gpu") }
+         let gpuShmGiB = try kwargs["gpu-shm"].map { try Self.parseInt($0, for: "gpu-shm") }
++        // Empty string explicitly clears gpu-memory back to Metal's recommended working set.
++        let gpuMemory: MemorySize?
++        if let raw = kwargs["gpu-memory"] {
++            gpuMemory = raw.isEmpty ? nil : try MemorySize(raw)
++        } else {
++            gpuMemory = self.gpuMemory
++        }
+         // Empty string explicitly clears the kernel override; absent key leaves it unchanged.
+         let kernelPath: FilePath?
+         if let raw = kwargs["kernel"] {
+@@ -235,7 +260,8 @@ extension MachineConfig {
+             virtualization: virtualization ?? self.virtualization,
+             kernelPath: kernelPath,
+             gpu: gpu ?? self.gpu,
+-            gpuShmGiB: gpuShmGiB ?? self.gpuShmGiB
++            gpuShmGiB: gpuShmGiB ?? self.gpuShmGiB,
++            gpuMemory: gpuMemory
+         )
+     }
+ 
+diff --git a/Sources/ContainerResource/Container/ContainerConfiguration.swift b/Sources/ContainerResource/Container/ContainerConfiguration.swift
+index 743efd7..2101b54 100644
+--- a/Sources/ContainerResource/Container/ContainerConfiguration.swift
++++ b/Sources/ContainerResource/Container/ContainerConfiguration.swift
+@@ -52,6 +52,8 @@ public struct ContainerConfiguration: Sendable, Codable {
+     public var gpu: Bool = false
+     /// Size of the GPU's host-visible shared-memory region, in GiB.
+     public var gpuShmGiB: Int = 8
++    /// Optional per-container GPU memory budget in bytes (nil = Metal's recommended working set).
++    public var gpuMemoryBytes: UInt64? = nil
+     /// Enable SSH agent socket forwarding from host to container.
+     public var ssh: Bool = false
+     /// Whether to mount the rootfs as read-only.
+@@ -95,6 +97,7 @@ public struct ContainerConfiguration: Sendable, Codable {
+         case virtualization
+         case gpu
+         case gpuShmGiB
++        case gpuMemoryBytes
+         case ssh
+         case readOnly
+         case useInit
+@@ -135,6 +138,7 @@ public struct ContainerConfiguration: Sendable, Codable {
+         virtualization = try container.decodeIfPresent(Bool.self, forKey: .virtualization) ?? false
+         gpu = try container.decodeIfPresent(Bool.self, forKey: .gpu) ?? false
+         gpuShmGiB = try container.decodeIfPresent(Int.self, forKey: .gpuShmGiB) ?? 8
++        gpuMemoryBytes = try container.decodeIfPresent(UInt64.self, forKey: .gpuMemoryBytes)
+         ssh = try container.decodeIfPresent(Bool.self, forKey: .ssh) ?? false
+         readOnly = try container.decodeIfPresent(Bool.self, forKey: .readOnly) ?? false
+         useInit = try container.decodeIfPresent(Bool.self, forKey: .useInit) ?? false
+diff --git a/Sources/ExecIPC/include/ExecIPC.h b/Sources/ExecIPC/include/ExecIPC.h
+index 1edb4aa..8e2efc8 100644
+--- a/Sources/ExecIPC/include/ExecIPC.h
++++ b/Sources/ExecIPC/include/ExecIPC.h
+@@ -22,6 +22,8 @@ enum {
+     EXEC_MSG_MTLV_CONFIG = 5, // payload: u32 max_objects, u32 max_in_flight
+     EXEC_MSG_MTLV_QUERY = 6,  // id: query; payload: raw ring-1 mtlv query record
+     EXEC_MSG_MTLV_CB = 7,     // id: cb; payload: raw ring-0 mtlv command buffer records
++    EXEC_MSG_MEM_CONFIG = 8,  // payload: u64 max_gpu_bytes (configured GPU memory budget)
++    EXEC_MSG_MEM_RESULT = 9,  // id: request; payload: u32 ok, u32 pad, u64 lease_id
+     // executor -> VM process
+     EXEC_MSG_REPLY = 10,      // id: batch or query; payload: i32 err, then the reply bytes
+     EXEC_MSG_EVENTS = 11,     // id: wait; payload: u32 count, then the event records
+@@ -29,6 +31,8 @@ enum {
+     EXEC_MSG_HELLO = 13,      // payload: text (the sandbox self-check), logged by the VM process
+     EXEC_MSG_MTLV_CB_DONE = 14, // id: cb; payload: u32 seq, u32 slot, i32 err, u32 dispatches, err_msg bytes
+     EXEC_MSG_BLOB_FREED = 15,   // id: lease_id; payload: u32 res (MTLBuffer deallocator ran)
++    EXEC_MSG_MEM_RESERVE = 16,  // id: request; payload: u64 size (private GPU allocation request)
++    EXEC_MSG_MEM_RELEASE = 17,  // id: lease_id; payload: empty (private GPU allocation freed)
+ };
+ 
+ // The largest message either side accepts. A batch is at most one control request (64 MiB, the device's
+diff --git a/Sources/MsgExec/MsgExec.m b/Sources/MsgExec/MsgExec.m
+index 3812eb4..4b1adb0 100644
+--- a/Sources/MsgExec/MsgExec.m
++++ b/Sources/MsgExec/MsgExec.m
+@@ -32,6 +32,16 @@
+ 
+ enum { FN_NONE, FN_CREATE_DEVICE, FN_COPY_DEVICES, FN_BLOB_BUFFER, FN_DROP, FN_CONSTANT };
+ 
++enum {
++    ALLOC_NONE = 0,
++    ALLOC_ARG0_LEN,    // newBufferWithLength:options:, placementSparse, newAccelerationStructureWithSize:
++    ALLOC_ARG1_LEN,    // newBufferWithBytes:length:options:
++    ALLOC_HEAP_DESC,   // newHeapWithDescriptor:
++    ALLOC_TEX_DESC,    // newTextureWithDescriptor:
++    ALLOC_ACCEL_DESC,  // newAccelerationStructureWithDescriptor:
++    ALLOC_TENSOR_DESC, // newTensorWithDescriptor:error:, newTensorWithDescriptor:attachments:error:
++};
++
+ typedef struct {
+     NSString* name;  // retained; nil while undefined
+     SEL       sel;   // only for selector names on the allowlist
+@@ -51,6 +61,8 @@
+     NSUInteger         retLen;
+     BOOL               owned, isInit, isAlloc;
+     BOOL               isEndEncoding;
++    BOOL               isRecommendedWorkingSet;
++    uint8_t            allocKind;
+     int                blocking;  // 1: waitUntilCompleted/Scheduled, 2: waitUntilSignaledValue:timeoutMS:
+     int8_t             returnsEncoder;  // -1 unknown, 0 no, 1 yes (seen once a result comes back)
+     BOOL               constant;        // a getter fixed for the object's lifetime (constant_getter)
+@@ -143,11 +155,15 @@ - (void)dealloc {
+ 
+ @interface MXContext : NSObject {
+ @public
+-    HSlot*               slots;
+-    size_t               slotCap, slotCount;
+-    msgexec_blob_fn      blob;
+-    void*                blobUser;
+-    MXName*              names;
++    HSlot*                 slots;
++    size_t                 slotCap, slotCount;
++    msgexec_blob_fn        blob;
++    void*                  blobUser;
++    uint64_t               maxGpuBytes;
++    msgexec_mem_reserve_fn memReserve;
++    msgexec_mem_release_fn memRelease;
++    void*                  memUser;
++    MXName*                names;
+     uint32_t             nameCap;
+     MXMethod**           methods;  // open addressing on (class, selector)
+     size_t               methodCap, methodCount;
+@@ -592,6 +608,27 @@ static void method_insert(MXContext* ctx, MXMethod* m) {
+     m->isInit = !isClassMsg && [sn->name hasPrefix:@"init"];
+     m->isAlloc = isClassMsg && [sn->name isEqualToString:@"alloc"];
+     m->isEndEncoding = !isClassMsg && [sn->name isEqualToString:@"endEncoding"];
++    if (!isClassMsg && [target conformsToProtocol:@protocol(MTLDevice)]) {
++        NSString* s = sn->name;
++        if ([s isEqualToString:@"recommendedMaxWorkingSetSize"]) {
++            m->isRecommendedWorkingSet = YES;
++        } else if ([s isEqualToString:@"newBufferWithLength:options:"] ||
++                   [s isEqualToString:@"newBufferWithLength:options:placementSparsePageSize:"] ||
++                   [s isEqualToString:@"newAccelerationStructureWithSize:"]) {
++            m->allocKind = ALLOC_ARG0_LEN;
++        } else if ([s isEqualToString:@"newBufferWithBytes:length:options:"]) {
++            m->allocKind = ALLOC_ARG1_LEN;
++        } else if ([s isEqualToString:@"newHeapWithDescriptor:"]) {
++            m->allocKind = ALLOC_HEAP_DESC;
++        } else if ([s isEqualToString:@"newTextureWithDescriptor:"]) {
++            m->allocKind = ALLOC_TEX_DESC;
++        } else if ([s isEqualToString:@"newAccelerationStructureWithDescriptor:"]) {
++            m->allocKind = ALLOC_ACCEL_DESC;
++        } else if ([s isEqualToString:@"newTensorWithDescriptor:error:"] ||
++                   [s isEqualToString:@"newTensorWithDescriptor:attachments:error:"]) {
++            m->allocKind = ALLOC_TENSOR_DESC;
++        }
++    }
+     m->returnsEncoder = -1;
+     m->constant = m->allowed && constant_getter(target, isClassMsg, sn->name);
+     if (m->allowed) {
+@@ -939,6 +976,113 @@ static int32_t fail(NSMutableData* out, NSString* msg) {
+     return -1;
+ }
+ 
++static const char kMemLeaseKey = 0;
++
++// Attached via associated object to every private Metal allocation created by MsgExec, so the
++// GPU memory reservation stays held until the Metal object is actually deallocated (including
++// while retained by in-flight command buffers or texture views).
++@interface MXMemLease : NSObject {
++@public
++    msgexec_mem_release_fn releaseFn;
++    void*                  user;
++    uint64_t               leaseId;
++}
++@end
++
++@implementation MXMemLease
++- (void)dealloc {
++    if (releaseFn && leaseId) releaseFn(user, leaseId);
++    [super dealloc];
++}
++@end
++
++static BOOL round_gpu_alloc(uint64_t raw, uint64_t* out) {
++    if (raw == 0) {
++        *out = 0;
++        return YES;
++    }
++    uint64_t page = (uint64_t)getpagesize();
++    if (page == 0) page = 16384;
++    if (raw > UINT64_MAX - (page - 1)) return NO;
++    *out = (raw + page - 1) & ~(page - 1);
++    return YES;
++}
++
++// Estimates the host GPU memory bytes an MTLDevice allocation selector will consume.
++// Returns NO on arithmetic overflow (treated as budget exceeded).
++static BOOL estimate_device_alloc(const MXMethod* m, id target, uint64_t store[kMaxArgs][kMaxValue / 8],
++                                  uint32_t nargs, uint64_t* outBytes) {
++    *outBytes = 0;
++    uint64_t raw = 0;
++    switch (m->allocKind) {
++    case ALLOC_ARG0_LEN:
++        if (nargs < 1) return YES;
++        memcpy(&raw, store[0], m->size[0] < 8 ? m->size[0] : 8);
++        return round_gpu_alloc(raw, outBytes);
++    case ALLOC_ARG1_LEN:
++        if (nargs < 2) return YES;
++        memcpy(&raw, store[1], m->size[1] < 8 ? m->size[1] : 8);
++        return round_gpu_alloc(raw, outBytes);
++    case ALLOC_HEAP_DESC: {
++        if (nargs < 1) return YES;
++        id desc = nil;
++        memcpy(&desc, store[0], sizeof desc);
++        if (!desc || ![desc isKindOfClass:[MTLHeapDescriptor class]]) return YES;
++        raw = (uint64_t)[(MTLHeapDescriptor*)desc size];
++        return round_gpu_alloc(raw, outBytes);
++    }
++    case ALLOC_TEX_DESC: {
++        if (nargs < 1) return YES;
++        id desc = nil;
++        memcpy(&desc, store[0], sizeof desc);
++        if (!desc || ![desc isKindOfClass:[MTLTextureDescriptor class]]) return YES;
++        @try {
++            MTLSizeAndAlign sa = [(id<MTLDevice>)target heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor*)desc];
++            raw = (uint64_t)sa.size;
++        } @catch (NSException* e) {
++            (void)e;
++            raw = 0;
++        }
++        return round_gpu_alloc(raw, outBytes);
++    }
++    case ALLOC_ACCEL_DESC: {
++        if (nargs < 1) return YES;
++        id desc = nil;
++        memcpy(&desc, store[0], sizeof desc);
++        if (!desc || ![desc isKindOfClass:[MTLAccelerationStructureDescriptor class]]) return YES;
++        @try {
++            MTLAccelerationStructureSizes sz =
++                [(id<MTLDevice>)target accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor*)desc];
++            raw = (uint64_t)sz.accelerationStructureSize;
++        } @catch (NSException* e) {
++            (void)e;
++            raw = 0;
++        }
++        return round_gpu_alloc(raw, outBytes);
++    }
++    case ALLOC_TENSOR_DESC: {
++        if (nargs < 1) return YES;
++        id desc = nil;
++        memcpy(&desc, store[0], sizeof desc);
++        if (!desc) return YES;
++        if (@available(macOS 26.0, *)) {
++            if ([target respondsToSelector:@selector(tensorSizeAndAlignWithDescriptor:)]) {
++                @try {
++                    MTLSizeAndAlign sa = [(id<MTLDevice>)target tensorSizeAndAlignWithDescriptor:(MTLTensorDescriptor*)desc];
++                    raw = (uint64_t)sa.size;
++                } @catch (NSException* e) {
++                    (void)e;
++                    raw = 0;
++                }
++            }
++        }
++        return round_gpu_alloc(raw, outBytes);
++    }
++    default:
++        return YES;
++    }
++}
++
+ void* msgexec_new(msgexec_blob_fn blob, void* user, dispatch_queue_t queue) {
+     load_allowlist();
+     MXContext* ctx = [[MXContext alloc] init];
+@@ -951,6 +1095,17 @@ static int32_t fail(NSMutableData* out, NSString* msg) {
+     return ctx;
+ }
+ 
++void msgexec_set_memory_budget(void* c, uint64_t max_gpu_bytes,
++                               msgexec_mem_reserve_fn reserve,
++                               msgexec_mem_release_fn release, void* user) {
++    if (!c) return;
++    MXContext* ctx = (MXContext*)c;
++    ctx->maxGpuBytes = max_gpu_bytes;
++    ctx->memReserve = reserve;
++    ctx->memRelease = release;
++    ctx->memUser = user;
++}
++
+ void msgexec_free(void* c) { [(MXContext*)c release]; }
+ 
+ static void reply_nil(NSMutableData* reply, BOOL want) {
+@@ -1284,6 +1439,54 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
+         return MX_PENDING;
+     }
+ 
++    // Reserve GPU memory before invoking a private MTLDevice allocation selector. If the budget
++    // would be exceeded, return nil (Metal's standard allocation failure) without calling Metal.
++    uint64_t allocLease = 0;
++    if (m->allocKind != ALLOC_NONE && ctx->memReserve) {
++        uint64_t needBytes = 0;
++        BOOL     allowed = estimate_device_alloc(m, target, store, nargs, &needBytes);
++        if (allowed && needBytes > 0) {
++            allowed = ctx->memReserve(ctx->memUser, needBytes, &allocLease) != 0;
++        }
++        if (!allowed) {
++            for (uint32_t i = 0; i < nblocks; i++) [blocks[i] release];
++            for (uint32_t i = 0; i < nargs; i++) free(outBytes[i]), free(objArrays[i]), [temps[i] release];
++            bind(ctx, retHandle, nil, NO);
++            if (want) {
++                put_u32(reply, MTLCPP_RET_OBJECT);
++                uint32_t present = 0;
++                put_bytes(reply, &present, 4);
++                uint32_t nout = 0;
++                for (uint32_t i = 0; i < nargs; i++)
++                    if (args[i].kind == MTLCPP_ARG_OUTOBJ) nout++;
++                put_u32(reply, nout);
++                for (uint32_t i = 0; i < nargs; i++) {
++                    if (args[i].kind != MTLCPP_ARG_OUTOBJ) continue;
++                    uint64_t h = 0;
++                    memcpy(&h, args[i].bytes, 8);
++                    NSError* errObj = [NSError errorWithDomain:@"metal-virtio"
++                                                          code:ENOMEM
++                                                      userInfo:@{NSLocalizedDescriptionKey : @"GPU memory budget exceeded"}];
++                    bind(ctx, h, errObj, NO);
++                    put_u32(reply, i);
++                    put_u32(reply, 1);
++                }
++                put_u32(reply, 0);  // byte outputs
++            } else {
++                for (uint32_t i = 0; i < nargs; i++) {
++                    if (args[i].kind != MTLCPP_ARG_OUTOBJ) continue;
++                    uint64_t h = 0;
++                    memcpy(&h, args[i].bytes, 8);
++                    NSError* errObj = [NSError errorWithDomain:@"metal-virtio"
++                                                          code:ENOMEM
++                                                      userInfo:@{NSLocalizedDescriptionKey : @"GPU memory budget exceeded"}];
++                    bind(ctx, h, errObj, NO);
++                }
++            }
++            return 0;
++        }
++    }
++
+     // init consumes the reference the caller owns: take the table's reference for it.
+     if (m->isInit) {
+         [target retain];
+@@ -1306,6 +1509,7 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
+             if (m->ret != 'v' && m->retLen <= sizeof rbuf) [inv getReturnValue:rbuf];
+         }
+     } @catch (NSException* e) {
++        if (allocLease && ctx->memRelease) ctx->memRelease(ctx->memUser, allocLease);
+         for (uint32_t i = 0; i < nblocks; i++) [blocks[i] release];
+         for (uint32_t i = 0; i < nargs; i++) free(outBytes[i]), free(objArrays[i]), [temps[i] release];
+         if (m->isInit) [target release];
+@@ -1313,6 +1517,15 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
+                                                       isClassMsg ? cn->name : NSStringFromClass([target class]), sn->name, e.name, e.reason]);
+     }
+ 
++    if (m->isRecommendedWorkingSet && ctx->maxGpuBytes > 0 && m->retLen == 8) {
++        uint64_t ws = 0;
++        memcpy(&ws, rbuf, 8);
++        if (ctx->maxGpuBytes < ws) {
++            ws = ctx->maxGpuBytes;
++            memcpy(rbuf, &ws, 8);
++        }
++    }
++
+     for (uint32_t i = 0; i < nblocks; i++) [blocks[i] release];  // Metal copied what it keeps
+     for (uint32_t i = 0; i < nargs; i++) free(objArrays[i]), [temps[i] release];
+     if (want) put_u32(reply, 0);  // kind, patched below
+@@ -1321,6 +1534,19 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
+     if (m->ret == '@') {
+         id result = nil;
+         memcpy(&result, rbuf, sizeof result);
++        if (allocLease) {
++            if (result && ctx->memRelease) {
++                MXMemLease* ml = [[MXMemLease alloc] init];
++                ml->releaseFn = ctx->memRelease;
++                ml->user = ctx->memUser;
++                ml->leaseId = allocLease;
++                objc_setAssociatedObject(result, &kMemLeaseKey, ml, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++                [ml release];
++            } else if (ctx->memRelease) {
++                ctx->memRelease(ctx->memUser, allocLease);
++            }
++            allocLease = 0;
++        }
+         if (result && m->returnsEncoder < 0) m->returnsEncoder = [result conformsToProtocol:@protocol(MTLCommandEncoder)] ? 1 : 0;
+         if (result && m->returnsEncoder == 1) [ctx->openEncoders addObject:result];
+         bind(ctx, retHandle, result, m->owned);
+diff --git a/Sources/MsgExec/include/MsgExec.h b/Sources/MsgExec/include/MsgExec.h
+index 294af7f..dfbd0f1 100644
+--- a/Sources/MsgExec/include/MsgExec.h
++++ b/Sources/MsgExec/include/MsgExec.h
+@@ -13,9 +13,21 @@ extern "C" {
+ // Returns the MTLBuffer the host already made over a guest blob resource (unretained), or NULL.
+ typedef void* (*msgexec_blob_fn)(void* user, uint32_t res);
+ 
++// Reserves `size` bytes of private GPU memory against the device's GPU memory budget.
++// Returns nonzero and writes a nonzero lease id to *out_lease if allowed, or 0 if refused.
++typedef int (*msgexec_mem_reserve_fn)(void* user, uint64_t size, uint64_t* out_lease);
++// Releases a previously reserved private GPU memory lease once the Metal object is deallocated.
++// May be called from any thread (including Metal's completion/dealloc threads).
++typedef void (*msgexec_mem_release_fn)(void* user, uint64_t lease);
++
+ // `queue` is the context's serial queue: batches, event takes and the continuation of a batch after
+ // a blocking wait all run on it.
+ void*   msgexec_new(msgexec_blob_fn blob, void* user, dispatch_queue_t queue);
++// Configures the device's GPU memory budget (in bytes) and private allocation accounting callbacks.
++// Call on `queue` before running guest batches; `max_gpu_bytes == 0` leaves working-set reporting uncapped.
++void    msgexec_set_memory_budget(void* ctx, uint64_t max_gpu_bytes,
++                                  msgexec_mem_reserve_fn reserve,
++                                  msgexec_mem_release_fn release, void* user);
+ void    msgexec_free(void* ctx);
+ // Called with a batch's reply (for its last message) or, when err is nonzero, a NUL-terminated
+ // error message. On the context's queue.
+diff --git a/Sources/MtlvExec/MtlvExec.m b/Sources/MtlvExec/MtlvExec.m
+index d37fd13..253c21b 100644
+--- a/Sources/MtlvExec/MtlvExec.m
++++ b/Sources/MtlvExec/MtlvExec.m
+@@ -55,6 +55,7 @@ @interface MtlvCtx : NSObject {
+     NSMutableDictionary*    waits;         // NSNumber(u64 sub) -> NSArray<id<MTLSharedEvent>>*
+     uint32_t                maxObjects;
+     uint32_t                maxInFlight;
++    uint64_t                maxGpuBytes;
+     uint32_t                inFlight;
+     uint32_t                pendingCompiles;
+     uint64_t                submissions;
+@@ -206,6 +207,12 @@ void mtlvexec_configure(void* ctx, uint32_t max_objects, uint32_t max_in_flight)
+     if (max_in_flight) c->maxInFlight = max_in_flight;
+ }
+ 
++void mtlvexec_set_memory_budget(void* ctx, uint64_t max_gpu_bytes) {
++    if (!ctx) return;
++    MtlvCtx* c = (__bridge MtlvCtx*)ctx;
++    c->maxGpuBytes = max_gpu_bytes;
++}
++
+ void mtlvexec_free(void* ctx) {
+     if (!ctx) return;
+     @autoreleasepool {
+@@ -495,9 +502,11 @@ void mtlvexec_query(void* ctx, const uint8_t* payload, size_t len,
+         }
+ 
+         case MTLV_OP_MEMORY_INFO: {
++            uint64_t workingSet = (uint64_t)c->device.recommendedMaxWorkingSetSize;
++            if (c->maxGpuBytes > 0 && c->maxGpuBytes < workingSet) workingSet = c->maxGpuBytes;
+             uint64_t info[2] = {
+                 (uint64_t)c->device.currentAllocatedSize,
+-                (uint64_t)c->device.recommendedMaxWorkingSetSize,
++                workingSet,
+             };
+             done(user, 0, (const uint8_t*)info, sizeof info);
+             return;
+diff --git a/Sources/MtlvExec/include/MtlvExec.h b/Sources/MtlvExec/include/MtlvExec.h
+index 5fc4acd..b3a48a5 100644
+--- a/Sources/MtlvExec/include/MtlvExec.h
++++ b/Sources/MtlvExec/include/MtlvExec.h
+@@ -31,6 +31,10 @@ void* mtlvexec_new(mtlvexec_blob_fn blob, void* user, dispatch_queue_t queue,
+ // Updates per-context limits before work runs. Call on `queue`.
+ void mtlvexec_configure(void* ctx, uint32_t max_objects, uint32_t max_in_flight);
+ 
++// Sets the device's GPU memory budget (in bytes) reported by MEMORY_INFO; 0 means uncapped beyond
++// the Metal device's recommendedMaxWorkingSetSize. Call on `queue`.
++void mtlvexec_set_memory_budget(void* ctx, uint64_t max_gpu_bytes);
++
+ // Signals every event any in-flight command buffer waits on and marks the context dead (frees once
+ // pending async work finishes). Call on `queue`.
+ void mtlvexec_free(void* ctx);
+diff --git a/Sources/Services/ContainerAPIService/Client/Flags.swift b/Sources/Services/ContainerAPIService/Client/Flags.swift
+index 1104c14..6a3af5e 100644
+--- a/Sources/Services/ContainerAPIService/Client/Flags.swift
++++ b/Sources/Services/ContainerAPIService/Client/Flags.swift
+@@ -391,6 +391,12 @@ public struct Flags {
+         )
+         public var gpuShm: Int?
+ 
++        @Option(
++            name: .long,
++            help: "GPU memory budget for blobs and private allocations (e.g., 4g, 512m). Default: Metal's recommended working set"
++        )
++        public var gpuMemory: String?
++
+         @Option(name: [.customLong("volume"), .short], help: "Bind mount a volume into the container")
+         public var volumes: [String] = []
+ 
+@@ -406,6 +412,20 @@ public struct Flags {
+                     throw ValidationError("invalid `--gpu-shm` '\(gpuShm)': working sizes are 1, 2, 4, 8 or 16 GiB")
+                 }
+             }
++            if let gpuMemory {
++                if gpus == nil {
++                    throw ValidationError("`--gpu-memory` requires `--gpus`")
++                }
++                let bytes: UInt64
++                do {
++                    bytes = try Parser.memoryStringAsBytes(gpuMemory)
++                } catch {
++                    throw ValidationError("invalid `--gpu-memory` '\(gpuMemory)': \(error)")
++                }
++                guard bytes > 0 else {
++                    throw ValidationError("invalid `--gpu-memory` '\(gpuMemory)': must be greater than 0")
++                }
++            }
+             if dnsDisabled {
+                 let hasDNSConfig =
+                     !dns.nameservers.isEmpty
+diff --git a/Sources/Services/ContainerAPIService/Client/Utility.swift b/Sources/Services/ContainerAPIService/Client/Utility.swift
+index 30221c5..98afcad 100644
+--- a/Sources/Services/ContainerAPIService/Client/Utility.swift
++++ b/Sources/Services/ContainerAPIService/Client/Utility.swift
+@@ -85,11 +85,19 @@ public struct Utility {
+             defaultCPUs: containerSystemConfig.container.cpus,
+             defaultMemory: containerSystemConfig.container.memory
+         )
++        var gpuMemoryBytes: UInt64?
+         if management.gpus != nil {
+             try MachineConfig.validateGPUShm(
+                 shmGiB: management.gpuShm ?? MachineConfig.defaultGPUShmGiB,
+                 memoryBytes: resources.memoryInBytes
+             )
++            if let rawGPUMemory = management.gpuMemory {
++                let bytes = try Parser.memoryStringAsBytes(rawGPUMemory)
++                guard bytes > 0 else {
++                    throw ContainerizationError(.invalidArgument, message: "invalid --gpu-memory '\(rawGPUMemory)': must be greater than 0")
++                }
++                gpuMemoryBytes = bytes
++            }
+         }
+ 
+         let scheme = try RequestScheme(registry.scheme)
+@@ -211,6 +219,7 @@ public struct Utility {
+         config.virtualization = management.virtualization
+         config.gpu = management.gpus != nil
+         config.gpuShmGiB = management.gpuShm ?? MachineConfig.defaultGPUShmGiB
++        config.gpuMemoryBytes = gpuMemoryBytes
+ 
+         // Parse network specifications with properties
+         let parsedNetworks = try management.networks.map { try Parser.network($0) }
+diff --git a/Sources/Services/MachineAPIService/Server/MachinesService.swift b/Sources/Services/MachineAPIService/Server/MachinesService.swift
+index c390102..f8a65e2 100644
+--- a/Sources/Services/MachineAPIService/Server/MachinesService.swift
++++ b/Sources/Services/MachineAPIService/Server/MachinesService.swift
+@@ -367,6 +367,7 @@ public actor MachinesService {
+ 
+             config.gpu = bootConfig.gpu
+             config.gpuShmGiB = bootConfig.gpuShmGiB
++            config.gpuMemoryBytes = bootConfig.gpuMemory?.toUInt64(unit: .bytes)
+             config.resources.cpus = bootConfig.cpus
+             config.resources.cpuOverhead = 0
+             config.resources.memoryInBytes = bootConfig.memory.toUInt64(unit: .bytes)
+diff --git a/Sources/Services/RuntimeLinux/Server/RuntimeService.swift b/Sources/Services/RuntimeLinux/Server/RuntimeService.swift
+index 6d0323c..99223a9 100644
+--- a/Sources/Services/RuntimeLinux/Server/RuntimeService.swift
++++ b/Sources/Services/RuntimeLinux/Server/RuntimeService.swift
+@@ -191,9 +191,13 @@ public actor RuntimeService {
+                     shmGiB: config.gpuShmGiB,
+                     memoryBytes: config.resources.memoryInBytes
+                 )
++                if let budget = config.gpuMemoryBytes, budget == 0 {
++                    throw ContainerizationError(.invalidArgument, message: "gpu-memory must be greater than 0")
++                }
+                 vmm = MetalGPUVirtualMachineManager(
+                     base: baseVMM,
+                     sharedMemoryBytes: UInt64(config.gpuShmGiB) << 30,
++                    memoryBudgetBytes: config.gpuMemoryBytes,
+                     logger: self.log)
+             } else {
+                 vmm = baseVMM
+diff --git a/Sources/mvgpu-exec/main.m b/Sources/mvgpu-exec/main.m
+index 2b9519b..abf36a2 100644
+--- a/Sources/mvgpu-exec/main.m
++++ b/Sources/mvgpu-exec/main.m
+@@ -165,6 +165,67 @@ static void blob_gone(const uint8_t* p, size_t n) {
+     pthread_mutex_unlock(&gBlobLock);
+ }
+ 
++// ---- private GPU memory budget: reserved with and released back to mvgpu-host -------------------------
++
++typedef struct MemWait {
++    uint64_t        req;
++    int             done;
++    int             ok;
++    uint64_t        lease;
++    struct MemWait* next;
++} MemWait;
++
++static pthread_mutex_t gMemLock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t  gMemCond = PTHREAD_COND_INITIALIZER;
++static uint64_t        gNextMemReq;
++static MemWait*        gMemWaiters;
++static uint64_t        gMaxGpuBytes;
++
++static int mem_reserve(void* user, uint64_t size, uint64_t* out_lease) {
++    (void)user;
++    if (out_lease) *out_lease = 0;
++    MemWait w = {0};
++    pthread_mutex_lock(&gMemLock);
++    w.req = ++gNextMemReq;
++    w.next = gMemWaiters;
++    gMemWaiters = &w;
++    pthread_mutex_unlock(&gMemLock);
++    send_msg(EXEC_MSG_MEM_RESERVE, w.req, &size, 8, -1);
++    pthread_mutex_lock(&gMemLock);
++    while (!w.done) pthread_cond_wait(&gMemCond, &gMemLock);
++    MemWait** pp = &gMemWaiters;
++    while (*pp && *pp != &w) pp = &(*pp)->next;
++    if (*pp == &w) *pp = w.next;
++    pthread_mutex_unlock(&gMemLock);
++    if (w.ok && out_lease) *out_lease = w.lease;
++    return w.ok;
++}
++
++static void mem_answer(uint64_t req, const uint8_t* p, size_t n) {
++    uint32_t ok = 0;
++    uint64_t lease = 0;
++    if (n >= 16) {
++        memcpy(&ok, p, 4);
++        memcpy(&lease, p + 8, 8);
++    }
++    pthread_mutex_lock(&gMemLock);
++    for (MemWait* w = gMemWaiters; w; w = w->next) {
++        if (w->req == req) {
++            w->ok = ok != 0;
++            w->lease = lease;
++            w->done = 1;
++            break;
++        }
++    }
++    pthread_cond_broadcast(&gMemCond);
++    pthread_mutex_unlock(&gMemLock);
++}
++
++static void mem_release(void* user, uint64_t lease) {
++    (void)user;
++    if (lease) send_msg(EXEC_MSG_MEM_RELEASE, lease, NULL, 0, -1);
++}
++
+ // ---- batches and events -------------------------------------------------------------------------------
+ 
+ static void*            gCtx;
+@@ -172,7 +233,10 @@ static void blob_gone(const uint8_t* p, size_t n) {
+ static dispatch_queue_t gQueue;
+ 
+ static void* ensure_mtlv(void) {
+-    if (!gMtlvCtx) gMtlvCtx = mtlvexec_new(blob_lookup, NULL, gQueue, 4096, 32);
++    if (!gMtlvCtx) {
++        gMtlvCtx = mtlvexec_new(blob_lookup, NULL, gQueue, 4096, 32);
++        if (gMaxGpuBytes) mtlvexec_set_memory_budget(gMtlvCtx, gMaxGpuBytes);
++    }
+     return gMtlvCtx;
+ }
+ 
+@@ -311,6 +375,7 @@ int main(int argc, char** argv) {
+         gQueue = dispatch_queue_create("mvgpu-exec",
+                                        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+         gCtx = msgexec_new(blob_lookup, NULL, gQueue);
++        msgexec_set_memory_budget(gCtx, gMaxGpuBytes, mem_reserve, mem_release, NULL);
+     }
+     for (;;) {
+         uint32_t type;
+@@ -368,6 +433,19 @@ int main(int argc, char** argv) {
+                 free(p);
+             });
+             continue;
++        case EXEC_MSG_MEM_CONFIG: {
++            uint64_t max_bytes = 0;
++            if (n >= 8) memcpy(&max_bytes, p, 8);
++            dispatch_async(gQueue, ^{
++                gMaxGpuBytes = max_bytes;
++                msgexec_set_memory_budget(gCtx, gMaxGpuBytes, mem_reserve, mem_release, NULL);
++                if (gMtlvCtx) mtlvexec_set_memory_budget(gMtlvCtx, gMaxGpuBytes);
++            });
++            break;
++        }
++        case EXEC_MSG_MEM_RESULT:
++            mem_answer(id, p, n);
++            break;
+         default:
+             break;
+         }
+-- 
+2.54.0 (Apple Git-157)
+

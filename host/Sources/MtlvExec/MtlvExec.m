@@ -55,6 +55,7 @@ enum {
     NSMutableDictionary*    waits;         // NSNumber(u64 sub) -> NSArray<id<MTLSharedEvent>>*
     uint32_t                maxObjects;
     uint32_t                maxInFlight;
+    uint64_t                maxGpuBytes;
     uint32_t                inFlight;
     uint32_t                pendingCompiles;
     uint64_t                submissions;
@@ -204,6 +205,12 @@ void mtlvexec_configure(void* ctx, uint32_t max_objects, uint32_t max_in_flight)
     MtlvCtx* c = (__bridge MtlvCtx*)ctx;
     if (max_objects) c->maxObjects = max_objects;
     if (max_in_flight) c->maxInFlight = max_in_flight;
+}
+
+void mtlvexec_set_memory_budget(void* ctx, uint64_t max_gpu_bytes) {
+    if (!ctx) return;
+    MtlvCtx* c = (__bridge MtlvCtx*)ctx;
+    c->maxGpuBytes = max_gpu_bytes;
 }
 
 void mtlvexec_free(void* ctx) {
@@ -495,9 +502,11 @@ void mtlvexec_query(void* ctx, const uint8_t* payload, size_t len,
         }
 
         case MTLV_OP_MEMORY_INFO: {
+            uint64_t workingSet = (uint64_t)c->device.recommendedMaxWorkingSetSize;
+            if (c->maxGpuBytes > 0 && c->maxGpuBytes < workingSet) workingSet = c->maxGpuBytes;
             uint64_t info[2] = {
                 (uint64_t)c->device.currentAllocatedSize,
-                (uint64_t)c->device.recommendedMaxWorkingSetSize,
+                workingSet,
             };
             done(user, 0, (const uint8_t*)info, sizeof info);
             return;

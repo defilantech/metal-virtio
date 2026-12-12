@@ -1,7 +1,7 @@
 # apple/container with `--gpus`
 
 The metal-virtio device running inside apple/container instead of the standalone VZ host in
-`host/`. Six patches against apple/container **1.7.1** (`a15b4609`, which pins containerization
+`host/`. Seven patches against apple/container **1.7.1** (`a15b4609`, which pins containerization
 **0.54.0**). Prototype.
 
 ## What the patches do
@@ -73,6 +73,17 @@ The metal-virtio device running inside apple/container instead of the standalone
   `MetalGPUExtension.configureVZ` against the actual `VZVirtualMachineConfiguration`, and reuses the
   same helper from `RuntimeService` so every path names the working region and memory sizes.
 
+`0007` adds a per-container GPU memory budget:
+
+- Adds `--gpu-memory <size>` to `container run/create` and `container machine create`, and
+  `container machine set --name <machine> gpu-memory=<size>` (empty value resets to Metal's
+  recommended working set). Stored as `ContainerConfiguration.gpuMemoryBytes` and
+  `MachineConfig.gpuMemory` (both decode to `nil` when absent).
+- Counts both virtio-gpu blobs and private `metal-cpp` allocations created inside `mvgpu-exec`
+  (buffers, textures, heaps, acceleration structures, tensors) against the budget, clamps the
+  working-set size reported to guests (`caps`, `MEMORY_INFO`, `recommendedMaxWorkingSetSize`), and
+  logs the configured budget at device attach and context creation.
+
 The guest needs a kernel with `CONFIG_DRM_VIRTIO_GPU`; container's default kernel (Kata's) doesn't
 have it. See [../kernel](../kernel).
 
@@ -115,5 +126,4 @@ with `--gpus` as a worker in an existing Kubernetes cluster: [../k8s/join](../k8
 ## Not done
 
 - New files have no Apache license headers yet.
-- The window size is fixed; no per-container GPU memory budget (design.md 7.7).
 - `container cluster` nodes don't take `--gpus`.
