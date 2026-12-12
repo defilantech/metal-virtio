@@ -30,7 +30,7 @@
 
 enum { kMaxArgs = 32, kMaxValue = 64 /* bytes of a by-value argument on the libffi path */ };
 
-enum { FN_NONE, FN_CREATE_DEVICE, FN_COPY_DEVICES, FN_BLOB_BUFFER, FN_DROP, FN_CONSTANT };
+enum { FN_NONE, FN_CREATE_DEVICE, FN_COPY_DEVICES, FN_BLOB_BUFFER, FN_DROP, FN_CONSTANT, FN_BUF_WRITE, FN_BUF_READ };
 
 enum {
     ALLOC_NONE = 0,
@@ -567,6 +567,8 @@ static void define_name(MXContext* ctx, uint32_t id, const uint8_t* b, uint32_t 
     else if ([s isEqualToString:@MTLCPP_FN_BLOB_BUFFER]) e->fn = FN_BLOB_BUFFER;
     else if ([s isEqualToString:@MTLCPP_FN_DROP]) e->fn = FN_DROP;
     else if ([s isEqualToString:@MTLCPP_FN_CONSTANT]) e->fn = FN_CONSTANT;
+    else if ([s isEqualToString:@MTLCPP_FN_BUF_WRITE]) e->fn = FN_BUF_WRITE;
+    else if ([s isEqualToString:@MTLCPP_FN_BUF_READ]) e->fn = FN_BUF_READ;
 }
 
 static MXName* name_at(MXContext* ctx, uint32_t id) {
@@ -1263,12 +1265,48 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
             result = addr ? *addr : nil;
             break;
         }
+        case FN_BUF_WRITE:
+        case FN_BUF_READ: {
+            if (nargs != 3 ||
+                args[0].kind != MTLCPP_ARG_VALUE || args[0].len != 4 ||
+                args[1].kind != MTLCPP_ARG_VALUE || args[1].len != 8 ||
+                args[2].kind != MTLCPP_ARG_VALUE || args[2].len != 8)
+                return fail(reply, @"bufferTransfer: bad arguments");
+            HSlot* e = h_find(ctx, recvHandle);
+            if (!e || e->isNil || e->uninit || !e->obj || ![e->obj conformsToProtocol:@protocol(MTLBuffer)])
+                return fail(reply, [NSString stringWithFormat:@"bufferTransfer: handle %llu is not an initialized MTLBuffer", recvHandle]);
+            id<MTLBuffer> buf = (id<MTLBuffer>)e->obj;
+            if (buf.storageMode == MTLStorageModePrivate || !buf.contents)
+                return fail(reply, @"bufferTransfer: buffer is not CPU-accessible");
+            uint32_t blobRes = 0;
+            uint64_t off = 0, len = 0;
+            memcpy(&blobRes, args[0].bytes, 4);
+            memcpy(&off, args[1].bytes, 8);
+            memcpy(&len, args[2].bytes, 8);
+            id<MTLBuffer> blob = ctx->blob ? (id<MTLBuffer>)ctx->blob(ctx->blobUser, blobRes) : nil;
+            if (!blob || !blob.contents)
+                return fail(reply, [NSString stringWithFormat:@"bufferTransfer: no blob for resource %u", blobRes]);
+            const uint64_t bufLen = (uint64_t)buf.length;
+            const uint64_t blobLen = (uint64_t)blob.length;
+            if (len > blobLen || off > bufLen || len > bufLen - off)
+                return fail(reply, [NSString stringWithFormat:@"bufferTransfer: range [%llu, +%llu) out of bounds (buf=%llu, blob=%llu)",
+                                                              off, len, bufLen, blobLen]);
+            if (len > 0) {
+                if (sn->fn == FN_BUF_WRITE) {
+                    memcpy((uint8_t*)buf.contents + off, blob.contents, (size_t)len);
+                } else {
+                    memcpy(blob.contents, (const uint8_t*)buf.contents + off, (size_t)len);
+                }
+            }
+            break;
+        }
         default:
             return fail(reply, [NSString stringWithFormat:@"unknown function %@", sn->name]);
         }
         if (result) bind(ctx, retHandle, result, owned);
         if (want) {
-            put_u32(reply, sn->fn == FN_DROP ? MTLCPP_RET_VOID : MTLCPP_RET_OBJECT);
+            const BOOL isVoid = sn->fn == FN_DROP || sn->fn == FN_BUF_WRITE || sn->fn == FN_BUF_READ;
+            put_u32(reply, isVoid ? MTLCPP_RET_VOID : MTLCPP_RET_OBJECT);
             uint32_t present = result ? 1 : 0;
             put_bytes(reply, &present, 4);
             put_u32(reply, 0);  // out-parameters

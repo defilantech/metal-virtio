@@ -51,6 +51,7 @@ enum : uint32_t {
     S_SEND = 1u << 16,  // takes effect outside the batch (GPU work, CPU-side signals): send it now
     S_ADD_HANDLER = 1u << 17,  // a handler that only matters once the command buffer is committed
     S_NEWLIB_FILE = 1u << 18,  // newLibraryWithFile:error: rewritten to newLibraryWithData:error:
+    S_GPU_ADDR = 1u << 19,     // gpuAddress: flush dirty host-backed buffer before returning GPU VA
     C_POOL = 1u << 0, C_COMMAND_BUFFER = 1u << 1,
 };
 struct SelInfo {
@@ -80,8 +81,12 @@ struct Transport {
     bool                 ready = false, failed = false;
     std::atomic<bool>    ready_fast{false};
     uint32_t             drop_name_id = 0;
+    uint32_t             buf_write_id = 0, buf_read_id = 0, new_buf_len_id = 0;
     mtlv_caps            caps{};
-    Blob                 reply, status;
+    Blob                 reply, status, staging;
+    size_t               direct_shm_max = 4u << 20;  // <= 4 MiB use zero-copy SHM while under budget
+    uint64_t             shm_soft_limit = 0;         // soft SHM ceiling; overflow spills to Tier-2 host buffers
+    uint64_t             shm_bytes_live = 0;
     uint32_t             seq = 0;
     uint64_t             next_blob_id = 1;
     std::vector<uint8_t> batch;  // queued messages (body only)
@@ -120,7 +125,21 @@ struct Transport {
     int      wait_async();
     uint32_t name_id(const char* s);
 
-    std::unordered_map<const void*, Blob> buffer_blobs;  // shared buffer proxy -> its blob
+    std::unordered_map<const void*, Blob> buffer_blobs;  // Tier-1 direct SHM buffer proxy -> its blob
+
+    // Tier-2 host-backed shared MTLBuffers: allocated on host Metal outside the 8/16 GiB PCI BAR.
+    // GPU-only buffers (KV cache, activations) never allocate guest shadow RAM; CPU-touched buffers
+    // lazily allocate an anonymous guest shadow and stream via `staging` on CPU <-> GPU transitions.
+    struct HostBuffer {
+        uint64_t length = 0;
+        size_t   aligned_len = 0;
+        void*    shadow = nullptr;
+    };
+    std::unordered_map<const void*, HostBuffer> host_buffers;
+    bool ensure_staging();
+    int  stage_write(uint64_t handle, const void* src, uint64_t dst_off, uint64_t len);
+    int  stage_read(uint64_t handle, void* dst, uint64_t src_off, uint64_t len);
+    int  flush_host_buffer(const void* obj, bool reclaim_shadow);
 
     // Answers the host marked constant (MTLCPP_RET_CONSTANT), by receiver proxy: a getter fixed
     // for the object's lifetime is asked once. Dropped when the proxy is freed.
@@ -188,10 +207,25 @@ int Transport::blob_create(size_t size, Blob* b) {
     b->res = rc.res_handle;
     drm_virtgpu_map m{};
     m.handle = b->bo;
-    if (ioctl(fd, DRM_IOCTL_VIRTGPU_MAP, &m)) return -errno;
+    if (ioctl(fd, DRM_IOCTL_VIRTGPU_MAP, &m)) {
+        int err = -errno;
+        drm_gem_close gc{};
+        gc.handle = b->bo;
+        ioctl(fd, DRM_IOCTL_GEM_CLOSE, &gc);
+        *b = Blob{};
+        return err;
+    }
     void* p = mmap(nullptr, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, (off_t)m.offset);
-    if (p == MAP_FAILED) return -errno;
+    if (p == MAP_FAILED) {
+        int err = -errno;
+        drm_gem_close gc{};
+        gc.handle = b->bo;
+        ioctl(fd, DRM_IOCTL_GEM_CLOSE, &gc);
+        *b = Blob{};
+        return err;
+    }
     b->map = p;
+    shm_bytes_live += b->size;
     return 0;
 }
 
@@ -200,6 +234,8 @@ int Transport::blob_create(size_t size, Blob* b) {
 void Transport::blob_destroy(Blob& b) {
     if (b.map) munmap(b.map, b.size);
     if (b.bo) {
+        if (shm_bytes_live >= b.size) shm_bytes_live -= b.size;
+        else shm_bytes_live = 0;
         drm_gem_close gc{};
         gc.handle = b.bo;
         ioctl(fd, DRM_IOCTL_GEM_CLOSE, &gc);
@@ -319,6 +355,18 @@ bool Transport::init() {
             }
         }
     }
+    // Configure Tier-1 direct SHM limits (default: <= 4 MiB per buffer and <= 50% of SHM window).
+    if (const char* env_max = getenv("MTLCPP_DIRECT_SHM_MAX_MB")) {
+        long mb = strtol(env_max, nullptr, 10);
+        direct_shm_max = mb > 0 ? ((size_t)mb << 20) : 0;
+    }
+    const uint64_t hard_cap = (caps.shm_size * 3) / 4;
+    shm_soft_limit = caps.shm_size / 2;
+    if (const char* env_budget = getenv("MTLCPP_SHM_BUDGET_MB")) {
+        long mb = strtol(env_budget, nullptr, 10);
+        uint64_t req = mb > 0 ? ((uint64_t)mb << 20) : 0;
+        shm_soft_limit = req < hard_cap ? req : hard_cap;
+    }
     batch.reserve(kAsyncFlush + (64u << 10));
     ready_fast.store(true, std::memory_order_release);
     return ready;
@@ -360,7 +408,7 @@ const SelInfo& Transport::sel_info(const char* sel) {
         {"waitUntilScheduled", S_WAIT}, {"alloc", S_ALLOC}, {"init", S_INIT},
         {"commit", S_SEND}, {"setSignaledValue:", S_SEND},
         {"addCompletedHandler:", S_ADD_HANDLER}, {"addScheduledHandler:", S_ADD_HANDLER},
-        {"newLibraryWithFile:error:", S_NEWLIB_FILE},
+        {"newLibraryWithFile:error:", S_NEWLIB_FILE}, {"gpuAddress", S_GPU_ADDR},
     };
     SelInfo info{};
     info.name = name_id(sel);
@@ -899,6 +947,180 @@ int new_blob_buffer(const mtlcpp_call* c, uint64_t length, const void* bytes, mt
     return 0;
 }
 
+bool Transport::ensure_staging() {
+    if (staging.map) return true;
+    size_t want = 16u << 20;
+    if (caps.shm_size > 0 && caps.shm_size / 16 < want) want = (size_t)(caps.shm_size / 16);
+    if (want < kHostPage) want = kHostPage;
+    want = (want + kHostPage - 1) / kHostPage * kHostPage;
+    if (blob_create(want, &staging) == 0) return true;
+    if (want > (1u << 20) && blob_create(1u << 20, &staging) == 0) return true;
+    if (want > (64u << 10) && blob_create(64u << 10, &staging) == 0) return true;
+    return false;
+}
+
+int Transport::stage_write(uint64_t handle, const void* src, uint64_t dst_off, uint64_t len) {
+    if (!len) return 0;
+    if (!ensure_staging()) return -1;
+    if (!buf_write_id) buf_write_id = name_id(MTLCPP_FN_BUF_WRITE);
+    const uint8_t* p = (const uint8_t*)src;
+    for (uint64_t off = 0; off < len;) {
+        const uint64_t chunk = std::min<uint64_t>(len - off, (uint64_t)staging.size);
+        memcpy(staging.map, p + off, (size_t)chunk);
+        const uint64_t host_off = dst_off + off;
+        const size_t   start = batch.size();
+        const uint32_t flags = MTLCPP_MSG_FUNCTION, zero32 = 0, nargs = 3;
+        const uint64_t zero64 = 0;
+        batch.resize(start + 32);
+        uint8_t* hdr = batch.data() + start;
+        memcpy(hdr + 0, &flags, 4);
+        memcpy(hdr + 4, &handle, 8);
+        memcpy(hdr + 12, &zero64, 8);
+        memcpy(hdr + 20, &buf_write_id, 4);
+        memcpy(hdr + 24, &zero32, 4);
+        memcpy(hdr + 28, &nargs, 4);
+        put_arg_bytes(batch, MTLCPP_ARG_VALUE, &staging.res, 4);
+        put_arg_bytes(batch, MTLCPP_ARG_VALUE, &host_off, 8);
+        put_arg_bytes(batch, MTLCPP_ARG_VALUE, &chunk, 8);
+        queued++;
+        if (flush(nullptr, nullptr) != 0) return -1;
+        off += chunk;
+    }
+    return 0;
+}
+
+int Transport::stage_read(uint64_t handle, void* dst, uint64_t src_off, uint64_t len) {
+    if (!len) return 0;
+    if (!ensure_staging()) return -1;
+    if (!buf_read_id) buf_read_id = name_id(MTLCPP_FN_BUF_READ);
+    uint8_t* p = (uint8_t*)dst;
+    for (uint64_t off = 0; off < len;) {
+        const uint64_t chunk = std::min<uint64_t>(len - off, (uint64_t)staging.size);
+        const uint64_t host_off = src_off + off;
+        const size_t   start = batch.size();
+        const uint32_t flags = MTLCPP_MSG_FUNCTION, zero32 = 0, nargs = 3;
+        const uint64_t zero64 = 0;
+        batch.resize(start + 32);
+        uint8_t* hdr = batch.data() + start;
+        memcpy(hdr + 0, &flags, 4);
+        memcpy(hdr + 4, &handle, 8);
+        memcpy(hdr + 12, &zero64, 8);
+        memcpy(hdr + 20, &buf_read_id, 4);
+        memcpy(hdr + 24, &zero32, 4);
+        memcpy(hdr + 28, &nargs, 4);
+        put_arg_bytes(batch, MTLCPP_ARG_VALUE, &staging.res, 4);
+        put_arg_bytes(batch, MTLCPP_ARG_VALUE, &host_off, 8);
+        put_arg_bytes(batch, MTLCPP_ARG_VALUE, &chunk, 8);
+        queued++;
+        if (flush(nullptr, nullptr) != 0) return -1;
+        memcpy(p + off, staging.map, (size_t)chunk);
+        off += chunk;
+    }
+    return 0;
+}
+
+int Transport::flush_host_buffer(const void* obj, bool reclaim_shadow) {
+    auto it = host_buffers.find(obj);
+    if (it == host_buffers.end()) return 0;
+    HostBuffer& hb = it->second;
+    if (hb.shadow && (mtlcpp_proxy_flags(obj) & MTLCPP_PROXY_CPU_DIRTY)) {
+        if (stage_write(mtlcpp_handle(obj), hb.shadow, 0, hb.length) != 0) return -1;
+    }
+    if (reclaim_shadow && hb.shadow) {
+        munmap(hb.shadow, hb.aligned_len);
+        hb.shadow = nullptr;
+    }
+    mtlcpp_proxy_set_flags(obj, MTLCPP_PROXY_HOST_BUF | MTLCPP_PROXY_GPU_USED);
+    return 0;
+}
+
+// Tier-2 host-backed shared MTLBuffer: allocated directly in host Metal memory outside the
+// virtio-gpu PCI BAR. Consumes 0 bytes of PCI BAR and 0 bytes of guest RAM unless contents() is called.
+int new_host_buffer(const mtlcpp_call* c, uint64_t length, uint64_t options, const void* bytes, mtlcpp_val* ret) {
+    Transport& t = T();
+    if (!t.new_buf_len_id) t.new_buf_len_id = t.name_id("newBufferWithLength:options:");
+    const size_t   start = t.batch.size();
+    const uint32_t flags = 0, zero32 = 0, nargs = 2;
+    t.batch.resize(start + 32);
+    uint8_t* hdr = t.batch.data() + start;
+    memcpy(hdr + 0, &flags, 4);
+    memcpy(hdr + 4, &c->receiver, 8);
+    memcpy(hdr + 12, &c->ret_handle, 8);
+    memcpy(hdr + 20, &t.new_buf_len_id, 4);
+    memcpy(hdr + 24, &zero32, 4);
+    memcpy(hdr + 28, &nargs, 4);
+    put_arg_bytes(t.batch, MTLCPP_ARG_VALUE, &length, 8);
+    put_arg_bytes(t.batch, MTLCPP_ARG_VALUE, &options, 8);
+    t.queued++;
+
+    static const char* kBufferClass = mtlcpp_intern("MTL::Buffer");
+    const size_t       aligned = (length ? length + kHostPage - 1 : kHostPage) / kHostPage * kHostPage;
+    id                 buf = mtlcpp_proxy_interned(c->ret_handle, kBufferClass);
+    mtlcpp_proxy_set_length(buf, length);
+    mtlcpp_proxy_set_flags(buf, MTLCPP_PROXY_HOST_BUF | (bytes ? MTLCPP_PROXY_GPU_USED : 0));
+    t.host_buffers[buf] = Transport::HostBuffer{length, aligned, nullptr};
+
+    static const char* kHeap = sel_getName(sel_registerName("heap"));
+    static const char* kAllocated = sel_getName(sel_registerName("allocatedSize"));
+    static const char* kStorageMode = sel_getName(sel_registerName("storageMode"));
+    Transport::ConstAnswer heap{kHeap, true, 0, {}};
+    Transport::ConstAnswer allocated{kAllocated, false, 8, {}};
+    Transport::ConstAnswer smode{kStorageMode, false, 8, {}};
+    const uint64_t         alloc_sz = aligned;
+    const uint64_t         storage = (options >> 4) & 0xF;
+    memcpy(allocated.data, &alloc_sz, 8);
+    memcpy(smode.data, &storage, 8);
+    t.const_answers[buf] = {heap, allocated, smode};
+
+    if (bytes && length > 0) {
+        if (t.stage_write(c->ret_handle, bytes, 0, length) != 0) {
+            release_object(buf);
+            return -1;
+        }
+    }
+    ret->ptr = buf;
+    if (t.batch.size() > kAsyncFlush) return t.flush_async();
+    return 0;
+}
+
+int sync_host_buf_args(Transport& t, const mtlcpp_call* c, uint32_t sf, const SelInfo& si) {
+    if ((sf & S_GPU_ADDR) && c->receiver_obj) {
+        const uint32_t rf = mtlcpp_proxy_flags(c->receiver_obj);
+        if ((rf & MTLCPP_PROXY_HOST_BUF) && (rf & MTLCPP_PROXY_CPU_DIRTY)) {
+            if (t.flush_host_buffer(c->receiver_obj, false) != 0) return -1;
+        }
+    }
+    for (int i = 0; i < c->nargs; i++) {
+        const mtlcpp_val& v = c->args[i];
+        const char        k = v.kind[0];
+        if (k == '@' && v.ptr) {
+            const uint32_t af = mtlcpp_proxy_flags(v.ptr);
+            if (af & MTLCPP_PROXY_HOST_BUF) {
+                if (af & MTLCPP_PROXY_CPU_DIRTY) {
+                    if (t.flush_host_buffer(v.ptr, false) != 0) return -1;
+                } else if (!(af & MTLCPP_PROXY_GPU_USED)) {
+                    mtlcpp_proxy_set_flags(v.ptr, af | MTLCPP_PROXY_GPU_USED);
+                }
+            }
+        } else if ((k == '^' || k == '[') && v.ptr && si.mem_rules[i] && mtlcpp_mem_objects(si.mem_rules[i])) {
+            const uint64_t count = mem_size(c, si.mem_rules[i]) / 8;
+            const void* const* objs = (const void* const*)v.ptr;
+            for (uint64_t j = 0; j < count; j++) {
+                if (!objs[j]) continue;
+                const uint32_t af = mtlcpp_proxy_flags(objs[j]);
+                if (af & MTLCPP_PROXY_HOST_BUF) {
+                    if (af & MTLCPP_PROXY_CPU_DIRTY) {
+                        if (t.flush_host_buffer(objs[j], false) != 0) return -1;
+                    } else if (!(af & MTLCPP_PROXY_GPU_USED)) {
+                        mtlcpp_proxy_set_flags(objs[j], af | MTLCPP_PROXY_GPU_USED);
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 // The caller owns (+1) what these return; anything else comes back autoreleased (+0).
 bool returns_owned(const char* sel) {
     for (const char* family : {"alloc", "new", "copy", "mutableCopy", "init"}) {
@@ -1051,19 +1273,58 @@ static int virtio_backend_locked(Transport& t, std::unique_lock<std::mutex>& g, 
         return 0;
     }
 
-    // Shared buffers.
+    // Shared buffers (Tier-1 direct SHM and Tier-2 host-backed with lazy CPU shadow).
     if (sf & (S_CONTENTS | S_LENGTH | S_DIDMODIFY)) {
         uint64_t len = 0;
         void*    mem = mtlcpp_proxy_memory(c->receiver_obj, &len);
-        if (mem && (sf & S_CONTENTS)) {
-            ret->ptr = mem;
-            return 0;
+        if (mem) {
+            if (sf & S_CONTENTS) ret->ptr = mem;
+            else if (sf & S_LENGTH) memcpy(ret->data, &len, 8);
+            return 0;  // didModifyRange: is a no-op for coherent direct SHM
         }
-        if (mem && (sf & S_LENGTH)) {
-            memcpy(ret->data, &len, 8);
-            return 0;
+        const uint32_t pf = mtlcpp_proxy_flags(c->receiver_obj);
+        if (pf & MTLCPP_PROXY_HOST_BUF) {
+            if (sf & S_LENGTH) {
+                uint64_t hlen = mtlcpp_proxy_length(c->receiver_obj);
+                memcpy(ret->data, &hlen, 8);
+                return 0;
+            }
+            auto it = t.host_buffers.find(c->receiver_obj);
+            if (it != t.host_buffers.end()) {
+                Transport::HostBuffer& hb = it->second;
+                if (sf & S_CONTENTS) {
+                    if (!hb.shadow) {
+                        void* p = mmap(nullptr, hb.aligned_len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                        if (p == MAP_FAILED) return -1;
+                        hb.shadow = p;
+                    }
+                    if ((pf & MTLCPP_PROXY_GPU_USED) && !(pf & MTLCPP_PROXY_CPU_DIRTY)) {
+                        if (t.stage_read(c->receiver, hb.shadow, 0, hb.length) != 0) return -1;
+                    }
+                    mtlcpp_proxy_set_flags(c->receiver_obj, (pf & ~MTLCPP_PROXY_GPU_USED) | MTLCPP_PROXY_CPU_DIRTY);
+                    ret->ptr = hb.shadow;
+                    return 0;
+                }
+                if (sf & S_DIDMODIFY) {
+                    uint64_t loc = 0, rlen = hb.length;
+                    if (c->nargs >= 1 && c->args[0].size >= 16) {
+                        memcpy(&loc, c->args[0].data, 8);
+                        memcpy(&rlen, c->args[0].data + 8, 8);
+                    }
+                    if (loc > hb.length) loc = hb.length;
+                    if (rlen > hb.length - loc) rlen = hb.length - loc;
+                    if (hb.shadow && (pf & MTLCPP_PROXY_CPU_DIRTY)) {
+                        if (rlen > 0 && t.stage_write(c->receiver, (const uint8_t*)hb.shadow + loc, loc, rlen) != 0) return -1;
+                        if (loc == 0 && rlen >= hb.length) {
+                            munmap(hb.shadow, hb.aligned_len);
+                            hb.shadow = nullptr;
+                            mtlcpp_proxy_set_flags(c->receiver_obj, MTLCPP_PROXY_HOST_BUF | MTLCPP_PROXY_GPU_USED);
+                        }
+                    }
+                    return 0;
+                }
+            }
         }
-        if (mem && (sf & S_DIDMODIFY)) return 0;  // the blob is coherent shared memory
     }
     if (sf & S_NEWBUFFER) {
         const bool with_bytes = sf & S_NEWBUFFER_BYTES;
@@ -1071,7 +1332,15 @@ static int virtio_backend_locked(Transport& t, std::unique_lock<std::mutex>& g, 
         memcpy(&length, c->args[with_bytes ? 1 : 0].data, 8);
         memcpy(&options, c->args[with_bytes ? 2 : 1].data, 8);
         const uint64_t storage = (options >> 4) & 0xF;  // MTLResourceStorageModeShift
-        if (storage != 2 /* private */) return new_blob_buffer(c, length, with_bytes ? c->args[0].ptr : nullptr, ret);
+        if (storage != 2 /* private */) {
+            const size_t aligned = (length ? length + kHostPage - 1 : kHostPage) / kHostPage * kHostPage;
+            const bool   prefer_shm = (aligned <= t.direct_shm_max) &&
+                                      (t.shm_bytes_live + aligned <= t.shm_soft_limit);
+            if (prefer_shm && new_blob_buffer(c, length, with_bytes ? c->args[0].ptr : nullptr, ret) == 0) {
+                return 0;
+            }
+            return new_host_buffer(c, length, options, with_bytes ? c->args[0].ptr : nullptr, ret);
+        }
         if (with_bytes) {
             fprintf(stderr, "mtlcpp: newBufferWithBytes into a private buffer is not supported yet\n");
             return -1;
@@ -1115,6 +1384,8 @@ static int virtio_backend_locked(Transport& t, std::unique_lock<std::mutex>& g, 
             mtlcpp_proxy_set_aux(c->receiver_obj, (int64_t)f);
         }
     }
+
+    if (sync_host_buf_args(t, c, sf, si) != 0) return -1;
 
     if (!encode(c, flags, si.name, pi->cls_name_id, &outs, &si)) return -1;
 
@@ -1256,6 +1527,11 @@ extern "C" int mtlcpp_virtio_backend(const mtlcpp_call* c, mtlcpp_val* ret, void
                         else if (sf & S_LENGTH) memcpy(ret->data, &len, 8);
                         return 0;
                     }
+                    if ((sf & S_LENGTH) && (mtlcpp_proxy_flags(c->receiver_obj) & MTLCPP_PROXY_HOST_BUF)) {
+                        uint64_t hlen = mtlcpp_proxy_length(c->receiver_obj);
+                        memcpy(ret->data, &hlen, 8);
+                        return 0;
+                    }
                 }
             }
         }
@@ -1272,7 +1548,15 @@ namespace {
 void release_object(const void* obj) {
     if (mtlcpp_proxy_ref(obj, -1) != 0) return;
     const uint64_t h = mtlcpp_handle(obj);
+    const uint32_t pf = mtlcpp_proxy_flags(obj);
     auto           blob = T().buffer_blobs.find(obj);
+    if (pf & MTLCPP_PROXY_HOST_BUF) {
+        auto hit = T().host_buffers.find(obj);
+        if (hit != T().host_buffers.end()) {
+            if (hit->second.shadow) munmap(hit->second.shadow, hit->second.aligned_len);
+            T().host_buffers.erase(hit);
+        }
+    }
     if (!T().const_answers.empty()) T().const_answers.erase(obj);  // a new proxy may reuse the address
     mtlcpp_proxy_free(obj);
     if (h) {

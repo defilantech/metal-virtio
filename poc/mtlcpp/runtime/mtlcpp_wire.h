@@ -96,6 +96,8 @@ enum {
 #define MTLCPP_FN_BLOB_BUFFER   "__mtlcpp_bufferForBlob"        /* V u32 res -> object (MTLBuffer over the blob) */
 #define MTLCPP_FN_DROP          "__mtlcpp_drop"                /* receiver handle leaves the table */
 #define MTLCPP_FN_CONSTANT      "__mtlcpp_constant"            /* Z name -> object (an exported constant on the allowlist) */
+#define MTLCPP_FN_BUF_WRITE     "__mtlcpp_bufferWrite"         /* recv MTLBuffer; V u32 blobRes, V u64 dstOff, V u64 len -> void */
+#define MTLCPP_FN_BUF_READ      "__mtlcpp_bufferRead"          /* recv MTLBuffer; V u32 blobRes, V u64 srcOff, V u64 len -> void */
 
 /* ---- sizes of pointer arguments ------------------------------------------------------------- */
 

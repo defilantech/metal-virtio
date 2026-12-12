@@ -1,7 +1,7 @@
 # apple/container with `--gpus`
 
 The metal-virtio device running inside apple/container instead of the standalone VZ host in
-`host/`. Eleven patches against apple/container **1.7.1** (`a15b4609`, which pins containerization
+`host/`. Twelve patches against apple/container **1.7.1** (`a15b4609`, which pins containerization
 **0.54.0**). Prototype.
 
 ## What the patches do
@@ -118,6 +118,14 @@ The metal-virtio device running inside apple/container instead of the standalone
   argument-type, object-class/protocol, and index-range checks), 1-entry MRU `(class, method)`
   caching on `MXName`, verified protocol-conforming `Class` caching in `arg_type_ok`, lazy stack
   initialization, and lazy batch buffer copying when a blocking wait parks off-queue.
+
+`0012` adds `MsgExec` host-backed buffer transfer operations for >8/16 GiB `metal-cpp` / MLX workloads:
+
+- Syncs `Sources/MsgExec/MsgExec.m` and `Sources/MsgExec/mtlcpp_wire.h` with `host/` and
+  `poc/mtlcpp/runtime`: adds `__mtlcpp_bufferWrite` and `__mtlcpp_bufferRead` (`MTLCPP_MSG_FUNCTION`)
+  with strict handle, `MTLBuffer`, non-private storage, blob, and overflow-safe bounds checks so
+  Tier-2 host-backed shared `MTLBuffer`s outside the virtio-gpu PCI BAR can stream CPU data through
+  a reusable staging blob.
 
 The guest needs a kernel with `CONFIG_DRM_VIRTIO_GPU`; container's default kernel (Kata's) doesn't
 have it. See [../kernel](../kernel).

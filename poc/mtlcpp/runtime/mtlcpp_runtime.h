@@ -65,8 +65,17 @@ int         mtlcpp_proxy_ref(const void* obj, int delta);  // adjusts and return
 int         mtlcpp_proxy_release_nonfinal(const void* obj);  // decrements if refs > 1; returns 1 if handled
 void        mtlcpp_proxy_free(const void* obj);            // after the last release
 id          mtlcpp_proxy_lookup(uint64_t handle);          // the live proxy for a handle, or NULL
+enum {
+    MTLCPP_PROXY_HOST_BUF  = 1u << 0,  // Tier-2 host-backed MTLBuffer (outside PCI BAR)
+    MTLCPP_PROXY_CPU_DIRTY = 1u << 1,  // guest shadow has CPU writes not yet flushed to host
+    MTLCPP_PROXY_GPU_USED  = 1u << 2,  // host buffer may have been written by GPU since last CPU pull
+};
 void        mtlcpp_proxy_set_memory(const void* obj, void* p, uint64_t len);  // guest-mapped contents
 void*       mtlcpp_proxy_memory(const void* obj, uint64_t* len);
+void        mtlcpp_proxy_set_length(const void* obj, uint64_t len);
+uint64_t    mtlcpp_proxy_length(const void* obj);
+void        mtlcpp_proxy_set_flags(const void* obj, uint32_t flags);
+uint32_t    mtlcpp_proxy_flags(const void* obj);
 uint64_t    mtlcpp_new_handle(void);
 // The proxy for a call's object result, tagged with the class the call returns.
 const char* mtlcpp_result_class(const mtlcpp_call* c);
