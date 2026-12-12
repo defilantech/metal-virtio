@@ -95,7 +95,8 @@ worked or not.
 | Generation, Qwen3-8B Q4_K_M, M6 | 30.63 t/s on a 4K-page guest, 30.72 on a 16K-page guest; 29.81 to 30.27 native |
 | A model bigger than the shared region | Nemotron-Super-49B Q6_K (38 GiB) loads and runs in the same range as native |
 | MLX on its Metal backend (M6) | its check program prints exactly what it prints natively, 100 runs of 100 |
-| A model on MLX | SmolLM2-360M: the same 32 greedy tokens and first-step logits as native; 9.4 ms per token vs 5.85 ms native |
+| A model on MLX | SmolLM2-360M (C++): the same 32 greedy tokens and first-step logits as native; 9.4 ms per token vs 5.85 ms native |
+| Python `mlx` + `mlx-lm` in a Linux container (M6) | `poc/mlx/test_python_mlx.py` (matmul, 4-bit QMM, RMSNorm/RoPE/SDPA, FFT, `mx.compile`, custom `metal_kernel`, `mlx.nn` autograd) is byte-identical to native; `mlx-community/Qwen3-8B-4bit` generates at 33.36 t/s vs 34.14 t/s native (97.7%) |
 | metal-cpp conformance | compute, textures (BC, ETC2/EAC, ASTC), render, argument buffers, events, heaps, completion handlers, threads, Metal 4 queues: output identical to native |
 | apple/container | `container run --gpus all` with five patches on 1.7.1; `test-backend-ops` identical to native |
 | Long context, M5 Max | Qwen4-35B-A3B UD-Q4_K_XL (with MTP drafting and its vision projector) serves at a 524,288-token context from an LLMKube pod on a 30 GiB `container machine` with a 16 GiB region; `llama-bench` in the pod: generation 95 to 97% of native, prefill 88% at depth 0 and 97% at a 32K depth ([docs/poc-results.md](docs/poc-results.md)) |
@@ -174,6 +175,19 @@ scripts/ssh.sh 'bash /mnt/spike/poc/mlx/build-guest.sh /mnt/spike/vm/mlx/src \
   /mnt/spike/vm/mlx/build-mac/_deps /mnt/spike/vm/mlx/build-mac/mlx/backend/metal/jit ~/mlx-build'
 poc/mtlcpp/check.sh 2           # now also MLX and the model, against native
 poc/mlx/repeat.sh 100           # the MLX check 100 times
+```
+
+Python `mlx` and `mlx-lm` in a Linux arm64 container (`apple/container` with `--gpus`):
+
+```sh
+poc/mtlcpp/setup.sh
+poc/mlx/build-mac.sh
+poc/mlx/build-image.sh metal-virtio-mlx:dev
+bin/container run --rm --gpus all --kernel /path/to/vmlinux-arm64-gpu --cpus 8 --memory 12g \
+  metal-virtio-mlx:dev
+bin/container run --rm --gpus all --kernel /path/to/vmlinux-arm64-gpu --cpus 8 --memory 12g \
+  metal-virtio-mlx:dev mlx_lm.generate --model mlx-community/Qwen3-8B-4bit \
+  --prompt "Explain virtio-gpu in one sentence." --max-tokens 128 --temp 0.0
 ```
 
 apple/container with `--gpus` (details in [container/](container/README.md), the guest kernel in
@@ -288,7 +302,7 @@ not done, and how to report a problem privately. In short:
 | `host/` | `mvgpu-host` (Swift): boots a Debian arm64 VM and implements the virtio-gpu device. `MtlvExec` (`mtlv`) and `MsgExec` (`metal-cpp`) run inside `mvgpu-exec`, one sandboxed executor process per guest context. |
 | `poc/mtlv/`, `poc/llama.cpp-mtlv.patch` | The `mtlv` guest library, and a Linux Metal backend for llama.cpp on it (against `poc/LLAMA_CPP_BASE_COMMIT`). |
 | `poc/mtlcpp/` | metal-cpp in the guest: Linux shim headers, the generator (`gen/`, runs on macOS), the runtime (`objc_msgSend` trampoline, AAPCS64 decoder, virtio transport), tests, `check.sh`, `bench.sh`. |
-| `poc/mlx/` | MLX on the metal-cpp runtime: the Linux patch, the guest build script, check and model programs. |
+| `poc/mlx/` | MLX on the metal-cpp runtime: the Linux patch, Mac/guest C++ and Python build scripts, `Dockerfile` + `build-image.sh` for Python `mlx` + `mlx-lm` containers, and check/model programs. |
 | `scripts/`, `poc/memcheck.c`, `poc/execcheck.c` | Set up, run and reach the VM, probe region sizes, interleaved native vs VM `llama-bench`, the host-swap harness and its memory checkers. |
 | `.github/workflows/` | PR checks (`ci.yml`, `dco.yml`), automated releases (`release-please.yml`), and arm64 release artifacts (`release.yml`: llama.cpp image + guest kernels with build provenance). |
 | `container/` | Eleven patches for apple/container 1.7.1: the device as a `VZInstanceExtension` and `--gpus`; the sandboxed executor; the security hardening; the `gpu-shm` region size; per-context sandboxed executors for `mtlv`; shared-memory region validation; per-container `--gpu-memory` budget; per-context memory/aperture/blob quotas; host-enforced Kubernetes pod quota grants; per-context active command-buffer shaping; `MsgExec` hot-path dispatch. |
@@ -329,8 +343,9 @@ Apple's Metal API, and the calls cross through the stock Linux `virtio_gpu` driv
 kernel patches. Programs written against metal-cpp build unchanged against this repo's shim headers
 and runtime (APIs the host doesn't forward fail at run time). llama.cpp's Metal ops and kernels run as
 they are; its two Objective-C files get Linux counterparts, plus build changes and a five-line edit to
-`ggml-metal.cpp` (`poc/llama.cpp-mtlv.patch`). MLX needs a 39-line patch, for Linux build
-plumbing and macOS-only API calls (`poc/mlx/mlx-linux.patch`).
+`ggml-metal.cpp` (`poc/llama.cpp-mtlv.patch`). MLX needs a small patch (~85 lines) for Linux build
+plumbing, macOS-only API calls, and avoiding redundant same-stream `MTLSharedEvent` polling
+(`poc/mlx/mlx-linux.patch`).
 
 Others reach the Mac's GPU from Linux in other ways: they translate Vulkan, forward Metal, CUDA, ggml
 or MLX work to a host process, or call an inference service that runs on the host.

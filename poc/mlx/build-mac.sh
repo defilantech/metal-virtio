@@ -63,7 +63,7 @@ fetch_source() {
 
 build_mac() {
     command -v cmake > /dev/null || { echo "no cmake" >&2; return 1; }
-    xcrun -sdk macosx -f metal > /dev/null 2>&1 ||
+    xcrun -sdk macosx metal --version > /dev/null 2>&1 ||
         { echo "no Metal compiler: xcodebuild -downloadComponent MetalToolchain" >&2; return 1; }
     # The guest builds with MLX_METAL_JIT, so the metallib and the JIT sources must come from a JIT build.
     cmake -S "$M/src" -B "$M/build-mac" -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=$MIN \
