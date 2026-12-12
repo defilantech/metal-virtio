@@ -8,13 +8,16 @@ Modules are off in that config, so every option is built in.
 |---|---|---|
 | `gpu.fragment` | `container run --gpus` | `DRM_VIRTIO_GPU` (`DRM` is already `y` in the cz config) |
 | `k8s-node.fragment` | a container machine running a Kubernetes node | legacy iptables tables, the ipset types Calico uses |
+| `16k.fragment` | 16 KiB guest pages (recommended under host memory pressure) | disables `ARM64_4K_PAGES`, enables `ARM64_16K_PAGES` |
 
 Build on any arm64 Linux with a native toolchain (here: the spike VM, Debian 13, gcc 14.2):
 
 ```sh
 curl -fsSLO https://raw.githubusercontent.com/apple/containerization/0.54.0/kernel/config-arm64
 ./build-gpu-kernel.sh config-arm64 out gpu gpu.fragment
+./build-gpu-kernel.sh config-arm64 out gpu-16k gpu.fragment 16k.fragment
 ./build-gpu-kernel.sh config-arm64 out gpu-k8s gpu.fragment k8s-node.fragment
+./build-gpu-kernel.sh config-arm64 out gpu-k8s-16k gpu.fragment k8s-node.fragment 16k.fragment
 ```
 
 Output: `out/vmlinux-arm64-<name>` (pass it with `--kernel`) and the resolved `out/config-arm64-<name>`.
