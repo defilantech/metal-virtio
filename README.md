@@ -58,8 +58,16 @@ If curl's connection is reset rather than refused, macOS may be asking for, or h
 Network access for the container tools: check System Settings, Privacy & Security, Local Network.
 To go back to the stock tools: `bin/container system stop`, then start your usual `container`.
 Kubernetes (a `container machine` joining a cluster as a GPU worker) is in [k8s/join/](k8s/join/README.md);
-it boots `vmlinux-arm64-gpu-k8s`, also in the release, which adds the netfilter and ipset options
-Calico needs.
+it boots `vmlinux-arm64-gpu-k8s` (or `vmlinux-arm64-gpu-k8s-16k`), also in the release, which adds the
+netfilter and ipset options Calico needs.
+
+**Choosing 4K vs 16K guest kernels:** releases after `v0.1.0` ship both 4 KiB (`vmlinux-arm64-gpu`,
+`vmlinux-arm64-gpu-k8s`) and 16 KiB (`vmlinux-arm64-gpu-16k`, `vmlinux-arm64-gpu-k8s-16k`) builds.
+Pick the `-16k` kernel on Macs that may push into host swap (for example 16 to 32 GB machines, or when
+running close to memory capacity): every guest crash seen under heavy host swap was on a 4K guest
+([docs/window-and-page-size.md](docs/window-and-page-size.md)). Pick the 4K kernel only if your
+container image ships a binary or allocator compiled specifically for 4 KiB pages (such as older
+`jemalloc` builds).
 
 ### Tested on
 
@@ -202,8 +210,8 @@ bin/container run --rm --gpus all --kernel /path/to/vmlinux-arm64-gpu \
   a second large VM beside a node VM holding Qwen4-35B-A3B, on a Mac deep in swap, prefill ran at 51
   to 57% of native in 3 of 5 runs. The device keeps the guest's weights in POSIX shared memory that
   nothing wires, which is the leading suspect, not a proven cause (docs/poc-results.md, "Memory
-  pressure"). `kernel/` builds 4K kernels; I
-  have booted a 16K build (`CONFIG_ARM64_16K_PAGES=y`), but the repo doesn't ship that fragment yet.
+  pressure"). `kernel/` ships `16k.fragment` to build 16K kernels (`vmlinux-arm64-gpu-16k`,
+  `vmlinux-arm64-gpu-k8s-16k`), and releases include both 4K and 16K builds.
 - **Not 1:1 yet on the metal-cpp path:** presentation, MetalFX, APIs that reach host files, processes
   or Mach ports (refused by design), `newBufferWithBytesNoCopy` over guest memory, and Metal 4 render
   and machine-learning encoders (untested). Small shared buffers report a 16 KiB `allocatedSize`.

@@ -1,0 +1,4 @@
+# 16 KiB guest page size (matches Apple silicon's host page size).
+# Disabling ARM64_4K_PAGES explicitly lets olddefconfig switch the page-size choice cleanly.
+!ARM64_4K_PAGES
+ARM64_16K_PAGES

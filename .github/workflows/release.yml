@@ -90,7 +90,7 @@ jobs:
 
   kernels:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 240   # two kernel builds; not measured yet
+    timeout-minutes: 240   # four kernel builds (4K and 16K pairs)
     permissions:
       contents: write
       id-token: write
@@ -116,13 +116,20 @@ jobs:
           [ -n "$kver" ] || { echo "no KSOURCE version in containerization ${CZ_TAG}'s kernel/Makefile" >&2; exit 1; }
           echo "KVER=${kver}" >> "$GITHUB_ENV"
 
-      - name: Build both kernels
+      - name: Build 4K and 16K kernels
         run: |
           KBUILD_BUILD_TIMESTAMP=$(git log -1 --format=%cd)
           export KBUILD_BUILD_TIMESTAMP
           kernel/build-gpu-kernel.sh config-arm64 out gpu kernel/gpu.fragment
           kernel/build-gpu-kernel.sh config-arm64 out gpu-k8s kernel/gpu.fragment kernel/k8s-node.fragment
-          cd out && sha256sum vmlinux-arm64-gpu vmlinux-arm64-gpu-k8s config-arm64-gpu config-arm64-gpu-k8s > SHA256SUMS && cat SHA256SUMS
+          kernel/build-gpu-kernel.sh config-arm64 out gpu-16k kernel/gpu.fragment kernel/16k.fragment
+          kernel/build-gpu-kernel.sh config-arm64 out gpu-k8s-16k kernel/gpu.fragment kernel/k8s-node.fragment kernel/16k.fragment
+          cd out && sha256sum \
+            vmlinux-arm64-gpu vmlinux-arm64-gpu-16k \
+            vmlinux-arm64-gpu-k8s vmlinux-arm64-gpu-k8s-16k \
+            config-arm64-gpu config-arm64-gpu-16k \
+            config-arm64-gpu-k8s config-arm64-gpu-k8s-16k \
+            > SHA256SUMS && cat SHA256SUMS
 
       - name: Attach to the release
         env:
@@ -130,7 +137,11 @@ jobs:
           TAG: ${{ inputs.tag }}
         run: |
           gh release upload --repo "$GITHUB_REPOSITORY" --clobber -- "$TAG" \
-            out/vmlinux-arm64-gpu out/vmlinux-arm64-gpu-k8s out/config-arm64-gpu out/config-arm64-gpu-k8s out/SHA256SUMS
+            out/vmlinux-arm64-gpu out/vmlinux-arm64-gpu-16k \
+            out/vmlinux-arm64-gpu-k8s out/vmlinux-arm64-gpu-k8s-16k \
+            out/config-arm64-gpu out/config-arm64-gpu-16k \
+            out/config-arm64-gpu-k8s out/config-arm64-gpu-k8s-16k \
+            out/SHA256SUMS
 
       # After the upload: attestations need a public repo (or GitHub Enterprise Cloud).
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -138,4 +149,6 @@ jobs:
         with:
           subject-path: |
             out/vmlinux-arm64-gpu
+            out/vmlinux-arm64-gpu-16k
             out/vmlinux-arm64-gpu-k8s
+            out/vmlinux-arm64-gpu-k8s-16k
