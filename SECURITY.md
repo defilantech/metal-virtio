@@ -28,11 +28,14 @@ network and memory), the device's process, and other guest contexts' GPU memory.
   process, and Swift traps on overflow.
 - A guest names blobs by number and may use only those its own context created, checked by id and
   by the context's generation, so ids Linux reuses after a guest reboot don't match.
-- Limits per VM: 64 contexts, 32 executor processes, 16,384 blobs, blob bytes up to the device's
-  recommended working set, 64 MiB per request, 32 outstanding command buffers per context, and a
-  command queue per context. Crossing one fails that request. A blob counts until its memory is
-  actually freed in both the device and the executor that mapped it (a command buffer still running
-  keeps it), and destroying a context ends its executor and releases any waiting work.
+- Limits per VM: 64 contexts, 32 executor processes, 16,384 blobs, GPU memory budget defaulting to
+  the device's recommended working set (configurable per container/machine via `--gpu-memory` /
+  `gpu-memory=...`), 64 MiB per request, 32 outstanding command buffers per context, and a command
+  queue per context. Crossing one fails that request. Blobs count until their memory is actually
+  freed in both the device and the executor that mapped them (a command buffer still running keeps
+  them), private `metal-cpp` allocations (buffers, textures, heaps, acceleration structures,
+  tensors) reserve against the same budget until deallocated, and destroying a context ends its
+  executor and releases its leases and any waiting work.
 - Ends a context's executor on destroy, on a guest reboot and when an id is reused (the socket
   closes, then SIGKILL after a short grace), and every executor at once when the device stops or its
   process exits (`exit`, SIGINT, SIGTERM, SIGHUP). If the device process is killed with SIGKILL,
@@ -103,8 +106,8 @@ network and memory), the device's process, and other guest contexts' GPU memory.
 - Guest shaders still reach the host's Metal shader compiler and GPU driver, as web content does
   through WebGPU.
 - The executor enters its sandbox with `sandbox_init`, which macOS has deprecated.
-- No GPU memory budget per container beyond the blob limits: on the metal-cpp path, what an executor
-  allocates itself (private buffers, textures, heaps) is not counted.
+- Per-context/per-pod GPU memory and aperture quotas inside a shared Kubernetes node VM are not yet
+  enforced (today the GPU memory budget is per VM).
 - Executors run without Metal's on-disk shader cache (it is shared by every app of the user), so
   they recompile shaders.
 - Argument-table indexes are checked against Metal's per-function maximums (31 buffers, 128 textures,

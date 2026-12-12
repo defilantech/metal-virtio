@@ -362,14 +362,14 @@ Threat: a malicious or compromised guest.
 - **The guest kernel is trusted.** It assigns context ids; a process with root in the VM (for
   example a privileged pod on a node VM) can act as any context of that VM.
 - **Resource exhaustion.** Limits per VM: contexts (64), executor processes (32), blobs (16,384),
-  blob bytes (the device's recommended working set), 64 MiB per request, 32 outstanding command
-  buffers per context, and a command queue per context, so one context's waiting work never holds up
-  another's. A blob counts until its memory is freed (a running command buffer keeps it after the
-  guest's unref), and writes to an executor run on its own queue, capped at 128 MiB waiting. Not
-  yet: a per-container GPU memory budget beyond the blob limits (a metal-cpp executor's own
-  allocations are not counted). GPU hangs surface as
-  command-buffer errors (Metal's own watchdog); the container sees an error, other containers
-  continue.
+  GPU memory budget (defaulting to the device's recommended working set, configurable per VM via
+  `--gpu-memory` / `gpu-memory=...`, counting both virtio-gpu blobs and private `metal-cpp`
+  executor allocations), 64 MiB per request, 32 outstanding command buffers per context, and a
+  command queue per context, so one context's waiting work never holds up another's. Allocations
+  count until their memory is freed (a running command buffer keeps them after the guest's unref or
+  drop), and writes to an executor run on its own queue, capped at 128 MiB waiting. GPU hangs
+  surface as command-buffer errors (Metal's own watchdog); the container sees an error, other
+  containers continue.
 
 ## 9. Milestones
 

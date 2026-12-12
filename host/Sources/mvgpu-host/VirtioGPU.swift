@@ -114,7 +114,7 @@ final class MetalVirtioGPU: NSObject, VZCustomVirtioDeviceConfigurationDelegate,
         self.device = device
         device.delegate = self
         let regions = device.sharedMemoryRegions.map { "id=\($0.regionID) size=\($0.size >> 20)MiB" }
-        log("gpu: device created, shm regions: \(regions), metal: \(exec.device.name)")
+        log("gpu: device created, shm regions: \(regions), memory budget: \(Limits.formatBytes(exec.limits.maxBlobBytes)), metal: \(exec.device.name)")
     }
 
     // MARK: VZCustomVirtioDeviceDelegate
@@ -221,7 +221,7 @@ final class MetalVirtioGPU: NSObject, VZCustomVirtioDeviceConfigurationDelegate,
                 let capset = contextInit & 0xff
                 do {
                     try exec.createContext(id: hdr.ctxID, capset: capset, name: name)
-                    log("gpu: ctx \(hdr.ctxID) created capset=\(capset) name=\(name)")
+                    log("gpu: ctx \(hdr.ctxID) created capset=\(capset) name=\(name) mem-budget=\(Limits.formatBytes(exec.limits.maxBlobBytes))")
                     respond(el, hdr, VGPU.respOkNodata)
                 } catch {
                     log("gpu: ctx create failed: \(error)")

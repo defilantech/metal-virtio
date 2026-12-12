@@ -29,9 +29,10 @@ final class ExecutorProcess {
     private var mtlvCBs: [UInt64: (seq: UInt32, slot: UInt32, done: (UInt32, UInt32, Int32, String?, UInt32) -> Void)] = [:]
     private var eventWaits: [UInt64: (UInt32, Data) -> Void] = [:]
     private(set) var blobsGiven = Set<UInt32>()
-    /// Blob budget leases held by this executor until it reports EXEC_MSG_BLOB_FREED or is reaped.
+    /// Blob and private-allocation budget leases held by this executor until freed or reaped.
     private let leaseLock = NSLock()
     private var leasedBlobs: [UInt64: BlobLease] = [:]
+    private var leasedMemory: [UInt64: BlobLease] = [:]
     private(set) var mtlvConfigured = false
     private(set) var stopped: String?
     /// The executor's sandbox self-check, as its HELLO reported it.
@@ -157,8 +158,38 @@ final class ExecutorProcess {
         if first {
             leaseLock.lock()
             leasedBlobs.removeAll()
+            leasedMemory.removeAll()
             leaseLock.unlock()
             try? FileManager.default.removeItem(atPath: privateDir)
+        }
+    }
+
+    /// Configures the device's GPU memory budget in this executor (reported by MEMORY_INFO and
+    /// recommendedMaxWorkingSetSize).
+    func configureMemoryBudget(_ maxGpuBytes: UInt64) {
+        var w = Writer()
+        w.u64(maxGpuBytes)
+        _ = send(UInt32(EXEC_MSG_MEM_CONFIG), 0, w.data)
+    }
+
+    /// Answers a private GPU memory reservation request from this executor.
+    func answerMemory(request: UInt64, lease: BlobLease?) {
+        var leaseID: UInt64 = 0
+        if let lease {
+            leaseID = nextLeaseID
+            nextLeaseID += 1
+            leaseLock.lock()
+            leasedMemory[leaseID] = lease
+            leaseLock.unlock()
+        }
+        var w = Writer()
+        w.u32(lease != nil ? 1 : 0)
+        w.u32(0)
+        w.u64(leaseID)
+        if !send(UInt32(EXEC_MSG_MEM_RESULT), request, w.data), leaseID != 0 {
+            leaseLock.lock()
+            leasedMemory.removeValue(forKey: leaseID)
+            leaseLock.unlock()
         }
     }
 
@@ -380,6 +411,13 @@ final class ExecutorProcess {
             case Int(EXEC_MSG_BLOB_FREED):
                 leaseLock.lock()
                 leasedBlobs.removeValue(forKey: id)
+                leaseLock.unlock()
+            case Int(EXEC_MSG_MEM_RESERVE):
+                let size: UInt64 = data.count >= 8 ? UInt64(littleEndian: data.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self) }) : 0
+                deviceQueue.async { self.owner?.grantMemory(to: self, request: id, size: size) }
+            case Int(EXEC_MSG_MEM_RELEASE):
+                leaseLock.lock()
+                leasedMemory.removeValue(forKey: id)
                 leaseLock.unlock()
             case Int(EXEC_MSG_HELLO):
                 let text = String(decoding: data, as: UTF8.self)

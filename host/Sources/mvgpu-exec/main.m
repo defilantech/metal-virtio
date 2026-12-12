@@ -165,6 +165,67 @@ static void blob_gone(const uint8_t* p, size_t n) {
     pthread_mutex_unlock(&gBlobLock);
 }
 
+// ---- private GPU memory budget: reserved with and released back to mvgpu-host -------------------------
+
+typedef struct MemWait {
+    uint64_t        req;
+    int             done;
+    int             ok;
+    uint64_t        lease;
+    struct MemWait* next;
+} MemWait;
+
+static pthread_mutex_t gMemLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  gMemCond = PTHREAD_COND_INITIALIZER;
+static uint64_t        gNextMemReq;
+static MemWait*        gMemWaiters;
+static uint64_t        gMaxGpuBytes;
+
+static int mem_reserve(void* user, uint64_t size, uint64_t* out_lease) {
+    (void)user;
+    if (out_lease) *out_lease = 0;
+    MemWait w = {0};
+    pthread_mutex_lock(&gMemLock);
+    w.req = ++gNextMemReq;
+    w.next = gMemWaiters;
+    gMemWaiters = &w;
+    pthread_mutex_unlock(&gMemLock);
+    send_msg(EXEC_MSG_MEM_RESERVE, w.req, &size, 8, -1);
+    pthread_mutex_lock(&gMemLock);
+    while (!w.done) pthread_cond_wait(&gMemCond, &gMemLock);
+    MemWait** pp = &gMemWaiters;
+    while (*pp && *pp != &w) pp = &(*pp)->next;
+    if (*pp == &w) *pp = w.next;
+    pthread_mutex_unlock(&gMemLock);
+    if (w.ok && out_lease) *out_lease = w.lease;
+    return w.ok;
+}
+
+static void mem_answer(uint64_t req, const uint8_t* p, size_t n) {
+    uint32_t ok = 0;
+    uint64_t lease = 0;
+    if (n >= 16) {
+        memcpy(&ok, p, 4);
+        memcpy(&lease, p + 8, 8);
+    }
+    pthread_mutex_lock(&gMemLock);
+    for (MemWait* w = gMemWaiters; w; w = w->next) {
+        if (w->req == req) {
+            w->ok = ok != 0;
+            w->lease = lease;
+            w->done = 1;
+            break;
+        }
+    }
+    pthread_cond_broadcast(&gMemCond);
+    pthread_mutex_unlock(&gMemLock);
+}
+
+static void mem_release(void* user, uint64_t lease) {
+    (void)user;
+    if (lease) send_msg(EXEC_MSG_MEM_RELEASE, lease, NULL, 0, -1);
+}
+
 // ---- batches and events -------------------------------------------------------------------------------
 
 static void*            gCtx;
@@ -172,7 +233,10 @@ static void*            gMtlvCtx;
 static dispatch_queue_t gQueue;
 
 static void* ensure_mtlv(void) {
-    if (!gMtlvCtx) gMtlvCtx = mtlvexec_new(blob_lookup, NULL, gQueue, 4096, 32);
+    if (!gMtlvCtx) {
+        gMtlvCtx = mtlvexec_new(blob_lookup, NULL, gQueue, 4096, 32);
+        if (gMaxGpuBytes) mtlvexec_set_memory_budget(gMtlvCtx, gMaxGpuBytes);
+    }
     return gMtlvCtx;
 }
 
@@ -311,6 +375,7 @@ int main(int argc, char** argv) {
         gQueue = dispatch_queue_create("mvgpu-exec",
                                        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         gCtx = msgexec_new(blob_lookup, NULL, gQueue);
+        msgexec_set_memory_budget(gCtx, gMaxGpuBytes, mem_reserve, mem_release, NULL);
     }
     for (;;) {
         uint32_t type;
@@ -368,6 +433,19 @@ int main(int argc, char** argv) {
                 free(p);
             });
             continue;
+        case EXEC_MSG_MEM_CONFIG: {
+            uint64_t max_bytes = 0;
+            if (n >= 8) memcpy(&max_bytes, p, 8);
+            dispatch_async(gQueue, ^{
+                gMaxGpuBytes = max_bytes;
+                msgexec_set_memory_budget(gCtx, gMaxGpuBytes, mem_reserve, mem_release, NULL);
+                if (gMtlvCtx) mtlvexec_set_memory_budget(gMtlvCtx, gMaxGpuBytes);
+            });
+            break;
+        }
+        case EXEC_MSG_MEM_RESULT:
+            mem_answer(id, p, n);
+            break;
         default:
             break;
         }

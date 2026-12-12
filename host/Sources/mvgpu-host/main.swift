@@ -19,6 +19,7 @@ struct RunOptions {
     var maxContexts: Int?
     var maxExecutors: Int?
     var maxBlobGiB: UInt64?
+    var gpuMemory: String?
 }
 
 func parseRun(_ args: ArraySlice<String>) -> RunOptions {
@@ -44,6 +45,7 @@ func parseRun(_ args: ArraySlice<String>) -> RunOptions {
         case "--max-contexts": o.maxContexts = Int(v())!
         case "--max-executors": o.maxExecutors = Int(v())!
         case "--max-blob-gib": o.maxBlobGiB = UInt64(v())!
+        case "--gpu-memory": o.gpuMemory = v()
         case "--no-gpu": o.noGPU = true
         default: fatalError("unknown option \(a)")
         }
@@ -140,7 +142,15 @@ func runVM(_ o: RunOptions) throws {
     var limits = Limits.defaults(for: metal)
     if let n = o.maxContexts { limits.maxContexts = n }
     if let n = o.maxExecutors { limits.maxExecutors = n }
-    if let g = o.maxBlobGiB { limits.maxBlobBytes = g << 30 }
+    if let g = o.maxBlobGiB {
+        guard g > 0 else { throw ProtocolError("--max-blob-gib must be positive") }
+        let (bytes, overflow) = g.multipliedReportingOverflow(by: 1 << 30)
+        guard !overflow else { throw ProtocolError("--max-blob-gib \(g) overflows 64-bit byte count") }
+        limits.maxBlobBytes = bytes
+    }
+    if let raw = o.gpuMemory {
+        limits.maxBlobBytes = try Limits.parseByteSize(raw)
+    }
     try raiseFileLimit(for: limits)
     if !o.noGPU && !MetalExecutor.executorsInProcess {
         let exe = MetalExecutor.resolvedExecutorPath
@@ -151,7 +161,7 @@ func runVM(_ o: RunOptions) throws {
     }
     let gpu = try MetalVirtioGPU(shmSize: o.shmGB << 30, limits: limits)
     let config = try makeVMConfiguration(o, gpu: gpu)
-    log("vm: configuration valid (cpus=\(o.cpus) mem=\(o.memGB)GiB shm=\(o.shmGB)GiB)")
+    log("vm: configuration valid (cpus=\(o.cpus) mem=\(o.memGB)GiB shm=\(o.shmGB)GiB gpu-mem=\(Limits.formatBytes(limits.maxBlobBytes)))")
     if o.validateOnly { exit(0) }
 
     let vmQueue = DispatchQueue(label: "mvgpu.vm")
