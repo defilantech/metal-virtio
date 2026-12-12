@@ -154,21 +154,22 @@ size_t int_width(char k) {
     }
 }
 
-void decode_arg(ArgCursor& c, const char* kind, mtlcpp_val* out) {
+void decode_arg(ArgCursor& c, const char* kind, const mtlcpp_struct* s, uint8_t hfa_fields, uint8_t width, mtlcpp_val* out) {
     out->kind = kind;
     const char k = kind[0];
     if (k == 'f' || k == 'd') {
-        out->size = k == 'f' ? 4 : 8;
-        c.fpr(out->data, out->size);
+        out->size = width;
+        out->ptr = nullptr;
+        c.fpr(out->data, width);
         return;
     }
-    if (const mtlcpp_struct* s = struct_of(kind)) {
+    if (s) {
         out->size = s->size;
-        size_t m = strlen(s->fields);
-        if (s->hfa != '0' && m <= 4) {  // homogeneous float aggregate: one v register per member
+        out->ptr = nullptr;
+        if (s->hfa != '0' && hfa_fields <= 4) {  // homogeneous float aggregate: one v register per member
             size_t w = s->hfa == 'f' ? 4 : 8;
-            if (c.nsrn + (int)m <= 8) {
-                for (size_t i = 0; i < m; i++) memcpy(out->data + i * w, c.r->v[c.nsrn++], w);
+            if (c.nsrn + (int)hfa_fields <= 8) {
+                for (size_t i = 0; i < hfa_fields; i++) memcpy(out->data + i * w, c.r->v[c.nsrn++], w);
             } else {
                 c.nsrn = 8;
                 memcpy(out->data, c.stack, s->size);
@@ -198,7 +199,11 @@ void decode_arg(ArgCursor& c, const char* kind, mtlcpp_val* out) {
     case '@': {
         out->size = 8;
         out->ptr = (const void*)v;
-        uint64_t h = v ? mtlcpp_handle_resolved((const void*)v) : 0;
+        uint64_t h = 0;
+        if (v) {
+            const auto* p = (const Proxy*)v;
+            if (p->magic == kMagicObject) h = p->handle ? p->handle : (p->constant ? mtlcpp_handle_resolved(p) : 0);
+        }
         memcpy(out->data, &h, 8);
         return;
     }
@@ -212,29 +217,47 @@ void decode_arg(ArgCursor& c, const char* kind, mtlcpp_val* out) {
         memcpy(out->data, &v, 8);
         return;
     default:
-        out->size = (uint16_t)int_width(k);
-        memcpy(out->data, &v, out->size);
+        out->size = width;
+        out->ptr = nullptr;
+        memcpy(out->data, &v, width);
         return;
     }
 }
 
 // ---- result encoding ------------------------------------------------------------------------------
 
-void encode_result(mtlcpp_regs* r, const mtlcpp_sig* sig, const mtlcpp_call& call, const mtlcpp_val& ret, const char* ret_cls) {
-    const char* kind = sig->ret;
-    const char  k = kind[0];
-    memset(r->v[0], 0, sizeof(r->v[0]) * 4);
-    r->x[0] = r->x[1] = 0;
+struct Resolved;
+
+void encode_result(mtlcpp_regs* r, const mtlcpp_sig* sig, const mtlcpp_struct* s, uint8_t hfa_fields, uint8_t width,
+                   const char* ret_cls, const mtlcpp_call& call, const mtlcpp_val& ret) {
+    const char k = sig->ret[0];
     if (k == 'v') return;
-    if (k == 'f' || k == 'd') {
-        memcpy(r->v[0], ret.data, k == 'f' ? 4 : 8);
+    if (k == '@') {
+        r->x[1] = 0;
+        if (ret.ptr) {
+            r->x[0] = (uint64_t)ret.ptr;
+            return;
+        }
+        uint64_t present = 0;
+        memcpy(&present, ret.data, 8);
+        r->x[0] = present ? (uint64_t)mtlcpp_proxy_interned(call.ret_handle, ret_cls) : 0;
         return;
     }
-    if (const mtlcpp_struct* s = struct_of(kind)) {
-        size_t m = strlen(s->fields);
-        if (s->hfa != '0' && m <= 4) {
+    if (k == '*' || k == '^' || k == ':') {
+        r->x[0] = (uint64_t)ret.ptr;
+        r->x[1] = 0;
+        return;
+    }
+    if (k == 'f' || k == 'd') {
+        memset(r->v[0], 0, sizeof(r->v[0]) * 4);
+        memcpy(r->v[0], ret.data, width);
+        return;
+    }
+    if (s) {
+        if (s->hfa != '0' && hfa_fields <= 4) {
+            memset(r->v[0], 0, sizeof(r->v[0]) * 4);
             size_t w = s->hfa == 'f' ? 4 : 8;
-            for (size_t i = 0; i < m; i++) memcpy(r->v[i], ret.data + i * w, w);
+            for (size_t i = 0; i < hfa_fields; i++) memcpy(r->v[i], ret.data + i * w, w);
         } else if (s->size > 16 || r->stret) {
             memcpy((void*)(r->stret ? r->x[0] : r->x[8]), ret.data, s->size);
         } else {
@@ -245,23 +268,10 @@ void encode_result(mtlcpp_regs* r, const mtlcpp_sig* sig, const mtlcpp_call& cal
         }
         return;
     }
-    if (k == '@') {
-        if (ret.ptr) {
-            r->x[0] = (uint64_t)ret.ptr;
-            return;
-        }
-        uint64_t present = 0;
-        memcpy(&present, ret.data, 8);
-        r->x[0] = present ? (uint64_t)mtlcpp_proxy(call.ret_handle, ret_cls) : 0;
-        return;
-    }
-    if (k == '*' || k == '^' || k == ':') {
-        r->x[0] = (uint64_t)ret.ptr;
-        return;
-    }
     uint64_t v = 0;
-    memcpy(&v, ret.data, int_width(k));
+    memcpy(&v, ret.data, width);
     r->x[0] = v;
+    r->x[1] = 0;
 }
 
 // Split the table's space-separated argument kinds.
@@ -297,13 +307,27 @@ struct LookupHash {
     }
 };
 
-// Everything a call needs about its (class, selector): the signature, its argument kinds, and a
-// slot the backend fills with its own per-pair data.
+// Everything a call needs about its (class, selector): the signature, its pre-resolved argument
+// and return layouts, and a slot the backend fills with its own per-pair data.
 struct Resolved {
-    const mtlcpp_sig* sig;
-    Kinds             kinds;
-    void*             backend;
+    const mtlcpp_sig*    sig;
+    Kinds                kinds;
+    const mtlcpp_struct* arg_struct[MTLCPP_MAX_ARGS];
+    uint8_t              arg_hfa_fields[MTLCPP_MAX_ARGS];
+    uint8_t              arg_width[MTLCPP_MAX_ARGS];
+    const mtlcpp_struct* ret_struct;
+    uint8_t              ret_hfa_fields;
+    uint8_t              ret_width;
+    const char*          ret_cls;  // pre-interned C++ class for '@' results
+    bool                 needs_ret_handle;
+    void*                backend;
 };
+
+static uint8_t kind_width(char k) {
+    if (k == 'f') return 4;
+    if (k == 'd') return 8;
+    return (uint8_t)int_width(k);
+}
 
 const Resolved* resolve(const char* cls, const char* sel, int is_class) {
     // A direct-mapped cache in front of the map: one probe on the hot path.
@@ -324,12 +348,37 @@ const Resolved* resolve(const char* cls, const char* sel, int is_class) {
     if (it != all.end()) {
         r = it->second;
     } else {
-        auto* n = new Resolved{mtlcpp_lookup(cls, sel, is_class), {}, nullptr};  // lives for the process
+        auto* n = new Resolved{};  // lives for the process
+        n->sig = mtlcpp_lookup(cls, sel, is_class);
         if (n->sig) {
             const Index& ix = index();
             auto         kt = ix.kinds.find(n->sig);
             if (kt != ix.kinds.end()) n->kinds = kt->second;
             else n->kinds.n = arg_kinds(n->sig->args, n->kinds.k);
+            for (int i = 0; i < n->kinds.n; i++) {
+                const char* ak = n->kinds.k[i];
+                n->arg_width[i] = kind_width(ak[0]);
+                if (const mtlcpp_struct* s = struct_of(ak)) {
+                    n->arg_struct[i] = s;
+                    n->arg_hfa_fields[i] = (uint8_t)strlen(s->fields);
+                }
+            }
+            const char* rk = n->sig->ret;
+            n->ret_width = kind_width(rk[0]);
+            if (const mtlcpp_struct* rs = struct_of(rk)) {
+                n->ret_struct = rs;
+                n->ret_hfa_fields = (uint8_t)strlen(rs->fields);
+            }
+            if (rk[0] == '@') {
+                n->needs_ret_handle = strcmp(sel, "retain") != 0 && strcmp(sel, "autorelease") != 0;
+                if (n->sig->ret_cls[0]) {
+                    n->ret_cls = intern(n->sig->ret_cls);
+                } else {
+                    bool same = !strcmp(sel, "alloc") || !strncmp(sel, "init", 4) || !strcmp(sel, "copy") ||
+                                !strcmp(sel, "retain") || !strcmp(sel, "autorelease");
+                    n->ret_cls = (same && cls) ? cls : intern("NS::Object");
+                }
+            }
         }
         all.emplace(key, n);
         r = n;
@@ -389,11 +438,17 @@ void mtlcpp_set_backend(mtlcpp_backend_fn fn, void* ctx) {
     g_backend_ctx = ctx;
 }
 
-id mtlcpp_proxy(uint64_t handle, const char* cxx_class) {
+const char* mtlcpp_intern(const char* s) { return intern(s ? s : ""); }
+
+id mtlcpp_proxy_interned(uint64_t handle, const char* interned_cxx_class) {
     std::lock_guard<std::mutex> g(g_lock);
-    auto* p = new Proxy{nullptr, kMagicObject, handle, intern(cxx_class), {1}, nullptr, 0, -1, nullptr};
+    auto* p = new Proxy{nullptr, kMagicObject, handle, interned_cxx_class, {1}, nullptr, 0, -1, nullptr};
     if (handle) live_proxies()[handle] = p;
     return (id)p;
+}
+
+id mtlcpp_proxy(uint64_t handle, const char* cxx_class) {
+    return mtlcpp_proxy_interned(handle, intern(cxx_class));
 }
 
 void mtlcpp_proxy_free(const void* obj) {
@@ -418,6 +473,17 @@ int mtlcpp_proxy_ref(const void* obj, int delta) {
     auto* p = (Proxy*)obj;
     if (!p || p->magic != kMagicObject) return 1;
     return p->refs.fetch_add(delta) + delta;
+}
+
+int mtlcpp_proxy_release_nonfinal(const void* obj) {
+    auto* p = (Proxy*)obj;
+    if (!p || p->magic != kMagicObject) return 1;
+    int32_t cur = p->refs.load(std::memory_order_relaxed);
+    while (cur > 1) {
+        if (p->refs.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel, std::memory_order_relaxed))
+            return 1;
+    }
+    return 0;
 }
 
 void mtlcpp_proxy_set_memory(const void* obj, void* mem, uint64_t len) {
@@ -507,9 +573,11 @@ static void dispatch(mtlcpp_regs* r) {
         memset(r->v[0], 0, sizeof(r->v[0]) * 4);
         return;
     }
-    const uint32_t magic = ((const Proxy*)self)->magic;
+    const auto*    recv_proxy = (const Proxy*)self;
+    const uint32_t magic = recv_proxy->magic;
     const int      is_class = magic == kMagicClass;
-    const char*    cls = mtlcpp_class_of(self);
+    const char*    cls = is_class ? ((const objc_class*)self)->cxx_name
+                                  : (magic == kMagicObject ? recv_proxy->cxx_class : nullptr);
     const Resolved*   res = resolve(cls, sel->name, is_class);
     const mtlcpp_sig* sig = res->sig;
     if (!sig) {
@@ -519,28 +587,41 @@ static void dispatch(mtlcpp_regs* r) {
         return;
     }
 
-    mtlcpp_call call{};
+    mtlcpp_call call;
     call.sig = sig;
     call.selector = sel->name;
     call.receiver_class = is_class ? ((const objc_class*)self)->objc_name : cls;
     call.is_class = is_class;
-    call.receiver = is_class ? 0 : mtlcpp_handle_resolved(self);
+    if (is_class || magic != kMagicObject) {
+        call.receiver = 0;
+    } else {
+        call.receiver = recv_proxy->handle ? recv_proxy->handle
+                                           : (recv_proxy->constant ? mtlcpp_handle_resolved(self) : 0);
+    }
     call.receiver_obj = self;
-    if (sig->ret[0] == '@') call.ret_handle = g_next_handle++;
+    const char rk = sig->ret[0];
+    call.ret_handle = res->needs_ret_handle ? g_next_handle.fetch_add(1, std::memory_order_relaxed) : 0;
 
     call.backend_slot = const_cast<void**>(&res->backend);
     call.nargs = res->kinds.n;
     ArgCursor cur{r, gi + 2, 0, (uint8_t*)r->stack};
-    for (int i = 0; i < call.nargs; i++) decode_arg(cur, res->kinds.k[i], &call.args[i]);
+    for (int i = 0; i < call.nargs; i++)
+        decode_arg(cur, res->kinds.k[i], res->arg_struct[i], res->arg_hfa_fields[i], res->arg_width[i], &call.args[i]);
 
-    mtlcpp_val ret{};
+    mtlcpp_val ret;
     ret.kind = sig->ret;
+    ret.size = 0;
+    ret.ptr = nullptr;
+    if (rk != 'v') {
+        if (res->ret_struct) memset(ret.data, 0, res->ret_struct->size);
+        else memset(ret.data, 0, 8);
+    }
     mtlcpp_backend_fn backend = g_backend ? g_backend : mtlcpp_virtio_backend;
-    if (backend(&call, &ret, g_backend_ctx) != 0) {
+    if (backend(&call, &ret, g_backend_ctx) != 0 && rk != 'v') {
         memset(&ret, 0, sizeof(ret));
         ret.kind = sig->ret;
     }
-    encode_result(r, sig, call, ret, mtlcpp_result_class(&call));
+    if (rk != 'v') encode_result(r, sig, res->ret_struct, res->ret_hfa_fields, res->ret_width, res->ret_cls, call, ret);
 }
 
 // Methods declared on NS::Object (alloc, init, copy...) return the receiver's own class.

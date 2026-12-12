@@ -1,7 +1,7 @@
 # apple/container with `--gpus`
 
 The metal-virtio device running inside apple/container instead of the standalone VZ host in
-`host/`. Ten patches against apple/container **1.7.1** (`a15b4609`, which pins containerization
+`host/`. Eleven patches against apple/container **1.7.1** (`a15b4609`, which pins containerization
 **0.54.0**). Prototype.
 
 ## What the patches do
@@ -110,6 +110,14 @@ The metal-virtio device running inside apple/container instead of the standalone
 - Caps how many command buffers a context can have actively dispatched into Metal at once, queuing
   additional submissions (up to `maxInFlightPerContext = 32`) in FIFO order on the host device
   queue and draining queued buffers cleanly on destroy or reset.
+
+`0011` optimizes `MsgExec` hot-path dispatch for high-message-count metal-cpp workloads (such as MLX):
+
+- Syncs `Sources/MsgExec/MsgExec.m` with `host/Sources/MsgExec/MsgExec.m`: direct typed
+  `objc_msgSend` fast paths for the 10 hottest Metal signatures (strictly after allowlist,
+  argument-type, object-class/protocol, and index-range checks), 1-entry MRU `(class, method)`
+  caching on `MXName`, verified protocol-conforming `Class` caching in `arg_type_ok`, lazy stack
+  initialization, and lazy batch buffer copying when a blocking wait parks off-queue.
 
 The guest needs a kernel with `CONFIG_DRM_VIRTIO_GPU`; container's default kernel (Kata's) doesn't
 have it. See [../kernel](../kernel).

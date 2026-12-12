@@ -50,13 +50,22 @@ enum : uint32_t {
     S_WAIT = 1u << 12, S_ALLOC = 1u << 13, S_INIT = 1u << 14, S_OWNED = 1u << 15,
     S_SEND = 1u << 16,  // takes effect outside the batch (GPU work, CPU-side signals): send it now
     S_ADD_HANDLER = 1u << 17,  // a handler that only matters once the command buffer is committed
+    S_NEWLIB_FILE = 1u << 18,  // newLibraryWithFile:error: rewritten to newLibraryWithData:error:
     C_POOL = 1u << 0, C_COMMAND_BUFFER = 1u << 1,
 };
 struct SelInfo {
-    uint32_t flags;
-    uint32_t name;  // wire id
-    uint32_t mem_args;  // bit i: argument i has a size rule (mtlcpp_mem_rules), looked up once
-    bool     texture_rule;  // one of them needs the receiver's pixel format
+    uint32_t               flags;
+    uint32_t               name;  // wire id
+    uint32_t               mem_args;  // bit i: argument i has a size rule (mtlcpp_mem_rules), looked up once
+    bool                   texture_rule;  // one of them needs the receiver's pixel format
+    const mtlcpp_mem_rule* mem_rules[MTLCPP_MAX_ARGS];
+};
+
+struct PairInfo {
+    SelInfo     sel;
+    uint32_t    cls;
+    uint32_t    cls_name_id;  // wire id for receiver_class when is_class, else 0
+    const char* ret_cls;      // pre-interned result class for '@' returns
 };
 
 struct Blob {
@@ -69,6 +78,8 @@ struct Transport {
     std::mutex           mu;
     int                  fd = -1;
     bool                 ready = false, failed = false;
+    std::atomic<bool>    ready_fast{false};
+    uint32_t             drop_name_id = 0;
     mtlv_caps            caps{};
     Blob                 reply, status;
     uint32_t             seq = 0;
@@ -196,25 +207,34 @@ void Transport::blob_destroy(Blob& b) {
     b = Blob{};
 }
 
-void put_u32(std::vector<uint8_t>& v, uint32_t x) {
-    uint8_t b[4];
-    memcpy(b, &x, 4);
-    v.insert(v.end(), b, b + 4);
+inline void put_u32(std::vector<uint8_t>& v, uint32_t x) {
+    const size_t n = v.size();
+    v.resize(n + 4);
+    memcpy(v.data() + n, &x, 4);
 }
 
-void put_u64(std::vector<uint8_t>& v, uint64_t x) {
-    uint8_t b[8];
-    memcpy(b, &x, 8);
-    v.insert(v.end(), b, b + 8);
+inline void put_bytes(std::vector<uint8_t>& v, const void* p, uint32_t len) {
+    const size_t padded = ((size_t)len + 3u) & ~size_t(3);
+    const size_t n = v.size();
+    v.resize(n + 4 + padded);
+    uint8_t* dst = v.data() + n;
+    memcpy(dst, &len, 4);
+    if (len) memcpy(dst + 4, p, len);
+    if (padded > len) memset(dst + 4 + len, 0, padded - len);
 }
 
-void put_bytes(std::vector<uint8_t>& v, const void* p, uint32_t n) {
-    put_u32(v, n);
-    v.insert(v.end(), (const uint8_t*)p, (const uint8_t*)p + n);
-    while (v.size() & 3) v.push_back(0);
+inline void put_arg_bytes(std::vector<uint8_t>& v, uint32_t kind, const void* p, uint32_t len) {
+    const size_t padded = ((size_t)len + 3u) & ~size_t(3);
+    const size_t n = v.size();
+    v.resize(n + 8 + padded);
+    uint8_t* dst = v.data() + n;
+    memcpy(dst, &kind, 4);
+    memcpy(dst + 4, &len, 4);
+    if (len) memcpy(dst + 8, p, len);
+    if (padded > len) memset(dst + 8 + len, 0, padded - len);
 }
 
-void put_str(std::vector<uint8_t>& v, const char* s) { put_bytes(v, s ? s : "", s ? (uint32_t)strlen(s) : 0); }
+inline void put_str(std::vector<uint8_t>& v, const char* s) { put_bytes(v, s ? s : "", s ? (uint32_t)strlen(s) : 0); }
 
 static int hex_nibble(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -299,6 +319,8 @@ bool Transport::init() {
             }
         }
     }
+    batch.reserve(kAsyncFlush + (64u << 10));
+    ready_fast.store(true, std::memory_order_release);
     return ready;
 }
 
@@ -338,13 +360,16 @@ const SelInfo& Transport::sel_info(const char* sel) {
         {"waitUntilScheduled", S_WAIT}, {"alloc", S_ALLOC}, {"init", S_INIT},
         {"commit", S_SEND}, {"setSignaledValue:", S_SEND},
         {"addCompletedHandler:", S_ADD_HANDLER}, {"addScheduledHandler:", S_ADD_HANDLER},
+        {"newLibraryWithFile:error:", S_NEWLIB_FILE},
     };
-    SelInfo info{0, name_id(sel), 0, false};
+    SelInfo info{};
+    info.name = name_id(sel);
     for (const auto& k : kSel)
         if (is(sel, k.name)) info.flags |= k.flag;
     for (unsigned i = 0; i < MTLCPP_MAX_ARGS; i++)
         if (const mtlcpp_mem_rule* r = mtlcpp_mem_rule_for(sel, i)) {
             info.mem_args |= 1u << i;
+            info.mem_rules[i] = r;
             if (r->rule == MTLCPP_LEN_TEXTURE) info.texture_rule = true;
         }
     if (returns_owned(sel)) info.flags |= S_OWNED;
@@ -714,56 +739,55 @@ const mtlcpp_block* block_info(const mtlcpp_call* c, int arg) {
     return any;
 }
 
-bool encode(const mtlcpp_call* c, uint32_t flags, uint32_t sel_id, const char* cls, std::vector<OutParam>* outs,
-            uint32_t mem_args = ~0u) {
+bool encode(const mtlcpp_call* c, uint32_t flags, uint32_t sel_id, uint32_t cls_id, std::vector<OutParam>* outs,
+            const SelInfo* si = nullptr) {
     std::vector<uint8_t>& b = T().batch;
-    size_t                start = b.size();
+    const size_t          start = b.size();
     const char*           sel = c ? c->selector : "";
-    put_u32(b, flags);
-    put_u64(b, c ? c->receiver : 0);
-    put_u64(b, c ? c->ret_handle : 0);
-    put_u32(b, sel_id);
-    put_u32(b, T().name_id(cls));
-    put_u32(b, c ? (uint32_t)c->nargs : 0);
+    const uint64_t        recv = c ? c->receiver : 0;
+    const uint64_t        reth = c ? c->ret_handle : 0;
+    const uint32_t        nargs = c ? (uint32_t)c->nargs : 0;
+    b.resize(start + 32);
+    uint8_t* hdr = b.data() + start;
+    memcpy(hdr + 0, &flags, 4);
+    memcpy(hdr + 4, &recv, 8);
+    memcpy(hdr + 12, &reth, 8);
+    memcpy(hdr + 20, &sel_id, 4);
+    memcpy(hdr + 24, &cls_id, 4);
+    memcpy(hdr + 28, &nargs, 4);
     for (int i = 0; c && i < c->nargs; i++) {
         const mtlcpp_val& v = c->args[i];
         const char        k = v.kind[0];
-        if (k == 'D') {  // blob data (newLibraryWithFile: rewritten): u32 res, u64 size
-            put_u32(b, MTLCPP_ARG_BLOBDATA);
-            put_bytes(b, v.data, 12);
-        } else if (k == '@') {
-            put_u32(b, MTLCPP_ARG_OBJECT);
-            put_bytes(b, v.data, 8);
+        if (k == '@') {
+            put_arg_bytes(b, MTLCPP_ARG_OBJECT, v.data, 8);
+        } else if (k == 'D') {  // blob data (newLibraryWithFile: rewritten): u32 res, u64 size
+            put_arg_bytes(b, MTLCPP_ARG_BLOBDATA, v.data, 12);
         } else if (k == ':') {
-            put_u32(b, MTLCPP_ARG_SELECTOR);
-            put_str(b, (const char*)v.ptr);
+            const char* s = (const char*)v.ptr;
+            put_arg_bytes(b, MTLCPP_ARG_SELECTOR, s ? s : "", s ? (uint32_t)strlen(s) : 0);
         } else if (k == '*') {
             if (!v.ptr) {
-                put_u32(b, MTLCPP_ARG_NULL);
-                put_bytes(b, nullptr, 0);
+                put_arg_bytes(b, MTLCPP_ARG_NULL, nullptr, 0);
             } else {
-                put_u32(b, MTLCPP_ARG_CSTRING);
-                put_bytes(b, v.ptr, (uint32_t)strlen((const char*)v.ptr) + 1);
+                put_arg_bytes(b, MTLCPP_ARG_CSTRING, v.ptr, (uint32_t)strlen((const char*)v.ptr) + 1);
             }
-        } else if (!strcmp(v.kind, "^@")) {
+        } else if (k == '^' && v.kind[1] == '@' && !v.kind[2]) {
             if (!v.ptr) {
-                put_u32(b, MTLCPP_ARG_NULL);
-                put_bytes(b, nullptr, 0);
+                put_arg_bytes(b, MTLCPP_ARG_NULL, nullptr, 0);
             } else {
                 uint64_t h = mtlcpp_new_handle();
-                put_u32(b, MTLCPP_ARG_OUTOBJ);
-                put_bytes(b, &h, 8);
+                put_arg_bytes(b, MTLCPP_ARG_OUTOBJ, &h, 8);
                 outs->push_back({i, h, (void**)v.ptr});
             }
-        } else if (const mtlcpp_mem_rule* rule = ((k == '^' || k == '[') && v.ptr && (mem_args >> i & 1))
-                                                     ? mtlcpp_mem_rule_for(sel, (unsigned)i)
-                                                     : nullptr) {
+        } else if (const mtlcpp_mem_rule* rule =
+                       ((k == '^' || k == '[') && v.ptr)
+                           ? (si ? si->mem_rules[i] : mtlcpp_mem_rule_for(sel, (unsigned)i))
+                           : nullptr) {
             const uint64_t n = mem_size(c, rule);
             if (mtlcpp_mem_objects(rule)) {  // an array of objects: their handles
-                put_u32(b, MTLCPP_ARG_OBJECTS);
                 std::vector<uint64_t> hs(n / 8);
                 for (size_t j = 0; j < hs.size(); j++) hs[j] = mtlcpp_handle(((const void* const*)v.ptr)[j]);
-                put_bytes(b, hs.data(), (uint32_t)(hs.size() * 8));
+                put_arg_bytes(b, MTLCPP_ARG_OBJECTS, hs.data(), (uint32_t)(hs.size() * 8));
                 continue;
             }
             if (!n) {
@@ -783,16 +807,13 @@ bool encode(const mtlcpp_call* c, uint32_t flags, uint32_t sel_id, const char* c
                 uint8_t d[12];
                 memcpy(d, &ob.res, 4);
                 memcpy(d + 4, &n, 8);
-                put_u32(b, MTLCPP_ARG_OUTBLOB);
-                put_bytes(b, d, 12);
+                put_arg_bytes(b, MTLCPP_ARG_OUTBLOB, d, 12);
                 t_out_bytes.push_back({i, (void*)v.ptr, n, ob});
             } else if (rule->out) {  // the host writes it and sends the bytes back
-                put_u32(b, MTLCPP_ARG_OUTBYTES);
-                put_bytes(b, nullptr, 0);
+                put_arg_bytes(b, MTLCPP_ARG_OUTBYTES, nullptr, 0);
                 t_out_bytes.push_back({i, (void*)v.ptr, n, Blob{}});
             } else {
-                put_u32(b, MTLCPP_ARG_CSTRING);
-                put_bytes(b, v.ptr, (uint32_t)n);
+                put_arg_bytes(b, MTLCPP_ARG_CSTRING, v.ptr, (uint32_t)n);
             }
         } else if (k == '?' && v.ptr) {
             const mtlcpp_block* info = block_info(c, i);
@@ -803,8 +824,7 @@ bool encode(const mtlcpp_call* c, uint32_t flags, uint32_t sel_id, const char* c
                 return false;
             }
             uint64_t cbid = T().register_block(v.ptr, info, c->is_class ? nullptr : c->receiver_obj);
-            put_u32(b, MTLCPP_ARG_BLOCK);
-            put_bytes(b, &cbid, 8);
+            put_arg_bytes(b, MTLCPP_ARG_BLOCK, &cbid, 8);
             T().sent_block = true;
         } else if (k == '^' || k == '?' || k == '[') {
             if (v.ptr) {
@@ -813,11 +833,9 @@ bool encode(const mtlcpp_call* c, uint32_t flags, uint32_t sel_id, const char* c
                 b.resize(start);
                 return false;
             }
-            put_u32(b, MTLCPP_ARG_NULL);
-            put_bytes(b, nullptr, 0);
+            put_arg_bytes(b, MTLCPP_ARG_NULL, nullptr, 0);
         } else {
-            put_u32(b, MTLCPP_ARG_VALUE);
-            put_bytes(b, v.data, v.size);
+            put_arg_bytes(b, MTLCPP_ARG_VALUE, v.data, v.size);
         }
     }
     T().queued++;
@@ -838,7 +856,7 @@ bool library_path(const uint8_t* data, std::string* out) {
     u.selector = "UTF8String";
     u.receiver = h;
     std::vector<OutParam> none;
-    encode(&u, 0, T().name_id("UTF8String"), "", &none);
+    encode(&u, 0, T().name_id("UTF8String"), 0, &none);
     std::vector<uint8_t> reply;
     if (T().flush(&reply) || reply.size() < 8) return false;
     uint32_t kind, n;
@@ -863,8 +881,9 @@ int new_blob_buffer(const mtlcpp_call* c, uint64_t length, const void* bytes, mt
     std::vector<OutParam> none;
     // Not waited for: the guest picked the handle, and the host fails this only if the blob is
     // gone, which it cannot be (it is reported with the next answer then, as for any batch).
-    encode(&fn, MTLCPP_MSG_FUNCTION, t.name_id(MTLCPP_FN_BLOB_BUFFER), "", &none);
-    id buf = mtlcpp_proxy(c->ret_handle, "MTL::Buffer");
+    encode(&fn, MTLCPP_MSG_FUNCTION, t.name_id(MTLCPP_FN_BLOB_BUFFER), 0, &none);
+    static const char* kBufferClass = mtlcpp_intern("MTL::Buffer");
+    id buf = mtlcpp_proxy_interned(c->ret_handle, kBufferClass);
     mtlcpp_proxy_set_memory(buf, blob.map, length);
     t.buffer_blobs[buf] = blob;
     // What the host would answer, known here: a buffer over guest memory is in no heap, and Metal
@@ -937,63 +956,58 @@ bool pool_message(const mtlcpp_call* c, mtlcpp_val* ret) {
     return true;
 }
 
-}  // namespace
+static int virtio_backend_locked(Transport& t, std::unique_lock<std::mutex>& g, const mtlcpp_call* c, mtlcpp_val* ret);
 
-extern "C" int mtlcpp_virtio_backend(const mtlcpp_call* c, mtlcpp_val* ret, void*) {
-    Transport&                   t = T();
-    std::unique_lock<std::mutex> g(t.mu);
-    if (!t.init()) {
-        fprintf(stderr, "mtlcpp: no Metal virtio-gpu device (capset %u)\n", MTLV_CAPSET_ID);
-        return -1;
-    }
-    // A library from a file in the guest: the guest reads the file and the host gets its bytes as
-    // newLibraryWithData:, so it never opens a path a guest names.
-    mtlcpp_call lib_call;
+// A library from a file in the guest: the guest reads the file and the host gets its bytes as
+// newLibraryWithData:, so it never opens a path a guest names.
+static int handle_new_library_with_file(Transport& t, std::unique_lock<std::mutex>& g, const mtlcpp_call* c, mtlcpp_val* ret) {
     struct BlobGuard {
         Blob blob;
         ~BlobGuard() {
             if (blob.bo) T().blob_destroy(blob);
         }
     } lib_blob;
-    if (c->receiver_class && !c->is_class && is(c->selector, "newLibraryWithFile:error:") && c->nargs == 2) {
-        std::string path;
-        if (!library_path(c->args[0].data, &path)) return -1;
-        std::vector<uint8_t> bytes;
-        if (FILE* f = fopen(path.c_str(), "rb")) {
-            uint8_t chunk[1 << 16];
-            for (size_t n; (n = fread(chunk, 1, sizeof chunk, f)) > 0;) bytes.insert(bytes.end(), chunk, chunk + n);
-            fclose(f);
-        }
-        if (bytes.empty()) bytes.push_back(0);  // not a library: the host's Metal reports the error
-        if (t.blob_create(bytes.size(), &lib_blob.blob)) return -1;
-        memcpy(lib_blob.blob.map, bytes.data(), bytes.size());
-        lib_call = *c;
-        lib_call.selector = "newLibraryWithData:error:";
-        lib_call.backend_slot = nullptr;
-        lib_call.args[0].kind = "D";
-        const uint64_t size = bytes.size();
-        memcpy(lib_call.args[0].data, &lib_blob.blob.res, 4);
-        memcpy(lib_call.args[0].data + 4, &size, 8);
-        c = &lib_call;
+    std::string path;
+    if (!library_path(c->args[0].data, &path)) return -1;
+    std::vector<uint8_t> bytes;
+    if (FILE* f = fopen(path.c_str(), "rb")) {
+        uint8_t chunk[1 << 16];
+        for (size_t n; (n = fread(chunk, 1, sizeof chunk, f)) > 0;) bytes.insert(bytes.end(), chunk, chunk + n);
+        fclose(f);
     }
+    if (bytes.empty()) bytes.push_back(0);  // not a library: the host's Metal reports the error
+    if (t.blob_create(bytes.size(), &lib_blob.blob)) return -1;
+    memcpy(lib_blob.blob.map, bytes.data(), bytes.size());
+    mtlcpp_call lib_call = *c;
+    lib_call.selector = "newLibraryWithData:error:";
+    lib_call.backend_slot = nullptr;
+    lib_call.args[0].kind = "D";
+    const uint64_t size = bytes.size();
+    memcpy(lib_call.args[0].data, &lib_blob.blob.res, 4);
+    memcpy(lib_call.args[0].data + 4, &size, 8);
+    return virtio_backend_locked(t, g, &lib_call, ret);
+}
 
+static int virtio_backend_locked(Transport& t, std::unique_lock<std::mutex>& g, const mtlcpp_call* c, mtlcpp_val* ret) {
     const char* sel = c->selector;
     const char  rk = c->sig ? c->sig->ret[0] : 'v';
     // Selector and class facts, cached in the runtime's per-(class, selector) slot when there is one.
-    struct PairInfo {
-        SelInfo  sel;
-        uint32_t cls;
-    };
     const PairInfo* pi = c->backend_slot ? (const PairInfo*)*c->backend_slot : nullptr;
     PairInfo        local;
     if (!pi) {
-        local = PairInfo{t.sel_info(sel), t.class_info(c->receiver_class)};
+        local = PairInfo{t.sel_info(sel), t.class_info(c->receiver_class),
+                         c->is_class ? t.name_id(c->receiver_class) : 0,
+                         rk == '@' ? mtlcpp_intern(mtlcpp_result_class(c)) : nullptr};
         pi = &local;
         if (c->backend_slot) *c->backend_slot = new PairInfo(local);  // lives for the process
     }
     const SelInfo& si = pi->sel;
     const uint32_t sf = si.flags;
     const uint32_t cf = pi->cls;
+
+    if ((sf & S_NEWLIB_FILE) && c->receiver_class && !c->is_class && c->nargs == 2) {
+        return handle_new_library_with_file(t, g, c, ret);
+    }
 
     // A getter the host said is fixed for this object's lifetime: answer from the guest.
     if (!c->is_class && c->nargs == 0 && rk != 'v' && !t.const_answers.empty()) {
@@ -1010,7 +1024,7 @@ extern "C" int mtlcpp_virtio_backend(const mtlcpp_call* c, mtlcpp_val* ret, void
     // C functions from MTLDevice.hpp arrive with an empty receiver class.
     if (c->receiver_class && !c->receiver_class[0]) {
         std::vector<OutParam> none;
-        encode(c, MTLCPP_MSG_FUNCTION, t.name_id(sel), "", &none);
+        encode(c, MTLCPP_MSG_FUNCTION, t.name_id(sel), 0, &none);
         std::vector<uint8_t> out;
         if (t.flush(&out) || out.size() < 12) return -1;
         memcpy(ret->data, &out[8], 4);  // present
@@ -1065,7 +1079,6 @@ extern "C" int mtlcpp_virtio_backend(const mtlcpp_call* c, mtlcpp_val* ret, void
     }
 
     const uint32_t flags = c->is_class ? MTLCPP_MSG_CLASS : 0;
-    const char*    cls = c->is_class ? c->receiver_class : "";
     std::vector<OutParam> outs;
     if (c->sig && c->sig->transport == MTLCPP_UNSUPPORTED) {
         fprintf(stderr, "mtlcpp: -[%s %s] has no meaning without a display; not supported\n", c->receiver_class, sel);
@@ -1082,25 +1095,28 @@ extern "C" int mtlcpp_virtio_backend(const mtlcpp_call* c, mtlcpp_val* ret, void
     }
 
     // A texture's pixel format sizes its replaceRegion/getBytes data: ask once, before encoding.
-    drop_out_blobs();  // from a call that failed before its reply
-    t_out_bytes.clear();
-    for (int i = 0; i < c->nargs; i++) {
-        if (!si.texture_rule) break;  // only replaceRegion/getBytes need the pixel format
-        const mtlcpp_mem_rule* rule = c->args[i].ptr ? mtlcpp_mem_rule_for(sel, (unsigned)i) : nullptr;
-        if (!rule || rule->rule != MTLCPP_LEN_TEXTURE || mtlcpp_proxy_aux(c->receiver_obj) >= 0) continue;
-        mtlcpp_call pf{};
-        pf.selector = "pixelFormat";
-        pf.receiver = c->receiver;
-        std::vector<OutParam> none;
-        encode(&pf, 0, t.name_id("pixelFormat"), "", &none);
-        std::vector<uint8_t> out;
-        if (t.flush(&out) || out.size() < 16) return -1;
-        uint64_t f = 0;
-        memcpy(&f, &out[8], 8);
-        mtlcpp_proxy_set_aux(c->receiver_obj, (int64_t)f);
+    if (!t_out_bytes.empty()) {
+        drop_out_blobs();  // from a call that failed before its reply
+        t_out_bytes.clear();
+    }
+    if (si.texture_rule) {
+        for (int i = 0; i < c->nargs; i++) {
+            const mtlcpp_mem_rule* rule = c->args[i].ptr ? si.mem_rules[i] : nullptr;
+            if (!rule || rule->rule != MTLCPP_LEN_TEXTURE || mtlcpp_proxy_aux(c->receiver_obj) >= 0) continue;
+            mtlcpp_call pf{};
+            pf.selector = "pixelFormat";
+            pf.receiver = c->receiver;
+            std::vector<OutParam> none;
+            encode(&pf, 0, t.name_id("pixelFormat"), 0, &none);
+            std::vector<uint8_t> out;
+            if (t.flush(&out) || out.size() < 16) return -1;
+            uint64_t f = 0;
+            memcpy(&f, &out[8], 8);
+            mtlcpp_proxy_set_aux(c->receiver_obj, (int64_t)f);
+        }
     }
 
-    if (!encode(c, flags, si.name, cls, &outs, si.mem_args)) return -1;
+    if (!encode(c, flags, si.name, pi->cls_name_id, &outs, &si)) return -1;
 
     if (outs.empty() && c->sig && rk == '@' &&
         (c->sig->transport == MTLCPP_PIPELINED || (c->is_class ? (sf & S_ALLOC) : (sf & S_INIT)))) {
@@ -1108,7 +1124,7 @@ extern "C" int mtlcpp_virtio_backend(const mtlcpp_call* c, mtlcpp_val* ret, void
         // handle, and these return nil only when the host is out of memory. If one does return nil,
         // the host treats its handle as nil from then on (messages to it do nothing), as Objective-C
         // does for messages to nil; the guest's pointer is not null, the one visible difference.
-        ret->ptr = mtlcpp_result_proxy(c);
+        ret->ptr = pi->ret_cls ? mtlcpp_proxy_interned(c->ret_handle, pi->ret_cls) : mtlcpp_result_proxy(c);
         if (!(sf & S_OWNED)) autorelease(ret->ptr);
         if (t.batch.size() > kAsyncFlush) return t.flush_async();
         return 0;
@@ -1122,7 +1138,7 @@ extern "C" int mtlcpp_virtio_backend(const mtlcpp_call* c, mtlcpp_val* ret, void
         st.receiver_class = c->receiver_class;
         std::vector<OutParam> none;
         st.selector = "status";
-        encode(&st, 0, t.name_id("status"), "", &none);
+        encode(&st, 0, t.name_id("status"), 0, &none);
     }
 
     const bool needs_reply = rk != 'v' || !outs.empty() || !t_out_bytes.empty() || (sf & S_WAIT);
@@ -1167,7 +1183,7 @@ extern "C" int mtlcpp_virtio_backend(const mtlcpp_call* c, mtlcpp_val* ret, void
         uint32_t present = 0;
         memcpy(&present, bytes, 4);
         if (present && rk == '@') {
-            ret->ptr = mtlcpp_result_proxy(c);
+            ret->ptr = pi->ret_cls ? mtlcpp_proxy_interned(c->ret_handle, pi->ret_cls) : mtlcpp_result_proxy(c);
             if (!(sf & S_OWNED)) autorelease(ret->ptr);
         }
     } else if (kind == MTLCPP_RET_CSTRING) {
@@ -1202,8 +1218,54 @@ extern "C" int mtlcpp_virtio_backend(const mtlcpp_call* c, mtlcpp_val* ret, void
     }
     for (const OutBytes& o : t_out_bytes)  // the host wrote these into their blobs before replying
         if (o.blob.res) memcpy(o.where, o.blob.map, o.size);
-    drop_out_blobs();
+    if (!t_out_bytes.empty()) drop_out_blobs();
     return 0;
+}
+
+}  // namespace
+
+extern "C" int mtlcpp_virtio_backend(const mtlcpp_call* c, mtlcpp_val* ret, void*) {
+    Transport& t = T();
+    // Lock-free fast path for cached local-only calls (retain/autorelease/non-final release and
+    // shared-buffer contents/length/didModifyRange:) once transport init has completed.
+    if (t.ready_fast.load(std::memory_order_acquire) && c->backend_slot) {
+        if (const auto* pi = (const PairInfo*)*c->backend_slot) {
+            const uint32_t sf = pi->sel.flags;
+            if (!c->is_class && !(pi->cls & C_POOL)) {
+                if (sf & S_RETAIN) {
+                    mtlcpp_proxy_ref(c->receiver_obj, +1);
+                    ret->ptr = c->receiver_obj;
+                    return 0;
+                }
+                if (sf & S_AUTORELEASE) {
+                    autorelease(c->receiver_obj);
+                    ret->ptr = c->receiver_obj;
+                    return 0;
+                }
+                if (sf & S_RELEASE) {
+                    if (mtlcpp_proxy_release_nonfinal(c->receiver_obj)) return 0;
+                } else if (sf & S_RETAINCOUNT) {
+                    uint64_t n = (uint64_t)mtlcpp_proxy_ref(c->receiver_obj, 0);
+                    memcpy(ret->data, &n, 8);
+                    return 0;
+                } else if (sf & (S_CONTENTS | S_LENGTH | S_DIDMODIFY)) {
+                    uint64_t len = 0;
+                    void*    mem = mtlcpp_proxy_memory(c->receiver_obj, &len);
+                    if (mem) {
+                        if (sf & S_CONTENTS) ret->ptr = mem;
+                        else if (sf & S_LENGTH) memcpy(ret->data, &len, 8);
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
+    std::unique_lock<std::mutex> g(t.mu);
+    if (!t.ready && !t.init()) {
+        fprintf(stderr, "mtlcpp: no Metal virtio-gpu device (capset %u)\n", MTLV_CAPSET_ID);
+        return -1;
+    }
+    return virtio_backend_locked(t, g, c, ret);
 }
 
 namespace {
@@ -1214,10 +1276,21 @@ void release_object(const void* obj) {
     if (!T().const_answers.empty()) T().const_answers.erase(obj);  // a new proxy may reuse the address
     mtlcpp_proxy_free(obj);
     if (h) {
-        mtlcpp_call drop{};
-        drop.receiver = h;
-        std::vector<OutParam> none;
-        encode(&drop, MTLCPP_MSG_FUNCTION, T().name_id(MTLCPP_FN_DROP), "", &none);
+        Transport& t = T();
+        if (!t.drop_name_id) t.drop_name_id = t.name_id(MTLCPP_FN_DROP);
+        std::vector<uint8_t>& b = t.batch;
+        const size_t          start = b.size();
+        const uint32_t        flags = MTLCPP_MSG_FUNCTION, zero32 = 0;
+        const uint64_t        zero64 = 0;
+        b.resize(start + 32);
+        uint8_t* hdr = b.data() + start;
+        memcpy(hdr + 0, &flags, 4);
+        memcpy(hdr + 4, &h, 8);
+        memcpy(hdr + 12, &zero64, 8);
+        memcpy(hdr + 20, &t.drop_name_id, 4);
+        memcpy(hdr + 24, &zero32, 4);
+        memcpy(hdr + 28, &zero32, 4);
+        t.queued++;
     }
     if (blob != T().buffer_blobs.end()) {  // a shared buffer: its blob goes too
         T().blob_destroy(blob->second);
