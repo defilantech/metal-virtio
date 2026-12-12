@@ -1,5 +1,5 @@
 diff --git i/CMakeLists.txt w/CMakeLists.txt
-index ece8f46..edb56ec 100644
+index ece8f46..5eb524f 100644
 --- i/CMakeLists.txt
 +++ w/CMakeLists.txt
 @@ -73,7 +73,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
@@ -22,8 +22,25 @@ index ece8f46..edb56ec 100644
      set(MLX_METAL_VERSION 0)
    endif()
  
+@@ -233,7 +235,15 @@ if(MLX_BUILD_METAL)
+   target_include_directories(
+     mlx PUBLIC $<BUILD_INTERFACE:${metal_cpp_SOURCE_DIR}>
+                $<INSTALL_INTERFACE:include/metal_cpp>)
+-  target_link_libraries(mlx PUBLIC ${METAL_LIB} ${FOUNDATION_LIB} ${QUARTZ_LIB})
++  if(MLX_METAL_LINUX)
++    # Keep the static metal-cpp runtime private to libmlx so Python extensions
++    # (mlx.core) do not link a second copy alongside libmlx.so.
++    target_link_libraries(mlx PRIVATE ${METAL_LIB} ${FOUNDATION_LIB}
++                                      ${QUARTZ_LIB})
++  else()
++    target_link_libraries(mlx PUBLIC ${METAL_LIB} ${FOUNDATION_LIB}
++                                     ${QUARTZ_LIB})
++  endif()
+   if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+     find_library(IOKIT_LIB IOKit)
+     target_link_libraries(mlx PRIVATE ${IOKIT_LIB})
 diff --git i/mlx/backend/metal/CMakeLists.txt w/mlx/backend/metal/CMakeLists.txt
-index cccaad8..3fe3d64 100644
+index cccaad8..0704ec6 100644
 --- i/mlx/backend/metal/CMakeLists.txt
 +++ w/mlx/backend/metal/CMakeLists.txt
 @@ -9,6 +9,12 @@ function(make_jit_source SRC_FILE)
@@ -39,13 +56,19 @@ index cccaad8..3fe3d64 100644
    add_custom_command(
      OUTPUT jit/${SRC_NAME}.cpp
      COMMAND
-@@ -161,7 +167,9 @@ if(NOT MLX_METAL_PATH)
+@@ -161,7 +167,15 @@ if(NOT MLX_METAL_PATH)
    set(MLX_METAL_PATH ${CMAKE_CURRENT_BINARY_DIR}/kernels/)
  endif()
  
 -add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/kernels)
 +if(APPLE)
 +  add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/kernels)
++elseif(EXISTS "${MLX_METAL_PATH}/mlx.metallib")
++  include(GNUInstallDirs)
++  install(
++    FILES "${MLX_METAL_PATH}/mlx.metallib"
++    DESTINATION ${CMAKE_INSTALL_LIBDIR}
++    COMPONENT metallib)
 +endif() # elsewhere: mlx.metallib built on a Mac, at MLX_METAL_PATH
  
  target_compile_definitions(mlx
@@ -137,3 +160,98 @@ index 3902e6b..0740581 100644
      if (rsrc_limit == 0) {
        rsrc_limit = 499000;
      }
+diff --git i/mlx/backend/metal/event.cpp w/mlx/backend/metal/event.cpp
+index 38a387c..fe56fe2 100644
+--- i/mlx/backend/metal/event.cpp
++++ w/mlx/backend/metal/event.cpp
+@@ -26,11 +26,16 @@ EventImpl::~EventImpl() {
+ }
+ 
+ void EventImpl::wait(uint64_t value) {
++  if (last_signaled() >= value) {
++    return;
++  }
+   mtl_event_->waitUntilSignaledValue(value, -1); // never times out
++  note_signaled(value);
+ }
+ 
+ void EventImpl::signal(uint64_t value) {
+   mtl_event_->setSignaledValue(value);
++  note_signaled(value);
+ }
+ 
+ } // namespace metal
+@@ -72,8 +77,13 @@ void Event::signal(Stream stream) {
+ }
+ 
+ bool Event::is_signaled() const {
+-  auto* mtl_event = cast<metal::EventImpl>().mtl_event();
+-  return mtl_event->signaledValue() >= value();
++  auto& impl = cast<metal::EventImpl>();
++  if (impl.last_signaled() >= value()) {
++    return true;
++  }
++  uint64_t cur = impl.mtl_event()->signaledValue();
++  impl.note_signaled(cur);
++  return cur >= value();
+ }
+ 
+ std::atomic<Error*>& Event::error() {
+diff --git i/mlx/backend/metal/event.h w/mlx/backend/metal/event.h
+index d1e43fa..02c8ceb 100644
+--- i/mlx/backend/metal/event.h
++++ w/mlx/backend/metal/event.h
+@@ -21,9 +21,25 @@ class EventImpl {
+     return mtl_event_.get();
+   }
+ 
++  void note_signaled(uint64_t value) const {
++    uint64_t cur = last_signaled_.load(std::memory_order_relaxed);
++    while (value > cur &&
++           !last_signaled_.compare_exchange_weak(
++               cur,
++               value,
++               std::memory_order_release,
++               std::memory_order_relaxed)) {
++    }
++  }
++
++  uint64_t last_signaled() const {
++    return last_signaled_.load(std::memory_order_acquire);
++  }
++
+  private:
+   // All streams outlive events so pointers would be always valid.
+   std::atomic<Error*> error_;
++  mutable std::atomic<uint64_t> last_signaled_{0};
+ 
+   NS::SharedPtr<MTL::SharedEvent> mtl_event_;
+ };
+diff --git i/mlx/transforms.cpp w/mlx/transforms.cpp
+index 24c91f3..775e8f0 100644
+--- i/mlx/transforms.cpp
++++ w/mlx/transforms.cpp
+@@ -305,12 +305,19 @@ array eval_impl(std::vector<array> outputs, bool async) {
+           auto& info = it->second;
+           fences.at(info.stream_index).wait(stream, in, info.value);
+         } else if (in.event().valid()) {
+-          if (in.event().is_signaled()) {
++          if (in.event().stream() != stream) {
++            if (in.event().is_signaled()) {
++              in.detach_event();
++            } else {
++              // Use event to wait across async eval
++              in.event().wait(stream);
++            }
++          }
++#ifdef __APPLE__
++          else if (in.event().is_signaled()) {
+             in.detach_event();
+-          } else if (in.event().stream() != stream) {
+-            // Use event to wait across async eval
+-            in.event().wait(stream);
+           }
++#endif
+         }
+       }
+ 

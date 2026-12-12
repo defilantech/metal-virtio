@@ -5,7 +5,7 @@ CXX       = clang++
 CC        = clang
 # STDLIB=-stdlib=libc++ OUT=out-libcxx builds the runtime for programs on libc++ (MLX, as on macOS).
 STDLIB    =
-FLAGS     = -fblocks -g -O2 -Iinclude -Imetal-cpp -Iruntime -Wall -Wno-unused-function $(STDLIB)
+FLAGS     = -fPIC -fblocks -g -O2 -Iinclude -Imetal-cpp -Iruntime -Wall -Wno-unused-function $(STDLIB)
 CXXFLAGS  = -std=c++17 $(FLAGS)
 LDLIBS    = -lBlocksRuntime -ldl -lpthread
 OUT       = out
@@ -19,7 +19,7 @@ $(OUT)/runtime.o: runtime/runtime.cpp runtime/mtlcpp_runtime.h runtime/mtlcpp_si
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
 $(OUT)/msgsend.o: runtime/msgsend_aarch64.S | $(OUT)
-	$(CC) -c -o $@ $<
+	$(CC) -fPIC -c -o $@ $<
 
 $(OUT)/transport.o: runtime/transport_virtio.cpp runtime/mtlcpp_runtime.h runtime/mtlcpp_wire.h | $(OUT)
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
