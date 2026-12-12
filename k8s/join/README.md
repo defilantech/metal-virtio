@@ -90,6 +90,35 @@ kubectl apply -f k8s/manifests/00-namespace.yaml -f k8s/manifests/10-device-plug
   -f k8s/manifests/20-models-pv.yaml -f k8s/manifests/30-qwen3-8b.yaml   # with the models path set
 ```
 
+## After a Mac reboot (IP change)
+
+After the Mac reboots, vmnet can hand the container machine a different DHCP address (for example
+`192.168.64.11` changing to `192.168.64.2`). The node comes back Ready and pods serve, but two
+things still point at the old address:
+
+1. **The kubelet serving certificate** (`/var/snap/microk8s/current/certs/kubelet.crt`) only lists
+   the previous IP in its SANs, so `kubectl logs`, `exec` and `port-forward` fail with an x509
+   error. Renew it in one command from the Mac:
+
+   ```sh
+   k8s/join/renew-kubelet-cert.sh macnode
+   ```
+
+   The script generates a CSR inside the VM (the private key never leaves the node), submits and
+   approves a `kubernetes.io/kubelet-serving` CSR via `kubectl`, installs the signed cert and
+   restarts `microk8s.daemon-kubelite`. It keeps every IP already in `kubelet.crt` alongside the
+   new one (and any extra IPs passed on the command line), so if vmnet later hands back an earlier
+   address the cert already covers it. Pass `--node <k8s-node>` if the Kubernetes Node name differs
+   from the machine name.
+
+2. **The routes DaemonSet** ([10-mac-node-routes.yaml](10-mac-node-routes.yaml)) pins the node's
+   `/32` in `VM_ROUTE`. `renew-kubelet-cert.sh` checks it and prints the update command when it
+   differs:
+
+   ```sh
+   kubectl -n kube-system set env ds/mac-node-routes VM_ROUTE=<new-node-vm-ip>/32
+   ```
+
 ## What went wrong the first time
 
 - Pods scheduled onto the node before it was labeled and tainted: an ingress controller, GPU
