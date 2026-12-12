@@ -12,8 +12,16 @@ struct Limits {
     var maxExecutors = 32
     /// Live blobs; each holds a file descriptor in this process.
     var maxBlobs = 16_384
-    /// Bytes of live blobs, mappable or not.
+    /// Bytes of live blobs, mappable or not (and private executor GPU allocations).
     var maxBlobBytes: UInt64
+    /// Optional per-context cap on live GPU memory bytes (blobs + private executor allocations).
+    /// nil leaves each context bounded only by the VM-wide `maxBlobBytes`.
+    var maxBytesPerContext: UInt64? = nil
+    /// Optional per-context cap on live blobs. nil leaves each context bounded only by `maxBlobs`.
+    var maxBlobsPerContext: Int? = nil
+    /// Optional per-context cap on bytes mapped in the host-visible shared-memory aperture at once.
+    /// nil leaves each context bounded only by the aperture's total size (`shmSize`).
+    var maxApertureBytesPerContext: UInt64? = nil
     /// Bytes of one control request (Linux does not bound an EXECBUFFER's size).
     var maxRequestBytes = 64 << 20
     /// Command buffers a context may have outstanding.
@@ -24,6 +32,21 @@ struct Limits {
     /// The defaults: GPU memory is bounded by what Metal recommends this device keep resident.
     static func defaults(for device: MTLDevice) -> Limits {
         Limits(maxBlobBytes: device.recommendedMaxWorkingSetSize)
+    }
+
+    /// Effective GPU memory budget visible to a single context.
+    var effectiveContextMemoryBytes: UInt64 {
+        if let cap = maxBytesPerContext { return min(maxBlobBytes, cap) }
+        return maxBlobBytes
+    }
+
+    /// Short description of any configured per-context quotas, for startup/attach logs.
+    var contextQuotaSummary: String? {
+        var parts: [String] = []
+        if let m = maxBytesPerContext { parts.append("mem=\(Limits.formatBytes(m))") }
+        if let a = maxApertureBytesPerContext { parts.append("aperture=\(Limits.formatBytes(a))") }
+        if let b = maxBlobsPerContext { parts.append("blobs=\(b)") }
+        return parts.isEmpty ? nil : parts.joined(separator: ",")
     }
 
     /// Formats a byte count cleanly for logs and error messages.
@@ -91,48 +114,102 @@ func raiseFileLimit(for limits: Limits) throws {
 /// textures, heaps, acceleration structures, tensors) count against `maxBlobBytes` too, without
 /// consuming a blob slot. Releases run in deallocators on arbitrary threads, hence the lock.
 final class BlobBudget {
+    private struct ContextUsage {
+        var bytes: UInt64 = 0
+        var privateBytes: UInt64 = 0
+        var blobs = 0
+    }
+
     private let lock = NSLock()
     private var heldBytes: UInt64 = 0
     private var heldPrivateBytes: UInt64 = 0
     private var heldCount = 0
+    private var byContext: [UInt64: ContextUsage] = [:]
 
     var bytes: UInt64 { lock.lock(); defer { lock.unlock() }; return heldBytes }
     var privateBytes: UInt64 { lock.lock(); defer { lock.unlock() }; return heldPrivateBytes }
     var count: Int { lock.lock(); defer { lock.unlock() }; return heldCount }
 
+    func bytes(forGen gen: UInt64) -> UInt64 { lock.lock(); defer { lock.unlock() }; return byContext[gen]?.bytes ?? 0 }
+    func privateBytes(forGen gen: UInt64) -> UInt64 { lock.lock(); defer { lock.unlock() }; return byContext[gen]?.privateBytes ?? 0 }
+    func count(forGen gen: UInt64) -> Int { lock.lock(); defer { lock.unlock() }; return byContext[gen]?.blobs ?? 0 }
+
     /// Takes `size` bytes and one blob slot, or says which limit refused it.
-    func reserve(_ size: UInt64, within limits: Limits) -> String? {
+    func reserve(_ size: UInt64, ownerGen: UInt64 = 0, within limits: Limits) -> String? {
         lock.lock(); defer { lock.unlock() }
         guard heldCount < limits.maxBlobs else { return "blob limit (\(limits.maxBlobs)) reached" }
-        guard size <= limits.maxBlobBytes - heldBytes else {
+        var ctx = byContext[ownerGen] ?? ContextUsage()
+        if ownerGen != 0, let cap = limits.maxBlobsPerContext, ctx.blobs >= cap {
+            return "per-context blob limit (\(cap)) reached"
+        }
+        guard heldBytes <= limits.maxBlobBytes, size <= limits.maxBlobBytes - heldBytes else {
             return "GPU memory budget (\(Limits.formatBytes(limits.maxBlobBytes))) reached"
+        }
+        if ownerGen != 0, let cap = limits.maxBytesPerContext {
+            guard ctx.bytes <= cap, size <= cap - ctx.bytes else {
+                return "per-context GPU memory quota (\(Limits.formatBytes(cap))) reached"
+            }
         }
         heldBytes += size
         heldCount += 1
+        if ownerGen != 0 {
+            ctx.bytes += size
+            ctx.blobs += 1
+            byContext[ownerGen] = ctx
+        }
         return nil
     }
 
-    func release(_ size: UInt64) {
+    func release(_ size: UInt64, ownerGen: UInt64 = 0) {
         lock.lock(); defer { lock.unlock() }
         heldBytes -= size
         heldCount -= 1
+        if ownerGen != 0, var ctx = byContext[ownerGen] {
+            ctx.bytes -= size
+            ctx.blobs -= 1
+            if ctx.bytes == 0 && ctx.blobs == 0 {
+                byContext.removeValue(forKey: ownerGen)
+            } else {
+                byContext[ownerGen] = ctx
+            }
+        }
     }
 
     /// Takes `size` bytes for a private Metal allocation inside an executor, or says why it was refused.
-    func reserveMemory(_ size: UInt64, within limits: Limits) -> String? {
+    func reserveMemory(_ size: UInt64, ownerGen: UInt64 = 0, within limits: Limits) -> String? {
         lock.lock(); defer { lock.unlock() }
-        guard size <= limits.maxBlobBytes - heldBytes else {
+        guard heldBytes <= limits.maxBlobBytes, size <= limits.maxBlobBytes - heldBytes else {
             return "GPU memory budget (\(Limits.formatBytes(limits.maxBlobBytes))) reached"
+        }
+        var ctx = byContext[ownerGen] ?? ContextUsage()
+        if ownerGen != 0, let cap = limits.maxBytesPerContext {
+            guard ctx.bytes <= cap, size <= cap - ctx.bytes else {
+                return "per-context GPU memory quota (\(Limits.formatBytes(cap))) reached"
+            }
         }
         heldBytes += size
         heldPrivateBytes += size
+        if ownerGen != 0 {
+            ctx.bytes += size
+            ctx.privateBytes += size
+            byContext[ownerGen] = ctx
+        }
         return nil
     }
 
-    func releaseMemory(_ size: UInt64) {
+    func releaseMemory(_ size: UInt64, ownerGen: UInt64 = 0) {
         lock.lock(); defer { lock.unlock() }
         heldBytes -= size
         heldPrivateBytes -= size
+        if ownerGen != 0, var ctx = byContext[ownerGen] {
+            ctx.bytes -= size
+            ctx.privateBytes -= size
+            if ctx.bytes == 0 && ctx.blobs == 0 {
+                byContext.removeValue(forKey: ownerGen)
+            } else {
+                byContext[ownerGen] = ctx
+            }
+        }
     }
 }
 
@@ -141,19 +218,74 @@ final class BlobBudget {
 final class BlobLease {
     let size: UInt64
     let countsBlob: Bool
+    let ownerGen: UInt64
     private let budget: BlobBudget
 
-    init(size: UInt64, budget: BlobBudget, countsBlob: Bool = true) {
+    init(size: UInt64, budget: BlobBudget, countsBlob: Bool = true, ownerGen: UInt64 = 0) {
         self.size = size
         self.countsBlob = countsBlob
+        self.ownerGen = ownerGen
         self.budget = budget
     }
 
     deinit {
         if countsBlob {
-            budget.release(size)
+            budget.release(size, ownerGen: ownerGen)
         } else {
-            budget.releaseMemory(size)
+            budget.releaseMemory(size, ownerGen: ownerGen)
         }
+    }
+}
+
+/// Tracks live host-visible shared-memory aperture mappings per context generation so one context on
+/// a shared node VM cannot fill the 8-16 GiB PCI BAR and starve co-located contexts (design.md 7.1).
+final class ApertureBudget {
+    private let lock = NSLock()
+    private var totalBytes: UInt64 = 0
+    private var byContext: [UInt64: UInt64] = [:]
+
+    var bytes: UInt64 { lock.lock(); defer { lock.unlock() }; return totalBytes }
+    func bytes(forGen gen: UInt64) -> UInt64 { lock.lock(); defer { lock.unlock() }; return byContext[gen] ?? 0 }
+
+    func reserve(_ size: UInt64, ownerGen: UInt64, within limits: Limits) -> String? {
+        lock.lock(); defer { lock.unlock() }
+        if let cap = limits.maxApertureBytesPerContext {
+            let held = byContext[ownerGen] ?? 0
+            guard held <= cap, size <= cap - held else {
+                return "per-context aperture quota (\(Limits.formatBytes(cap))) reached"
+            }
+        }
+        totalBytes += size
+        byContext[ownerGen, default: 0] += size
+        return nil
+    }
+
+    func release(_ size: UInt64, ownerGen: UInt64) {
+        lock.lock(); defer { lock.unlock() }
+        totalBytes -= size
+        if let cur = byContext[ownerGen] {
+            if cur <= size {
+                byContext.removeValue(forKey: ownerGen)
+            } else {
+                byContext[ownerGen] = cur - size
+            }
+        }
+    }
+}
+
+/// Holds one aperture mapping reservation until the mapping fails or is unmapped.
+final class ApertureLease {
+    let size: UInt64
+    let ownerGen: UInt64
+    private let budget: ApertureBudget
+
+    init(size: UInt64, ownerGen: UInt64, budget: ApertureBudget) {
+        self.size = size
+        self.ownerGen = ownerGen
+        self.budget = budget
+    }
+
+    deinit {
+        budget.release(size, ownerGen: ownerGen)
     }
 }

@@ -1,0 +1,930 @@
+From 02bf1e0bf527ad51a6cfb81c8dc2d6de48210ba5 Mon Sep 17 00:00:00 2001
+From: Christopher Maher <chris@mahercode.io>
+Date: Sat, 12 Dec 2026 11:06:21 -0800
+Subject: [PATCH] Add per-context GPU memory, aperture and blob quotas
+
+Adds optional per-context GPU memory, shared-memory aperture, and live blob-count quotas for shared node VMs:
+
+- Sync ContainerMetalGPU (Limits.swift, MetalExecutor.swift, VirtioGPU.swift) with metal-virtio.
+- Add --gpu-ctx-memory, --gpu-ctx-aperture, and --gpu-ctx-blobs to container run/create and container machine create, and gpu-ctx-memory, gpu-ctx-aperture, and gpu-ctx-blobs to container machine set.
+- Enforce per-context quotas keyed by context generation (returning VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY when a map exceeds the aperture quota) and report the effective per-context working-set and aperture limits to guests.
+---
+ .../Machine/MachineCreate.swift               |  30 ++++
+ Sources/ContainerMetalGPU/Limits.swift        | 152 ++++++++++++++++--
+ Sources/ContainerMetalGPU/MetalExecutor.swift |  42 +++--
+ .../ContainerMetalGPU/MetalGPUExtension.swift |  40 ++++-
+ Sources/ContainerMetalGPU/VirtioGPU.swift     |   9 +-
+ .../ContainerPersistence/MachineConfig.swift  |  78 ++++++++-
+ .../Container/ContainerConfiguration.swift    |  12 ++
+ .../ContainerAPIService/Client/Flags.swift    |  54 +++++++
+ .../ContainerAPIService/Client/Utility.swift  |  26 +++
+ .../Server/MachinesService.swift              |   3 +
+ .../RuntimeLinux/Server/RuntimeService.swift  |  12 ++
+ 11 files changed, 428 insertions(+), 30 deletions(-)
+
+diff --git a/Sources/ContainerCommands/Machine/MachineCreate.swift b/Sources/ContainerCommands/Machine/MachineCreate.swift
+index 746c404..1a49869 100644
+--- a/Sources/ContainerCommands/Machine/MachineCreate.swift
++++ b/Sources/ContainerCommands/Machine/MachineCreate.swift
+@@ -92,6 +92,24 @@ extension Application {
+         )
+         public var gpuMemory: String?
+ 
++        @Option(
++            name: .long,
++            help: "Per-context GPU memory quota on a shared VM (e.g., 4G, 512M). Default: uncapped beyond --gpu-memory"
++        )
++        public var gpuCtxMemory: String?
++
++        @Option(
++            name: .long,
++            help: "Per-context shared-memory aperture quota on a shared VM (e.g., 4G, 2G). Default: full --gpu-shm"
++        )
++        public var gpuCtxAperture: String?
++
++        @Option(
++            name: .long,
++            help: "Per-context live blob limit on a shared VM (positive integer). Default: VM-wide limit"
++        )
++        public var gpuCtxBlobs: Int?
++
+         @Argument(help: "Container image reference (e.g., alpine:3.22)")
+         var image: String
+ 
+@@ -108,6 +126,15 @@ extension Application {
+             if gpuMemory != nil && gpus == nil {
+                 throw ContainerizationError(.invalidArgument, message: "`--gpu-memory` requires `--gpus`")
+             }
++            if gpuCtxMemory != nil && gpus == nil {
++                throw ContainerizationError(.invalidArgument, message: "`--gpu-ctx-memory` requires `--gpus`")
++            }
++            if gpuCtxAperture != nil && gpus == nil {
++                throw ContainerizationError(.invalidArgument, message: "`--gpu-ctx-aperture` requires `--gpus`")
++            }
++            if gpuCtxBlobs != nil && gpus == nil {
++                throw ContainerizationError(.invalidArgument, message: "`--gpu-ctx-blobs` requires `--gpus`")
++            }
+             let resolvedKernel = try kernel.map { try MachineConfig.validateKernelPath($0) }
+ 
+             let progressConfig = try self.progressFlags.makeConfig(
+@@ -135,6 +162,9 @@ extension Application {
+                     "gpu": gpus != nil ? "true" : nil,
+                     "gpu-shm": gpuShm.map { "\($0)" },
+                     "gpu-memory": gpuMemory,
++                    "gpu-ctx-memory": gpuCtxMemory,
++                    "gpu-ctx-aperture": gpuCtxAperture,
++                    "gpu-ctx-blobs": gpuCtxBlobs.map { "\($0)" },
+                 ].compactMapValues { $0 }
+             )
+ 
+diff --git a/Sources/ContainerMetalGPU/Limits.swift b/Sources/ContainerMetalGPU/Limits.swift
+index 0b86de2..99d170f 100644
+--- a/Sources/ContainerMetalGPU/Limits.swift
++++ b/Sources/ContainerMetalGPU/Limits.swift
+@@ -12,8 +12,16 @@ struct Limits {
+     var maxExecutors = 32
+     /// Live blobs; each holds a file descriptor in this process.
+     var maxBlobs = 16_384
+-    /// Bytes of live blobs, mappable or not.
++    /// Bytes of live blobs, mappable or not (and private executor GPU allocations).
+     var maxBlobBytes: UInt64
++    /// Optional per-context cap on live GPU memory bytes (blobs + private executor allocations).
++    /// nil leaves each context bounded only by the VM-wide `maxBlobBytes`.
++    var maxBytesPerContext: UInt64? = nil
++    /// Optional per-context cap on live blobs. nil leaves each context bounded only by `maxBlobs`.
++    var maxBlobsPerContext: Int? = nil
++    /// Optional per-context cap on bytes mapped in the host-visible shared-memory aperture at once.
++    /// nil leaves each context bounded only by the aperture's total size (`shmSize`).
++    var maxApertureBytesPerContext: UInt64? = nil
+     /// Bytes of one control request (Linux does not bound an EXECBUFFER's size).
+     var maxRequestBytes = 64 << 20
+     /// Command buffers a context may have outstanding.
+@@ -26,6 +34,21 @@ struct Limits {
+         Limits(maxBlobBytes: device.recommendedMaxWorkingSetSize)
+     }
+ 
++    /// Effective GPU memory budget visible to a single context.
++    var effectiveContextMemoryBytes: UInt64 {
++        if let cap = maxBytesPerContext { return min(maxBlobBytes, cap) }
++        return maxBlobBytes
++    }
++
++    /// Short description of any configured per-context quotas, for startup/attach logs.
++    var contextQuotaSummary: String? {
++        var parts: [String] = []
++        if let m = maxBytesPerContext { parts.append("mem=\(Limits.formatBytes(m))") }
++        if let a = maxApertureBytesPerContext { parts.append("aperture=\(Limits.formatBytes(a))") }
++        if let b = maxBlobsPerContext { parts.append("blobs=\(b)") }
++        return parts.isEmpty ? nil : parts.joined(separator: ",")
++    }
++
+     /// Formats a byte count cleanly for logs and error messages.
+     static func formatBytes(_ bytes: UInt64) -> String {
+         let gib: UInt64 = 1 << 30
+@@ -91,48 +114,102 @@ func raiseFileLimit(for limits: Limits) throws {
+ /// textures, heaps, acceleration structures, tensors) count against `maxBlobBytes` too, without
+ /// consuming a blob slot. Releases run in deallocators on arbitrary threads, hence the lock.
+ final class BlobBudget {
++    private struct ContextUsage {
++        var bytes: UInt64 = 0
++        var privateBytes: UInt64 = 0
++        var blobs = 0
++    }
++
+     private let lock = NSLock()
+     private var heldBytes: UInt64 = 0
+     private var heldPrivateBytes: UInt64 = 0
+     private var heldCount = 0
++    private var byContext: [UInt64: ContextUsage] = [:]
+ 
+     var bytes: UInt64 { lock.lock(); defer { lock.unlock() }; return heldBytes }
+     var privateBytes: UInt64 { lock.lock(); defer { lock.unlock() }; return heldPrivateBytes }
+     var count: Int { lock.lock(); defer { lock.unlock() }; return heldCount }
+ 
++    func bytes(forGen gen: UInt64) -> UInt64 { lock.lock(); defer { lock.unlock() }; return byContext[gen]?.bytes ?? 0 }
++    func privateBytes(forGen gen: UInt64) -> UInt64 { lock.lock(); defer { lock.unlock() }; return byContext[gen]?.privateBytes ?? 0 }
++    func count(forGen gen: UInt64) -> Int { lock.lock(); defer { lock.unlock() }; return byContext[gen]?.blobs ?? 0 }
++
+     /// Takes `size` bytes and one blob slot, or says which limit refused it.
+-    func reserve(_ size: UInt64, within limits: Limits) -> String? {
++    func reserve(_ size: UInt64, ownerGen: UInt64 = 0, within limits: Limits) -> String? {
+         lock.lock(); defer { lock.unlock() }
+         guard heldCount < limits.maxBlobs else { return "blob limit (\(limits.maxBlobs)) reached" }
+-        guard size <= limits.maxBlobBytes - heldBytes else {
++        var ctx = byContext[ownerGen] ?? ContextUsage()
++        if ownerGen != 0, let cap = limits.maxBlobsPerContext, ctx.blobs >= cap {
++            return "per-context blob limit (\(cap)) reached"
++        }
++        guard heldBytes <= limits.maxBlobBytes, size <= limits.maxBlobBytes - heldBytes else {
+             return "GPU memory budget (\(Limits.formatBytes(limits.maxBlobBytes))) reached"
+         }
++        if ownerGen != 0, let cap = limits.maxBytesPerContext {
++            guard ctx.bytes <= cap, size <= cap - ctx.bytes else {
++                return "per-context GPU memory quota (\(Limits.formatBytes(cap))) reached"
++            }
++        }
+         heldBytes += size
+         heldCount += 1
++        if ownerGen != 0 {
++            ctx.bytes += size
++            ctx.blobs += 1
++            byContext[ownerGen] = ctx
++        }
+         return nil
+     }
+ 
+-    func release(_ size: UInt64) {
++    func release(_ size: UInt64, ownerGen: UInt64 = 0) {
+         lock.lock(); defer { lock.unlock() }
+         heldBytes -= size
+         heldCount -= 1
++        if ownerGen != 0, var ctx = byContext[ownerGen] {
++            ctx.bytes -= size
++            ctx.blobs -= 1
++            if ctx.bytes == 0 && ctx.blobs == 0 {
++                byContext.removeValue(forKey: ownerGen)
++            } else {
++                byContext[ownerGen] = ctx
++            }
++        }
+     }
+ 
+     /// Takes `size` bytes for a private Metal allocation inside an executor, or says why it was refused.
+-    func reserveMemory(_ size: UInt64, within limits: Limits) -> String? {
++    func reserveMemory(_ size: UInt64, ownerGen: UInt64 = 0, within limits: Limits) -> String? {
+         lock.lock(); defer { lock.unlock() }
+-        guard size <= limits.maxBlobBytes - heldBytes else {
++        guard heldBytes <= limits.maxBlobBytes, size <= limits.maxBlobBytes - heldBytes else {
+             return "GPU memory budget (\(Limits.formatBytes(limits.maxBlobBytes))) reached"
+         }
++        var ctx = byContext[ownerGen] ?? ContextUsage()
++        if ownerGen != 0, let cap = limits.maxBytesPerContext {
++            guard ctx.bytes <= cap, size <= cap - ctx.bytes else {
++                return "per-context GPU memory quota (\(Limits.formatBytes(cap))) reached"
++            }
++        }
+         heldBytes += size
+         heldPrivateBytes += size
++        if ownerGen != 0 {
++            ctx.bytes += size
++            ctx.privateBytes += size
++            byContext[ownerGen] = ctx
++        }
+         return nil
+     }
+ 
+-    func releaseMemory(_ size: UInt64) {
++    func releaseMemory(_ size: UInt64, ownerGen: UInt64 = 0) {
+         lock.lock(); defer { lock.unlock() }
+         heldBytes -= size
+         heldPrivateBytes -= size
++        if ownerGen != 0, var ctx = byContext[ownerGen] {
++            ctx.bytes -= size
++            ctx.privateBytes -= size
++            if ctx.bytes == 0 && ctx.blobs == 0 {
++                byContext.removeValue(forKey: ownerGen)
++            } else {
++                byContext[ownerGen] = ctx
++            }
++        }
+     }
+ }
+ 
+@@ -141,19 +218,74 @@ final class BlobBudget {
+ final class BlobLease {
+     let size: UInt64
+     let countsBlob: Bool
++    let ownerGen: UInt64
+     private let budget: BlobBudget
+ 
+-    init(size: UInt64, budget: BlobBudget, countsBlob: Bool = true) {
++    init(size: UInt64, budget: BlobBudget, countsBlob: Bool = true, ownerGen: UInt64 = 0) {
+         self.size = size
+         self.countsBlob = countsBlob
++        self.ownerGen = ownerGen
+         self.budget = budget
+     }
+ 
+     deinit {
+         if countsBlob {
+-            budget.release(size)
++            budget.release(size, ownerGen: ownerGen)
+         } else {
+-            budget.releaseMemory(size)
++            budget.releaseMemory(size, ownerGen: ownerGen)
+         }
+     }
+ }
++
++/// Tracks live host-visible shared-memory aperture mappings per context generation so one context on
++/// a shared node VM cannot fill the 8-16 GiB PCI BAR and starve co-located contexts (design.md 7.1).
++final class ApertureBudget {
++    private let lock = NSLock()
++    private var totalBytes: UInt64 = 0
++    private var byContext: [UInt64: UInt64] = [:]
++
++    var bytes: UInt64 { lock.lock(); defer { lock.unlock() }; return totalBytes }
++    func bytes(forGen gen: UInt64) -> UInt64 { lock.lock(); defer { lock.unlock() }; return byContext[gen] ?? 0 }
++
++    func reserve(_ size: UInt64, ownerGen: UInt64, within limits: Limits) -> String? {
++        lock.lock(); defer { lock.unlock() }
++        if let cap = limits.maxApertureBytesPerContext {
++            let held = byContext[ownerGen] ?? 0
++            guard held <= cap, size <= cap - held else {
++                return "per-context aperture quota (\(Limits.formatBytes(cap))) reached"
++            }
++        }
++        totalBytes += size
++        byContext[ownerGen, default: 0] += size
++        return nil
++    }
++
++    func release(_ size: UInt64, ownerGen: UInt64) {
++        lock.lock(); defer { lock.unlock() }
++        totalBytes -= size
++        if let cur = byContext[ownerGen] {
++            if cur <= size {
++                byContext.removeValue(forKey: ownerGen)
++            } else {
++                byContext[ownerGen] = cur - size
++            }
++        }
++    }
++}
++
++/// Holds one aperture mapping reservation until the mapping fails or is unmapped.
++final class ApertureLease {
++    let size: UInt64
++    let ownerGen: UInt64
++    private let budget: ApertureBudget
++
++    init(size: UInt64, ownerGen: UInt64, budget: ApertureBudget) {
++        self.size = size
++        self.ownerGen = ownerGen
++        self.budget = budget
++    }
++
++    deinit {
++        budget.release(size, ownerGen: ownerGen)
++    }
++}
+diff --git a/Sources/ContainerMetalGPU/MetalExecutor.swift b/Sources/ContainerMetalGPU/MetalExecutor.swift
+index 52cd9a9..ada50d9 100644
+--- a/Sources/ContainerMetalGPU/MetalExecutor.swift
++++ b/Sources/ContainerMetalGPU/MetalExecutor.swift
+@@ -35,6 +35,8 @@ final class MetalExecutor {
+         /// Offset of the live guest mapping (exactly `size` bytes), if any. While this is set the
+         /// pages must not be freed: the guest can still reach them.
+         var mappedOffset: UInt64?
++        /// Holds the per-context aperture quota reservation while this resource is mapped or mapping.
++        var apertureLease: ApertureLease?
+         var mapInFlight = false
+         var unmapInFlight = false
+         /// Run once the in-flight map or unmap completes.
+@@ -120,9 +122,11 @@ final class MetalExecutor {
+     }
+ 
+     let limits: Limits
+-    /// Blob bytes and count, against limits.maxBlobBytes and limits.maxBlobs: held until each blob's memory
+-    /// is freed in both the device and any executor that mapped it.
++    /// Blob bytes and count, against limits.maxBlobBytes and limits.maxBlobs (and per-context quotas
++    /// when configured): held until each blob or private allocation is freed.
+     let budget = BlobBudget()
++    /// Live host-visible shared-memory aperture mappings, bounded per context when configured.
++    let apertureBudget = ApertureBudget()
+     var blobBytes: UInt64 { budget.bytes }
+ 
+     /// Used only for read-only device capability queries (capsData, default limits) and MVGPU_EXEC=inprocess.
+@@ -149,14 +153,15 @@ final class MetalExecutor {
+         var w = Writer()
+         w.u32(MV.magic)
+         w.u32(MV.capsetVersion)
+-        w.u64(shmSize)
++        let effectiveShm = limits.maxApertureBytesPerContext.map { min(shmSize, $0) } ?? shmSize
++        w.u64(effectiveShm)
+         w.u32(UInt32(pageSize))
+         w.u32(MV.maxBuffers)
+         var name = Data(device.name.utf8.prefix(127))
+         name.append(Data(count: 128 - name.count))
+         w.append(name)
+         w.u64(UInt64(device.maxBufferLength))
+-        w.u64(min(device.recommendedMaxWorkingSetSize, limits.maxBlobBytes))
++        w.u64(min(device.recommendedMaxWorkingSetSize, limits.effectiveContextMemoryBytes))
+         w.u64(UInt64(device.maxThreadgroupMemoryLength))
+         w.u32(device.hasUnifiedMemory ? 1 : 0)
+         w.u32(UInt32(device.location.rawValue))
+@@ -179,8 +184,8 @@ final class MetalExecutor {
+         guard resources[id] == nil else { throw ProtocolError("resource \(id) exists") }
+         guard let ownerCtx = contexts[owner] else { throw ProtocolError("blob \(id) for context \(owner), which does not exist") }
+         guard size > 0, size % pageSize == 0 else { throw ProtocolError("size \(size) not a multiple of \(pageSize)") }
+-        if let refused = budget.reserve(UInt64(size), within: limits) { throw ProtocolError(refused) }
+-        let lease = BlobLease(size: UInt64(size), budget: budget)
++        if let refused = budget.reserve(UInt64(size), ownerGen: ownerCtx.gen, within: limits) { throw ProtocolError(refused) }
++        let lease = BlobLease(size: UInt64(size), budget: budget, ownerGen: ownerCtx.gen)
+         // Shared memory rather than anonymous: the owning context's executor process maps the same
+         // pages (handed over by descriptor) while this process maps them into the guest window.
+         let fd = exec_shm_create(size)
+@@ -199,6 +204,17 @@ final class MetalExecutor {
+         stats.bytesAllocated += size
+     }
+ 
++    /// Reserves `res.size` bytes against the owning context's aperture quota before mapping it into
++    /// the host-visible PCI BAR. Returns nil on success (attaching `res.apertureLease`), or the
++    /// refusal reason if the context's aperture quota would be exceeded.
++    func tryReserveAperture(for res: Resource) -> String? {
++        if let refused = apertureBudget.reserve(UInt64(res.size), ownerGen: res.ownerGen, within: limits) {
++            return refused
++        }
++        res.apertureLease = ApertureLease(size: UInt64(res.size), ownerGen: res.ownerGen, budget: apertureBudget)
++        return nil
++    }
++
+     func resource(_ id: UInt32) -> Resource? { resources[id] }
+ 
+     /// Queue that owns `resources`, for lookups from an in-process executor's queue.
+@@ -390,7 +406,7 @@ final class MetalExecutor {
+         let t0 = DispatchTime.now().uptimeNanoseconds
+         do {
+             let ex = try ExecutorProcess(path: MetalExecutor.executorPath, ctxID: ctx.id, deviceQueue: deviceQueue, owner: self)
+-            ex.configureMemoryBudget(limits.maxBlobBytes)
++            ex.configureMemoryBudget(limits.effectiveContextMemoryBytes)
+             ctx.exec = ex
+             log(String(format: "ctx %u executor started (pid %d) in %.1f ms", ctx.id, ex.pid,
+                        Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6))
+@@ -424,12 +440,12 @@ final class MetalExecutor {
+             ex.answerMemory(request: request, lease: nil)
+             return
+         }
+-        if let refused = budget.reserveMemory(size, within: limits) {
++        if let refused = budget.reserveMemory(size, ownerGen: ctx.gen, within: limits) {
+             log("ctx \(ex.ctxID) private GPU allocation of \(Limits.formatBytes(size)) refused: \(refused)")
+             ex.answerMemory(request: request, lease: nil)
+             return
+         }
+-        let lease = BlobLease(size: size, budget: budget, countsBlob: false)
++        let lease = BlobLease(size: size, budget: budget, countsBlob: false, ownerGen: ctx.gen)
+         ex.answerMemory(request: request, lease: lease)
+     }
+ 
+@@ -537,11 +553,11 @@ final class MetalExecutor {
+         guard let user else { return 0 }
+         let scope = Unmanaged<BlobScope>.fromOpaque(user).takeUnretainedValue()
+         let exec = scope.exec
+-        if let refused = exec.budget.reserveMemory(size, within: exec.limits) {
++        if let refused = exec.budget.reserveMemory(size, ownerGen: scope.ctxGen, within: exec.limits) {
+             log("ctx \(scope.ctxID) private GPU allocation of \(Limits.formatBytes(size)) refused: \(refused)")
+             return 0
+         }
+-        let lease = BlobLease(size: size, budget: exec.budget, countsBlob: false)
++        let lease = BlobLease(size: size, budget: exec.budget, countsBlob: false, ownerGen: scope.ctxGen)
+         inProcessLeaseLock.lock()
+         let id = inProcessNextLease
+         inProcessNextLease += 1
+@@ -562,7 +578,7 @@ final class MetalExecutor {
+         let scope = ensureBlobScope(ctx, deviceQueue: deviceQueue)
+         let scopePtr = Unmanaged.passUnretained(scope).toOpaque()
+         let m = msgexec_new(MetalExecutor.blobLookup, scopePtr, ctx.msgQueue)!
+-        msgexec_set_memory_budget(m, limits.maxBlobBytes, MetalExecutor.inProcessMemReserve, MetalExecutor.inProcessMemRelease, scopePtr)
++        msgexec_set_memory_budget(m, limits.effectiveContextMemoryBytes, MetalExecutor.inProcessMemReserve, MetalExecutor.inProcessMemRelease, scopePtr)
+         ctx.msg = m
+         return m
+     }
+@@ -572,7 +588,7 @@ final class MetalExecutor {
+         let scope = ensureBlobScope(ctx, deviceQueue: deviceQueue)
+         let mv = mtlvexec_new(MetalExecutor.blobLookup, Unmanaged.passUnretained(scope).toOpaque(), ctx.msgQueue,
+                               UInt32(limits.maxObjectsPerContext), UInt32(limits.maxInFlightPerContext))!
+-        mtlvexec_set_memory_budget(mv, limits.maxBlobBytes)
++        mtlvexec_set_memory_budget(mv, limits.effectiveContextMemoryBytes)
+         ctx.mtlv = mv
+         return mv
+     }
+diff --git a/Sources/ContainerMetalGPU/MetalGPUExtension.swift b/Sources/ContainerMetalGPU/MetalGPUExtension.swift
+index c9ec7a4..2fb252f 100644
+--- a/Sources/ContainerMetalGPU/MetalGPUExtension.swift
++++ b/Sources/ContainerMetalGPU/MetalGPUExtension.swift
+@@ -46,7 +46,10 @@ public final class MetalGPUExtension: VZInstanceExtension, @unchecked Sendable {
+ 
+     public init(
+         sharedMemoryBytes: UInt64 = MetalGPUExtension.defaultSharedMemoryBytes,
+-        memoryBudgetBytes: UInt64? = nil
++        memoryBudgetBytes: UInt64? = nil,
++        contextMemoryBudgetBytes: UInt64? = nil,
++        contextApertureBytes: UInt64? = nil,
++        contextBlobLimit: Int? = nil
+     ) throws {
+         guard let device = MTLCreateSystemDefaultDevice() else { throw ProtocolError("no Metal device") }
+         var limits = Limits.defaults(for: device)
+@@ -56,6 +59,24 @@ public final class MetalGPUExtension: VZInstanceExtension, @unchecked Sendable {
+             }
+             limits.maxBlobBytes = memoryBudgetBytes
+         }
++        if let contextMemoryBudgetBytes {
++            guard contextMemoryBudgetBytes > 0 else {
++                throw ContainerizationError(.invalidArgument, message: "gpu-ctx-memory must be greater than 0")
++            }
++            limits.maxBytesPerContext = contextMemoryBudgetBytes
++        }
++        if let contextApertureBytes {
++            guard contextApertureBytes > 0 else {
++                throw ContainerizationError(.invalidArgument, message: "gpu-ctx-aperture must be greater than 0")
++            }
++            limits.maxApertureBytesPerContext = contextApertureBytes
++        }
++        if let contextBlobLimit {
++            guard contextBlobLimit > 0 else {
++                throw ContainerizationError(.invalidArgument, message: "gpu-ctx-blobs must be greater than 0")
++            }
++            limits.maxBlobsPerContext = contextBlobLimit
++        }
+         // launchd starts the runtime helper with 256 open files; every blob and executor holds one.
+         try raiseFileLimit(for: limits)
+         self.gpu = try MetalVirtioGPU(shmSize: sharedMemoryBytes, limits: limits)
+@@ -78,7 +99,8 @@ public final class MetalGPUExtension: VZInstanceExtension, @unchecked Sendable {
+             throw ContainerizationError(.invalidArgument, message: "\(error)")
+         }
+         config.customVirtioDevices.append(gpu.makeConfiguration())
+-        log("gpu: attached Metal virtio-gpu device (shm=\(gpu.shmSize >> 30)GiB, mem-budget=\(Limits.formatBytes(gpu.exec.limits.maxBlobBytes)), metal=\(gpu.exec.device.name))")
++        let ctxQuota = gpu.exec.limits.contextQuotaSummary.map { ", ctx-quotas=\($0)" } ?? ""
++        log("gpu: attached Metal virtio-gpu device (shm=\(gpu.shmSize >> 30)GiB, mem-budget=\(Limits.formatBytes(gpu.exec.limits.maxBlobBytes))\(ctxQuota), metal=\(gpu.exec.device.name))")
+     }
+ 
+     public func willStop(_ instance: VZVirtualMachineInstance) async throws {
+@@ -94,16 +116,25 @@ public struct MetalGPUVirtualMachineManager: VirtualMachineManager {
+     let base: VZVirtualMachineManager
+     let sharedMemoryBytes: UInt64
+     let memoryBudgetBytes: UInt64?
++    let contextMemoryBudgetBytes: UInt64?
++    let contextApertureBytes: UInt64?
++    let contextBlobLimit: Int?
+ 
+     public init(
+         base: VZVirtualMachineManager,
+         sharedMemoryBytes: UInt64 = MetalGPUExtension.defaultSharedMemoryBytes,
+         memoryBudgetBytes: UInt64? = nil,
++        contextMemoryBudgetBytes: UInt64? = nil,
++        contextApertureBytes: UInt64? = nil,
++        contextBlobLimit: Int? = nil,
+         logger: Logger? = nil
+     ) {
+         self.base = base
+         self.sharedMemoryBytes = sharedMemoryBytes
+         self.memoryBudgetBytes = memoryBudgetBytes
++        self.contextMemoryBudgetBytes = contextMemoryBudgetBytes
++        self.contextApertureBytes = contextApertureBytes
++        self.contextBlobLimit = contextBlobLimit
+         if let logger {
+             metalGPULogSink = { line in logger.info("\(line)") }
+         }
+@@ -114,7 +145,10 @@ public struct MetalGPUVirtualMachineManager: VirtualMachineManager {
+         vmConfig.extensions.append(
+             try MetalGPUExtension(
+                 sharedMemoryBytes: sharedMemoryBytes,
+-                memoryBudgetBytes: memoryBudgetBytes
++                memoryBudgetBytes: memoryBudgetBytes,
++                contextMemoryBudgetBytes: contextMemoryBudgetBytes,
++                contextApertureBytes: contextApertureBytes,
++                contextBlobLimit: contextBlobLimit
+             )
+         )
+         return try base.create(config: StandardVMConfig(configuration: vmConfig))
+diff --git a/Sources/ContainerMetalGPU/VirtioGPU.swift b/Sources/ContainerMetalGPU/VirtioGPU.swift
+index 79fcbe1..0df2028 100644
+--- a/Sources/ContainerMetalGPU/VirtioGPU.swift
++++ b/Sources/ContainerMetalGPU/VirtioGPU.swift
+@@ -115,7 +115,8 @@ final class MetalVirtioGPU: NSObject, VZCustomVirtioDeviceConfigurationDelegate,
+         self.device = device
+         device.delegate = self
+         let regions = device.sharedMemoryRegions.map { "id=\($0.regionID) size=\($0.size >> 20)MiB" }
+-        log("gpu: device created, shm regions: \(regions), memory budget: \(Limits.formatBytes(exec.limits.maxBlobBytes)), metal: \(exec.device.name)")
++        let ctxQuota = exec.limits.contextQuotaSummary.map { ", ctx-quotas: \($0)" } ?? ""
++        log("gpu: device created, shm regions: \(regions), memory budget: \(Limits.formatBytes(exec.limits.maxBlobBytes))\(ctxQuota), metal: \(exec.device.name)")
+     }
+ 
+     // MARK: VZCustomVirtioDeviceDelegate
+@@ -325,10 +326,15 @@ final class MetalVirtioGPU: NSObject, VZCustomVirtioDeviceConfigurationDelegate,
+             log("gpu: map res \(resID) at 0x\(String(offset, radix: 16)) rejected (alignment \(page) / region)")
+             return respond(el, hdr, VGPU.respErrInvalidParameter)
+         }
++        if let refused = exec.tryReserveAperture(for: res) {
++            log("gpu: map res \(resID) ctx \(res.owner) size=\(res.size) refused: \(refused)")
++            return respond(el, hdr, VGPU.respErrOutOfMemory)
++        }
+         res.mapInFlight = true
+         region.mapMemory(res.ptr, atOffset: offset, size: UInt64(res.size)) { error in
+             res.mapInFlight = false
+             if let error {
++                res.apertureLease = nil
+                 log("gpu: mapMemory res \(resID) off=0x\(String(offset, radix: 16)) size=\(res.size) failed: \(error)")
+                 self.respond(el, hdr, VGPU.respErrUnspec)
+             } else {
+@@ -381,6 +387,7 @@ final class MetalVirtioGPU: NSObject, VZCustomVirtioDeviceConfigurationDelegate,
+                 self.pin(res)
+             } else {
+                 res.mappedOffset = nil
++                res.apertureLease = nil
+             }
+             then(error == nil)
+             self.runTransitionWaiters(res)
+diff --git a/Sources/ContainerPersistence/MachineConfig.swift b/Sources/ContainerPersistence/MachineConfig.swift
+index fccb4ac..d7248b3 100644
+--- a/Sources/ContainerPersistence/MachineConfig.swift
++++ b/Sources/ContainerPersistence/MachineConfig.swift
+@@ -62,6 +62,12 @@ public struct MachineConfig: Codable, Sendable {
+     public let gpuShmGiB: Int
+     /// Optional per-machine GPU memory budget (blobs + private executor allocations). nil = Metal's recommended working set.
+     public let gpuMemory: MemorySize?
++    /// Optional per-context GPU memory quota inside a shared VM (blobs + private allocations).
++    public let gpuCtxMemory: MemorySize?
++    /// Optional per-context shared-memory aperture quota inside a shared VM.
++    public let gpuCtxAperture: MemorySize?
++    /// Optional per-context blob count quota inside a shared VM.
++    public let gpuCtxBlobs: Int?
+ 
+     /// Default size of the GPU's shared-memory region, in GiB. 8 GiB maps whatever the guest memory.
+     public static let defaultGPUShmGiB = 8
+@@ -75,6 +81,9 @@ public struct MachineConfig: Codable, Sendable {
+         case gpu
+         case gpuShmGiB
+         case gpuMemory
++        case gpuCtxMemory
++        case gpuCtxAperture
++        case gpuCtxBlobs
+     }
+ 
+     /// Settable keys and their descriptions, for CLI help text generation.
+@@ -87,6 +96,9 @@ public struct MachineConfig: Codable, Sendable {
+         ("gpu", "<bool>", "Attach the host GPU through the Metal virtio-gpu device (true|false). Requires macOS 27 and a kernel with CONFIG_DRM_VIRTIO_GPU."),
+         ("gpu-shm", "<GiB>", "Size of the GPU's shared-memory region in GiB (1, 2, 4, 8 or 16). 16 needs memory whose size plus 2G is a multiple of 16G (14G and 30G tested). Default: 8"),
+         ("gpu-memory", "<size>", "GPU memory budget for blobs and private allocations (e.g., 4G, 512M). Empty value resets to Metal's recommended working set."),
++        ("gpu-ctx-memory", "<size>", "Per-context GPU memory quota on a shared VM (e.g., 4G, 512M). Empty value resets to uncapped beyond gpu-memory."),
++        ("gpu-ctx-aperture", "<size>", "Per-context shared-memory aperture quota on a shared VM (e.g., 4G, 2G). Empty value resets to full gpu-shm."),
++        ("gpu-ctx-blobs", "<count>", "Per-context live blob limit on a shared VM (positive integer). Empty value resets to the VM-wide limit."),
+     ]
+ 
+     public init(
+@@ -97,7 +109,10 @@ public struct MachineConfig: Codable, Sendable {
+         kernelPath: FilePath?,
+         gpu: Bool? = nil,
+         gpuShmGiB: Int? = nil,
+-        gpuMemory: MemorySize? = nil
++        gpuMemory: MemorySize? = nil,
++        gpuCtxMemory: MemorySize? = nil,
++        gpuCtxAperture: MemorySize? = nil,
++        gpuCtxBlobs: Int? = nil
+     ) throws {
+         self.cpus = cpus ?? Self.defaultCPUs
+         self.memory = memory ?? Self.defaultMemory
+@@ -107,6 +122,9 @@ public struct MachineConfig: Codable, Sendable {
+         self.gpu = gpu ?? false
+         self.gpuShmGiB = gpuShmGiB ?? Self.defaultGPUShmGiB
+         self.gpuMemory = gpuMemory
++        self.gpuCtxMemory = gpuCtxMemory
++        self.gpuCtxAperture = gpuCtxAperture
++        self.gpuCtxBlobs = gpuCtxBlobs
+ 
+         try self.validate()
+     }
+@@ -125,6 +143,9 @@ public struct MachineConfig: Codable, Sendable {
+         let gpu = try container.decodeIfPresent(Bool.self, forKey: .gpu)
+         let gpuShmGiB = try container.decodeIfPresent(Int.self, forKey: .gpuShmGiB)
+         let gpuMemory = try container.decodeIfPresent(MemorySize.self, forKey: .gpuMemory)
++        let gpuCtxMemory = try container.decodeIfPresent(MemorySize.self, forKey: .gpuCtxMemory)
++        let gpuCtxAperture = try container.decodeIfPresent(MemorySize.self, forKey: .gpuCtxAperture)
++        let gpuCtxBlobs = try container.decodeIfPresent(Int.self, forKey: .gpuCtxBlobs)
+ 
+         try self.init(
+             cpus: cpus,
+@@ -134,7 +155,10 @@ public struct MachineConfig: Codable, Sendable {
+             kernelPath: kernelPath,
+             gpu: gpu,
+             gpuShmGiB: gpuShmGiB,
+-            gpuMemory: gpuMemory)
++            gpuMemory: gpuMemory,
++            gpuCtxMemory: gpuCtxMemory,
++            gpuCtxAperture: gpuCtxAperture,
++            gpuCtxBlobs: gpuCtxBlobs)
+     }
+ 
+     public func encode(to encoder: any Encoder) throws {
+@@ -147,6 +171,9 @@ public struct MachineConfig: Codable, Sendable {
+         try container.encode(gpu, forKey: .gpu)
+         try container.encode(gpuShmGiB, forKey: .gpuShmGiB)
+         try container.encodeIfPresent(gpuMemory, forKey: .gpuMemory)
++        try container.encodeIfPresent(gpuCtxMemory, forKey: .gpuCtxMemory)
++        try container.encodeIfPresent(gpuCtxAperture, forKey: .gpuCtxAperture)
++        try container.encodeIfPresent(gpuCtxBlobs, forKey: .gpuCtxBlobs)
+     }
+ 
+     private func validate() throws {
+@@ -183,6 +210,30 @@ public struct MachineConfig: Codable, Sendable {
+                 )
+             }
+         }
++        if let gpuCtxMemory = self.gpuCtxMemory {
++            guard gpuCtxMemory.toUInt64(unit: .bytes) > 0 else {
++                throw ContainerizationError(
++                    .invalidArgument,
++                    message: "invalid gpu-ctx-memory value '\(gpuCtxMemory)'. Must be greater than 0."
++                )
++            }
++        }
++        if let gpuCtxAperture = self.gpuCtxAperture {
++            guard gpuCtxAperture.toUInt64(unit: .bytes) > 0 else {
++                throw ContainerizationError(
++                    .invalidArgument,
++                    message: "invalid gpu-ctx-aperture value '\(gpuCtxAperture)'. Must be greater than 0."
++                )
++            }
++        }
++        if let gpuCtxBlobs = self.gpuCtxBlobs {
++            guard gpuCtxBlobs > 0 else {
++                throw ContainerizationError(
++                    .invalidArgument,
++                    message: "invalid gpu-ctx-blobs value '\(gpuCtxBlobs)'. Must be a positive integer."
++                )
++            }
++        }
+     }
+ 
+     /// Validate that a GPU shared-memory region size can map in the guest's 64-bit PCI MMIO window
+@@ -245,6 +296,24 @@ extension MachineConfig {
+         } else {
+             gpuMemory = self.gpuMemory
+         }
++        let gpuCtxMemory: MemorySize?
++        if let raw = kwargs["gpu-ctx-memory"] {
++            gpuCtxMemory = raw.isEmpty ? nil : try MemorySize(raw)
++        } else {
++            gpuCtxMemory = self.gpuCtxMemory
++        }
++        let gpuCtxAperture: MemorySize?
++        if let raw = kwargs["gpu-ctx-aperture"] {
++            gpuCtxAperture = raw.isEmpty ? nil : try MemorySize(raw)
++        } else {
++            gpuCtxAperture = self.gpuCtxAperture
++        }
++        let gpuCtxBlobs: Int?
++        if let raw = kwargs["gpu-ctx-blobs"] {
++            gpuCtxBlobs = raw.isEmpty ? nil : try Self.parseInt(raw, for: "gpu-ctx-blobs")
++        } else {
++            gpuCtxBlobs = self.gpuCtxBlobs
++        }
+         // Empty string explicitly clears the kernel override; absent key leaves it unchanged.
+         let kernelPath: FilePath?
+         if let raw = kwargs["kernel"] {
+@@ -261,7 +330,10 @@ extension MachineConfig {
+             kernelPath: kernelPath,
+             gpu: gpu ?? self.gpu,
+             gpuShmGiB: gpuShmGiB ?? self.gpuShmGiB,
+-            gpuMemory: gpuMemory
++            gpuMemory: gpuMemory,
++            gpuCtxMemory: gpuCtxMemory,
++            gpuCtxAperture: gpuCtxAperture,
++            gpuCtxBlobs: gpuCtxBlobs
+         )
+     }
+ 
+diff --git a/Sources/ContainerResource/Container/ContainerConfiguration.swift b/Sources/ContainerResource/Container/ContainerConfiguration.swift
+index 2101b54..d2e7b34 100644
+--- a/Sources/ContainerResource/Container/ContainerConfiguration.swift
++++ b/Sources/ContainerResource/Container/ContainerConfiguration.swift
+@@ -54,6 +54,12 @@ public struct ContainerConfiguration: Sendable, Codable {
+     public var gpuShmGiB: Int = 8
+     /// Optional per-container GPU memory budget in bytes (nil = Metal's recommended working set).
+     public var gpuMemoryBytes: UInt64? = nil
++    /// Optional per-context GPU memory quota in bytes (nil = bounded only by gpuMemoryBytes).
++    public var gpuCtxMemoryBytes: UInt64? = nil
++    /// Optional per-context shared-memory aperture quota in bytes (nil = full gpuShmGiB).
++    public var gpuCtxApertureBytes: UInt64? = nil
++    /// Optional per-context live blob count quota (nil = VM-wide limit).
++    public var gpuCtxBlobs: Int? = nil
+     /// Enable SSH agent socket forwarding from host to container.
+     public var ssh: Bool = false
+     /// Whether to mount the rootfs as read-only.
+@@ -98,6 +104,9 @@ public struct ContainerConfiguration: Sendable, Codable {
+         case gpu
+         case gpuShmGiB
+         case gpuMemoryBytes
++        case gpuCtxMemoryBytes
++        case gpuCtxApertureBytes
++        case gpuCtxBlobs
+         case ssh
+         case readOnly
+         case useInit
+@@ -139,6 +148,9 @@ public struct ContainerConfiguration: Sendable, Codable {
+         gpu = try container.decodeIfPresent(Bool.self, forKey: .gpu) ?? false
+         gpuShmGiB = try container.decodeIfPresent(Int.self, forKey: .gpuShmGiB) ?? 8
+         gpuMemoryBytes = try container.decodeIfPresent(UInt64.self, forKey: .gpuMemoryBytes)
++        gpuCtxMemoryBytes = try container.decodeIfPresent(UInt64.self, forKey: .gpuCtxMemoryBytes)
++        gpuCtxApertureBytes = try container.decodeIfPresent(UInt64.self, forKey: .gpuCtxApertureBytes)
++        gpuCtxBlobs = try container.decodeIfPresent(Int.self, forKey: .gpuCtxBlobs)
+         ssh = try container.decodeIfPresent(Bool.self, forKey: .ssh) ?? false
+         readOnly = try container.decodeIfPresent(Bool.self, forKey: .readOnly) ?? false
+         useInit = try container.decodeIfPresent(Bool.self, forKey: .useInit) ?? false
+diff --git a/Sources/Services/ContainerAPIService/Client/Flags.swift b/Sources/Services/ContainerAPIService/Client/Flags.swift
+index 6a3af5e..a870496 100644
+--- a/Sources/Services/ContainerAPIService/Client/Flags.swift
++++ b/Sources/Services/ContainerAPIService/Client/Flags.swift
+@@ -397,6 +397,24 @@ public struct Flags {
+         )
+         public var gpuMemory: String?
+ 
++        @Option(
++            name: .long,
++            help: "Per-context GPU memory quota on a shared VM (e.g., 4g, 512m). Default: uncapped beyond --gpu-memory"
++        )
++        public var gpuCtxMemory: String?
++
++        @Option(
++            name: .long,
++            help: "Per-context shared-memory aperture quota on a shared VM (e.g., 4g, 2g). Default: full --gpu-shm"
++        )
++        public var gpuCtxAperture: String?
++
++        @Option(
++            name: .long,
++            help: "Per-context live blob limit on a shared VM (positive integer). Default: VM-wide limit"
++        )
++        public var gpuCtxBlobs: Int?
++
+         @Option(name: [.customLong("volume"), .short], help: "Bind mount a volume into the container")
+         public var volumes: [String] = []
+ 
+@@ -426,6 +444,42 @@ public struct Flags {
+                     throw ValidationError("invalid `--gpu-memory` '\(gpuMemory)': must be greater than 0")
+                 }
+             }
++            if let gpuCtxMemory {
++                if gpus == nil {
++                    throw ValidationError("`--gpu-ctx-memory` requires `--gpus`")
++                }
++                let bytes: UInt64
++                do {
++                    bytes = try Parser.memoryStringAsBytes(gpuCtxMemory)
++                } catch {
++                    throw ValidationError("invalid `--gpu-ctx-memory` '\(gpuCtxMemory)': \(error)")
++                }
++                guard bytes > 0 else {
++                    throw ValidationError("invalid `--gpu-ctx-memory` '\(gpuCtxMemory)': must be greater than 0")
++                }
++            }
++            if let gpuCtxAperture {
++                if gpus == nil {
++                    throw ValidationError("`--gpu-ctx-aperture` requires `--gpus`")
++                }
++                let bytes: UInt64
++                do {
++                    bytes = try Parser.memoryStringAsBytes(gpuCtxAperture)
++                } catch {
++                    throw ValidationError("invalid `--gpu-ctx-aperture` '\(gpuCtxAperture)': \(error)")
++                }
++                guard bytes > 0 else {
++                    throw ValidationError("invalid `--gpu-ctx-aperture` '\(gpuCtxAperture)': must be greater than 0")
++                }
++            }
++            if let gpuCtxBlobs {
++                if gpus == nil {
++                    throw ValidationError("`--gpu-ctx-blobs` requires `--gpus`")
++                }
++                guard gpuCtxBlobs > 0 else {
++                    throw ValidationError("invalid `--gpu-ctx-blobs` '\(gpuCtxBlobs)': must be greater than 0")
++                }
++            }
+             if dnsDisabled {
+                 let hasDNSConfig =
+                     !dns.nameservers.isEmpty
+diff --git a/Sources/Services/ContainerAPIService/Client/Utility.swift b/Sources/Services/ContainerAPIService/Client/Utility.swift
+index 98afcad..c9cfaf6 100644
+--- a/Sources/Services/ContainerAPIService/Client/Utility.swift
++++ b/Sources/Services/ContainerAPIService/Client/Utility.swift
+@@ -86,6 +86,9 @@ public struct Utility {
+             defaultMemory: containerSystemConfig.container.memory
+         )
+         var gpuMemoryBytes: UInt64?
++        var gpuCtxMemoryBytes: UInt64?
++        var gpuCtxApertureBytes: UInt64?
++        var gpuCtxBlobs: Int?
+         if management.gpus != nil {
+             try MachineConfig.validateGPUShm(
+                 shmGiB: management.gpuShm ?? MachineConfig.defaultGPUShmGiB,
+@@ -98,6 +101,26 @@ public struct Utility {
+                 }
+                 gpuMemoryBytes = bytes
+             }
++            if let rawCtxMemory = management.gpuCtxMemory {
++                let bytes = try Parser.memoryStringAsBytes(rawCtxMemory)
++                guard bytes > 0 else {
++                    throw ContainerizationError(.invalidArgument, message: "invalid --gpu-ctx-memory '\(rawCtxMemory)': must be greater than 0")
++                }
++                gpuCtxMemoryBytes = bytes
++            }
++            if let rawCtxAperture = management.gpuCtxAperture {
++                let bytes = try Parser.memoryStringAsBytes(rawCtxAperture)
++                guard bytes > 0 else {
++                    throw ContainerizationError(.invalidArgument, message: "invalid --gpu-ctx-aperture '\(rawCtxAperture)': must be greater than 0")
++                }
++                gpuCtxApertureBytes = bytes
++            }
++            if let count = management.gpuCtxBlobs {
++                guard count > 0 else {
++                    throw ContainerizationError(.invalidArgument, message: "invalid --gpu-ctx-blobs '\(count)': must be greater than 0")
++                }
++                gpuCtxBlobs = count
++            }
+         }
+ 
+         let scheme = try RequestScheme(registry.scheme)
+@@ -220,6 +243,9 @@ public struct Utility {
+         config.gpu = management.gpus != nil
+         config.gpuShmGiB = management.gpuShm ?? MachineConfig.defaultGPUShmGiB
+         config.gpuMemoryBytes = gpuMemoryBytes
++        config.gpuCtxMemoryBytes = gpuCtxMemoryBytes
++        config.gpuCtxApertureBytes = gpuCtxApertureBytes
++        config.gpuCtxBlobs = gpuCtxBlobs
+ 
+         // Parse network specifications with properties
+         let parsedNetworks = try management.networks.map { try Parser.network($0) }
+diff --git a/Sources/Services/MachineAPIService/Server/MachinesService.swift b/Sources/Services/MachineAPIService/Server/MachinesService.swift
+index f8a65e2..2213a34 100644
+--- a/Sources/Services/MachineAPIService/Server/MachinesService.swift
++++ b/Sources/Services/MachineAPIService/Server/MachinesService.swift
+@@ -368,6 +368,9 @@ public actor MachinesService {
+             config.gpu = bootConfig.gpu
+             config.gpuShmGiB = bootConfig.gpuShmGiB
+             config.gpuMemoryBytes = bootConfig.gpuMemory?.toUInt64(unit: .bytes)
++            config.gpuCtxMemoryBytes = bootConfig.gpuCtxMemory?.toUInt64(unit: .bytes)
++            config.gpuCtxApertureBytes = bootConfig.gpuCtxAperture?.toUInt64(unit: .bytes)
++            config.gpuCtxBlobs = bootConfig.gpuCtxBlobs
+             config.resources.cpus = bootConfig.cpus
+             config.resources.cpuOverhead = 0
+             config.resources.memoryInBytes = bootConfig.memory.toUInt64(unit: .bytes)
+diff --git a/Sources/Services/RuntimeLinux/Server/RuntimeService.swift b/Sources/Services/RuntimeLinux/Server/RuntimeService.swift
+index 99223a9..a3830ba 100644
+--- a/Sources/Services/RuntimeLinux/Server/RuntimeService.swift
++++ b/Sources/Services/RuntimeLinux/Server/RuntimeService.swift
+@@ -194,10 +194,22 @@ public actor RuntimeService {
+                 if let budget = config.gpuMemoryBytes, budget == 0 {
+                     throw ContainerizationError(.invalidArgument, message: "gpu-memory must be greater than 0")
+                 }
++                if let ctxMem = config.gpuCtxMemoryBytes, ctxMem == 0 {
++                    throw ContainerizationError(.invalidArgument, message: "gpu-ctx-memory must be greater than 0")
++                }
++                if let ctxAp = config.gpuCtxApertureBytes, ctxAp == 0 {
++                    throw ContainerizationError(.invalidArgument, message: "gpu-ctx-aperture must be greater than 0")
++                }
++                if let ctxBlobs = config.gpuCtxBlobs, ctxBlobs <= 0 {
++                    throw ContainerizationError(.invalidArgument, message: "gpu-ctx-blobs must be greater than 0")
++                }
+                 vmm = MetalGPUVirtualMachineManager(
+                     base: baseVMM,
+                     sharedMemoryBytes: UInt64(config.gpuShmGiB) << 30,
+                     memoryBudgetBytes: config.gpuMemoryBytes,
++                    contextMemoryBudgetBytes: config.gpuCtxMemoryBytes,
++                    contextApertureBytes: config.gpuCtxApertureBytes,
++                    contextBlobLimit: config.gpuCtxBlobs,
+                     logger: self.log)
+             } else {
+                 vmm = baseVMM
+-- 
+2.54.0 (Apple Git-157)
+

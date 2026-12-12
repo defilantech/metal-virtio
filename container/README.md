@@ -1,7 +1,7 @@
 # apple/container with `--gpus`
 
 The metal-virtio device running inside apple/container instead of the standalone VZ host in
-`host/`. Seven patches against apple/container **1.7.1** (`a15b4609`, which pins containerization
+`host/`. Eight patches against apple/container **1.7.1** (`a15b4609`, which pins containerization
 **0.54.0**). Prototype.
 
 ## What the patches do
@@ -83,6 +83,16 @@ The metal-virtio device running inside apple/container instead of the standalone
   (buffers, textures, heaps, acceleration structures, tensors) against the budget, clamps the
   working-set size reported to guests (`caps`, `MEMORY_INFO`, `recommendedMaxWorkingSetSize`), and
   logs the configured budget at device attach and context creation.
+
+`0008` adds per-context GPU memory, shared-aperture, and blob-count quotas for shared node VMs:
+
+- Adds `--gpu-ctx-memory <size>`, `--gpu-ctx-aperture <size>`, and `--gpu-ctx-blobs <count>` to
+  `container run/create` and `container machine create`, plus `gpu-ctx-memory`, `gpu-ctx-aperture`,
+  and `gpu-ctx-blobs` to `container machine set` (empty value resets to uncapped beyond VM limits).
+- Enforces per-context GPU memory (blobs + private `metal-cpp` allocations), blob count, and live
+  shared-memory aperture mappings (returning `VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY` on map overflow),
+  keyed by context generation so lingering resources from a destroyed context never charge a
+  recreated one.
 
 The guest needs a kernel with `CONFIG_DRM_VIRTIO_GPU`; container's default kernel (Kata's) doesn't
 have it. See [../kernel](../kernel).

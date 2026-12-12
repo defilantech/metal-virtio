@@ -73,8 +73,12 @@ Full tables in [docs/poc-results.md](../docs/poc-results.md#overnight-run-2026-1
 - `test-backend-ops` in a `--gpus` container: identical to native (19,206 OK, 0 failed).
 - Multiple pods can share one node's device (set `count: 2` or higher on the device plugin): each
   pod's `mtlv` context runs in its own sandboxed `mvgpu-exec` process with its own GPU address
-  space. An inference pod needs little guest CPU or RAM because weights live in host memory outside
-  the guest.
+  space. Set `gpu-ctx-memory`, `gpu-ctx-aperture`, and/or `gpu-ctx-blobs` on the container machine
+  so one pod cannot exhaust the VM's GPU memory or shared-memory window for co-located pods (checked
+  by `k8s/bench/quotas.sh`). Note that quotas apply per DRM context (`open("/dev/dri/renderD128")`),
+  not per Kubernetes pod; preventing a hostile unprivileged pod from opening multiple contexts to
+  multiply its share requires pod-level identity or mediation (tracked in issue #33). An inference
+  pod needs little guest CPU or RAM because weights live in host memory outside the guest.
 - Context up to 98304 fits the 8 GiB window for the 27B; 131072 fails cleanly at startup.
 
 Operational notes:

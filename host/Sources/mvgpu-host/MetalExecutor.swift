@@ -35,6 +35,8 @@ final class MetalExecutor {
         /// Offset of the live guest mapping (exactly `size` bytes), if any. While this is set the
         /// pages must not be freed: the guest can still reach them.
         var mappedOffset: UInt64?
+        /// Holds the per-context aperture quota reservation while this resource is mapped or mapping.
+        var apertureLease: ApertureLease?
         var mapInFlight = false
         var unmapInFlight = false
         /// Run once the in-flight map or unmap completes.
@@ -120,9 +122,11 @@ final class MetalExecutor {
     }
 
     let limits: Limits
-    /// Blob bytes and count, against limits.maxBlobBytes and limits.maxBlobs: held until each blob's memory
-    /// is freed in both the device and any executor that mapped it.
+    /// Blob bytes and count, against limits.maxBlobBytes and limits.maxBlobs (and per-context quotas
+    /// when configured): held until each blob or private allocation is freed.
     let budget = BlobBudget()
+    /// Live host-visible shared-memory aperture mappings, bounded per context when configured.
+    let apertureBudget = ApertureBudget()
     var blobBytes: UInt64 { budget.bytes }
 
     /// Used only for read-only device capability queries (capsData, default limits) and MVGPU_EXEC=inprocess.
@@ -149,14 +153,15 @@ final class MetalExecutor {
         var w = Writer()
         w.u32(MV.magic)
         w.u32(MV.capsetVersion)
-        w.u64(shmSize)
+        let effectiveShm = limits.maxApertureBytesPerContext.map { min(shmSize, $0) } ?? shmSize
+        w.u64(effectiveShm)
         w.u32(UInt32(pageSize))
         w.u32(MV.maxBuffers)
         var name = Data(device.name.utf8.prefix(127))
         name.append(Data(count: 128 - name.count))
         w.append(name)
         w.u64(UInt64(device.maxBufferLength))
-        w.u64(min(device.recommendedMaxWorkingSetSize, limits.maxBlobBytes))
+        w.u64(min(device.recommendedMaxWorkingSetSize, limits.effectiveContextMemoryBytes))
         w.u64(UInt64(device.maxThreadgroupMemoryLength))
         w.u32(device.hasUnifiedMemory ? 1 : 0)
         w.u32(UInt32(device.location.rawValue))
@@ -179,8 +184,8 @@ final class MetalExecutor {
         guard resources[id] == nil else { throw ProtocolError("resource \(id) exists") }
         guard let ownerCtx = contexts[owner] else { throw ProtocolError("blob \(id) for context \(owner), which does not exist") }
         guard size > 0, size % pageSize == 0 else { throw ProtocolError("size \(size) not a multiple of \(pageSize)") }
-        if let refused = budget.reserve(UInt64(size), within: limits) { throw ProtocolError(refused) }
-        let lease = BlobLease(size: UInt64(size), budget: budget)
+        if let refused = budget.reserve(UInt64(size), ownerGen: ownerCtx.gen, within: limits) { throw ProtocolError(refused) }
+        let lease = BlobLease(size: UInt64(size), budget: budget, ownerGen: ownerCtx.gen)
         // Shared memory rather than anonymous: the owning context's executor process maps the same
         // pages (handed over by descriptor) while this process maps them into the guest window.
         let fd = exec_shm_create(size)
@@ -197,6 +202,17 @@ final class MetalExecutor {
         resources[id] = Resource(id: id, ptr: p, size: size, owner: owner, ownerGen: ownerCtx.gen, fd: fd, lease: lease)
         stats.resourcesCreated += 1
         stats.bytesAllocated += size
+    }
+
+    /// Reserves `res.size` bytes against the owning context's aperture quota before mapping it into
+    /// the host-visible PCI BAR. Returns nil on success (attaching `res.apertureLease`), or the
+    /// refusal reason if the context's aperture quota would be exceeded.
+    func tryReserveAperture(for res: Resource) -> String? {
+        if let refused = apertureBudget.reserve(UInt64(res.size), ownerGen: res.ownerGen, within: limits) {
+            return refused
+        }
+        res.apertureLease = ApertureLease(size: UInt64(res.size), ownerGen: res.ownerGen, budget: apertureBudget)
+        return nil
     }
 
     func resource(_ id: UInt32) -> Resource? { resources[id] }
@@ -390,7 +406,7 @@ final class MetalExecutor {
         let t0 = DispatchTime.now().uptimeNanoseconds
         do {
             let ex = try ExecutorProcess(path: MetalExecutor.executorPath, ctxID: ctx.id, deviceQueue: deviceQueue, owner: self)
-            ex.configureMemoryBudget(limits.maxBlobBytes)
+            ex.configureMemoryBudget(limits.effectiveContextMemoryBytes)
             ctx.exec = ex
             log(String(format: "ctx %u executor started (pid %d) in %.1f ms", ctx.id, ex.pid,
                        Double(DispatchTime.now().uptimeNanoseconds - t0) / 1e6))
@@ -424,12 +440,12 @@ final class MetalExecutor {
             ex.answerMemory(request: request, lease: nil)
             return
         }
-        if let refused = budget.reserveMemory(size, within: limits) {
+        if let refused = budget.reserveMemory(size, ownerGen: ctx.gen, within: limits) {
             log("ctx \(ex.ctxID) private GPU allocation of \(Limits.formatBytes(size)) refused: \(refused)")
             ex.answerMemory(request: request, lease: nil)
             return
         }
-        let lease = BlobLease(size: size, budget: budget, countsBlob: false)
+        let lease = BlobLease(size: size, budget: budget, countsBlob: false, ownerGen: ctx.gen)
         ex.answerMemory(request: request, lease: lease)
     }
 
@@ -537,11 +553,11 @@ final class MetalExecutor {
         guard let user else { return 0 }
         let scope = Unmanaged<BlobScope>.fromOpaque(user).takeUnretainedValue()
         let exec = scope.exec
-        if let refused = exec.budget.reserveMemory(size, within: exec.limits) {
+        if let refused = exec.budget.reserveMemory(size, ownerGen: scope.ctxGen, within: exec.limits) {
             log("ctx \(scope.ctxID) private GPU allocation of \(Limits.formatBytes(size)) refused: \(refused)")
             return 0
         }
-        let lease = BlobLease(size: size, budget: exec.budget, countsBlob: false)
+        let lease = BlobLease(size: size, budget: exec.budget, countsBlob: false, ownerGen: scope.ctxGen)
         inProcessLeaseLock.lock()
         let id = inProcessNextLease
         inProcessNextLease += 1
@@ -562,7 +578,7 @@ final class MetalExecutor {
         let scope = ensureBlobScope(ctx, deviceQueue: deviceQueue)
         let scopePtr = Unmanaged.passUnretained(scope).toOpaque()
         let m = msgexec_new(MetalExecutor.blobLookup, scopePtr, ctx.msgQueue)!
-        msgexec_set_memory_budget(m, limits.maxBlobBytes, MetalExecutor.inProcessMemReserve, MetalExecutor.inProcessMemRelease, scopePtr)
+        msgexec_set_memory_budget(m, limits.effectiveContextMemoryBytes, MetalExecutor.inProcessMemReserve, MetalExecutor.inProcessMemRelease, scopePtr)
         ctx.msg = m
         return m
     }
@@ -572,7 +588,7 @@ final class MetalExecutor {
         let scope = ensureBlobScope(ctx, deviceQueue: deviceQueue)
         let mv = mtlvexec_new(MetalExecutor.blobLookup, Unmanaged.passUnretained(scope).toOpaque(), ctx.msgQueue,
                               UInt32(limits.maxObjectsPerContext), UInt32(limits.maxInFlightPerContext))!
-        mtlvexec_set_memory_budget(mv, limits.maxBlobBytes)
+        mtlvexec_set_memory_budget(mv, limits.effectiveContextMemoryBytes)
         ctx.mtlv = mv
         return mv
     }
