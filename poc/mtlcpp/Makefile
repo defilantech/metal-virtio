@@ -24,7 +24,10 @@ $(OUT)/msgsend.o: runtime/msgsend_aarch64.S | $(OUT)
 $(OUT)/transport.o: runtime/transport_virtio.cpp runtime/mtlcpp_runtime.h runtime/mtlcpp_wire.h | $(OUT)
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
-$(OUT)/libmtlcpp.a: $(OUT)/runtime.o $(OUT)/msgsend.o $(OUT)/transport.o
+$(OUT)/objc_c_api.o: runtime/objc_c_api.cpp runtime/mtlcpp_runtime.h | $(OUT)
+	$(CXX) $(CXXFLAGS) -c -o $@ $<
+
+$(OUT)/libmtlcpp.a: $(OUT)/runtime.o $(OUT)/msgsend.o $(OUT)/transport.o $(OUT)/objc_c_api.o
 	ar rcs $@ $^
 
 $(OUT)/compile_all: tests/compile_all.cpp $(OUT)/libmtlcpp.a

@@ -1,6 +1,7 @@
 // Guest runtime for Apple's metal-cpp on Linux. See mtlcpp_runtime.h.
 #include "mtlcpp_runtime.h"
 
+#include <objc/message.h>
 #include <time.h>
 
 #include <atomic>
@@ -601,6 +602,36 @@ static void dispatch(mtlcpp_regs* r) {
     const int      is_class = magic == kMagicClass;
     const char*    cls = is_class ? ((const objc_class*)self)->cxx_name
                                   : (magic == kMagicObject ? recv_proxy->cxx_class : nullptr);
+    // Direct ObjC Foundation helpers used by non-metal-cpp clients (such as TensorFold).
+    if (is_class && cls && !strcmp(cls, "NS::ProcessInfo") && !strcmp(sel->name, "processInfo")) {
+        static Proxy k_proc_info = {nullptr, kMagicObject, 0, "NS::ProcessInfo", {1 << 30}, nullptr, 0, -1, nullptr, {0}};
+        r->x[0] = (uint64_t)&k_proc_info;
+        return;
+    }
+    if (!is_class && cls && !strcmp(cls, "NS::ProcessInfo") && !strcmp(sel->name, "operatingSystemVersion")) {
+        int64_t* out = (int64_t*)r->x[8];
+        if (out) {
+            out[0] = 27;
+            out[1] = 2;
+            out[2] = 1;
+        }
+        return;
+    }
+    if (!is_class && cls && !strcmp(cls, "NS::String") && !strcmp(sel->name, "initWithBytes:length:encoding:")) {
+        const char*    bytes = (const char*)r->x[gi + 2];
+        const size_t   len = (size_t)r->x[gi + 3];
+        const uint64_t enc = r->x[gi + 4];
+        std::string    tmp(bytes ? bytes : "", bytes ? len : 0);
+        static SEL     s_rel = sel_registerName("release");
+        ((void (*)(id, SEL))objc_msgSend)((id)self, s_rel);
+        static Class s_nsstr = objc_lookUpClass("NSString");
+        static SEL   s_cstr = sel_registerName("stringWithCString:encoding:");
+        static SEL   s_ret = sel_registerName("retain");
+        id           s = ((id (*)(id, SEL, const char*, uint64_t))objc_msgSend)((id)s_nsstr, s_cstr, tmp.c_str(), enc);
+        if (s) ((id (*)(id, SEL))objc_msgSend)(s, s_ret);
+        r->x[0] = (uint64_t)s;
+        return;
+    }
     const Resolved*   res = resolve(cls, sel->name, is_class);
     const mtlcpp_sig* sig = res->sig;
     if (!sig) {

@@ -97,6 +97,7 @@ worked or not.
 | MLX on its Metal backend (M6) | its check program prints exactly what it prints natively, 100 runs of 100 |
 | A model on MLX | SmolLM2-360M (C++): the same 32 greedy tokens and first-step logits as native; 9.4 ms per token vs 5.85 ms native |
 | Python `mlx` + `mlx-lm` in a Linux container (M6) | `poc/mlx/test_python_mlx.py` (matmul, 4-bit QMM, RMSNorm/RoPE/SDPA, FFT, `mx.compile`, custom `metal_kernel`, `mlx.nn` autograd) is byte-identical to native; `mlx-community/Qwen3-8B-4bit` generates at 33.36 t/s vs 34.14 t/s native (97.7%) |
+| `Qwen4-35B-A3B-8bit` (55.8 GiB) past the 8 GiB PCI BAR in a 16 GB Linux container (M5 Max) | TensorFold 1.4.2 (Linux arm64 Metal over `libmtlcpp.a`): **98.44 t/s** end-to-end vs **101.23 t/s** native (**97.2%**), token-for-token identical, 63.9 GiB wired on Metal, 807 MB PCI BAR used, 344 MB guest RSS. Python MLX (`mlx-vlm 0.8.4`): 60.96 GB peak GPU memory, 258 MB guest RSS, 25.25 t/s default / 38.83 t/s with `MLX_MAX_MB_PER_BUFFER=500` vs 67.35 t/s native ([docs/poc-results.md](docs/poc-results.md)) |
 | metal-cpp conformance | compute, textures (BC, ETC2/EAC, ASTC), render, argument buffers, events, heaps, completion handlers, threads, Metal 4 queues: output identical to native |
 | apple/container | `container run --gpus all` with five patches on 1.7.1; `test-backend-ops` identical to native |
 | Long context, M5 Max | Qwen4-35B-A3B UD-Q4_K_XL (with MTP drafting and its vision projector) serves at a 524,288-token context from an LLMKube pod on a 30 GiB `container machine` with a 16 GiB region; `llama-bench` in the pod: generation 95 to 97% of native, prefill 88% at depth 0 and 97% at a 32K depth ([docs/poc-results.md](docs/poc-results.md)) |
@@ -238,11 +239,15 @@ bin/container run --rm --gpus all --kernel /path/to/vmlinux-arm64-gpu \
   pressure"). `kernel/` ships `16k.fragment` to build 16K kernels (`vmlinux-arm64-gpu-16k`,
   `vmlinux-arm64-gpu-k8s-16k`), and releases include both 4K and 16K builds.
 - **Not 1:1 yet on the metal-cpp path:** presentation, MetalFX, APIs that reach host files, processes
-  or Mach ports (refused by design), `newBufferWithBytesNoCopy` over guest memory, and Metal 4 render
-  and machine-learning encoders (untested). Small shared buffers report a 16 KiB `allocatedSize`.
-- **Other engines.** TensorFold doesn't run in the guest: its Metal backend drives Metal through the
-  Objective-C runtime and uses indirect command buffers, residency sets, shared events, counter
-  sampling and the ANE, which `mtlv` doesn't forward. I haven't tried it on the metal-cpp path.
+  or Mach ports (refused by design), `newBufferWithBytesNoCopy` with a custom deallocator block, and
+  Metal 4 render and machine-learning encoders (untested). Small shared buffers report a 16 KiB
+  `allocatedSize`.
+- **Other engines.** TensorFold runs in a Linux arm64 container over the metal-cpp / ObjC C-API
+  runtime (`poc/mtlcpp/runtime/objc_c_api.cpp`): on Apple M5 Max, TensorFold 1.4.2 serves
+  `Qwen4-35B-A3B-8bit` (55.8 GiB weights, 63.9 GiB wired on Metal) inside a 16 GB RAM Linux
+  container with an 8 GiB PCI BAR at **98.44 t/s vs 101.23 t/s native (97.2%)** and identical
+  greedy output, using 807 MB of the PCI BAR and 344 MB guest RSS. Optional macOS-only paths
+  (Apple Neural Engine via `IOSurface` and GPU timestamp counter sampling) fall back cleanly.
 - **Small models pay for the boundary:** about 4 to 5% on generation for Qwen3-0.6B (2.6 ms per
   token), within noise from 8B up.
 - **Compute isolation on shared GPU nodes:** per-context `mvgpu-exec` processes isolate GPU memory,

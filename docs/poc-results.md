@@ -614,3 +614,55 @@ runtime that forwards every Metal message to the host generically (plan, method 
   synchronous call), 6% on the 100-dispatch loop, and 38 ms when a guest process starts its
   executor ([results/2026-11-13-m6/metal-cpp-bench/](results/2026-11-13-m6/metal-cpp-bench), the
   `executor-*` folders).
+
+## 60 GB Qwen4-35B-A3B-8bit past the PCI BAR: MLX and TensorFold in a 16 GB container (M5 Max, 2026-12-12)
+
+Apple M5 Max (128 GB unified memory, `recommendedMaxWorkingSetSize` 107.5 GiB, macOS 27.2.1),
+apple/container 1.7.1 with all 12 patches (`0001` through `0012`, including `MsgExec` fast-path
+dispatch and Tier-2 host-backed buffer transfers), Linux arm64 guest (`vmlinux-arm64-gpu`, 8 vCPU,
+16 GB RAM, default 8 GiB PCI BAR).
+
+Model: `Qwen4-35B-A3B-8bit`, locally quantized from BF16 `Qwen/Qwen4-35B-A3B` with
+`mlx_vlm convert -q --q-bits 8 --q-group-size 64` (8.560 bits/weight, 55.8 GiB on disk /
+59.89 GB loaded GPU weights across 3,263 tensors: 945 tensors / 59.16 GB > 4 MiB in Tier-2
+host-backed Metal memory, and 2,318 tensors / 0.72 GB <= 4 MiB in Tier-1 direct SHM).
+
+### Parity check
+
+`poc/mlx/test_python_mlx.py` (matmul + softmax, 4-bit quantized matmul, fused RMSNorm/RoPE/SDPA,
+rfft, `mx.compile`, custom `mx.fast.metal_kernel`, `mlx.nn` autograd) matched native macOS M5 Max
+byte-for-byte in both default Tier-1/2 mode and forced 100% Tier-2 (`MTLCPP_DIRECT_SHM_MAX_MB=0`).
+
+### Throughput (44 prompt tokens, 128 output tokens, `temperature=0.0`, 3 runs)
+
+| Engine | Environment | Load | Warmed Gen | vs Native | Wall (44p+128g) | GPU Mem | PCI BAR Used | Guest RSS |
+|---|---|---|---|---|---|---|---|---|
+| **TensorFold 1.4.2** | Native macOS | 8.2 s | **101.23 t/s** (end-to-end) | 100% | 1.264 s | 63.9 GiB wired | - | - |
+| **TensorFold 1.4.2** | Linux container (`metal-virtio`) | 60.2 s | **98.44 t/s** (end-to-end) | **97.2%** | **1.300 s** | **63.9 GiB wired** | **807 MB** | **344 MB** |
+| **MLX (`mlx-vlm 0.8.4`)** | Native macOS | 9.81 s | **67.35 t/s** | 100% | 2.01 s | 60.87 GB peak | - | - |
+| **MLX (`mlx-vlm 0.8.4`)** | Linux container (`MLX_MAX_MB=500`) | 58.34 s | **38.83 t/s** | 57.7% | 5.57 s | 60.96 GB peak | ~888 MB | 258 MB |
+| **MLX (`mlx-vlm 0.8.4`)** | Linux container (default `max_mb=50`) | 59.27 s | **25.25 t/s** | 37.5% | 6.64 s | 60.86 GB peak | 888 MB | 258 MB |
+
+Notes:
+
+- **TensorFold in a Linux container (`98.44 t/s`, 97.2% of native):** TensorFold's Zig Metal
+  backend drives Metal directly through `objc_msgSend`. Cross-compiling TensorFold (`origin/main`
+  / `1.4.2`) for `aarch64-linux-gnu` with Zig 0.17.0 (embedding `.metallib` shaders compiled by
+  `xcrun metal` on the Mac) and linking against `poc/mtlcpp/runtime` (`libmtlcpp.a` with the
+  Objective-C C-API shim in `objc_c_api.cpp`) ran unmodified against the host `MsgExec` allowlist
+  with zero host changes. Greedy output was token-for-token identical to native macOS TensorFold,
+  with 0.28 ms/token total boundary overhead (1.300 s vs 1.264 s wall).
+- **Tier-2 shadow reclamation bug found on Qwen4:** Qwen4's 20.5B-parameter Per-Layer N-gram
+  Embedding (PLE) shards are 160,003,584 bytes (not a multiple of Linux's 4 KiB page size).
+  MLX's `MetalAllocator` rounded `MTL::Buffer::length()` up to 160,006,144 bytes, so
+  `didModifyRange(0, size * itemsize)` fell 2,560 bytes short of `hb.length` and skipped
+  unmapping the guest shadow, OOM-killing a 16 GB container on shard 4. Moving `contents()` inside
+  `Load::eval_cpu`'s worker lambda and passing `mtl_buf->length()` to `didModifyRange:` fixed it
+  completely (59.89 GB loaded in 255 MB guest RSS).
+- **Why MLX Qwen4-35B-A3B trails TensorFold over virtio:** MLX's default `max_mb_per_buffer=50`
+  commits a new `MTLCommandBuffer` after every large `gather_qmm` MoE op (~337 commits/token on
+  Qwen4's 40 layers), each serializing on `flush_async()`'s single in-flight batch wait
+  (25.25 t/s). Raising `MLX_MAX_OPS_PER_BUFFER=500 MLX_MAX_MB_PER_BUFFER=500` jumped MLX to
+  38.83 t/s (+54%); raising to 4000 MB removed GPU/encoding overlap and dropped back to 25.87 t/s.
+  TensorFold's fused kernels emit far fewer command buffers and messages per token, reaching
+  98.44 t/s (97.2% of native) in the same container.
