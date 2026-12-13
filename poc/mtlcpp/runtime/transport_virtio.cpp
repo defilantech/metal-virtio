@@ -31,6 +31,8 @@
 #include "mtlcpp_runtime.h"
 #include "mtlcpp_wire.h"
 
+extern "C" int mtlcpp_dispatch_data_bytes(const void* obj, const uint8_t** out_ptr, size_t* out_len);
+
 namespace {
 
 constexpr size_t kHostPage = 16384;
@@ -52,6 +54,7 @@ enum : uint32_t {
     S_ADD_HANDLER = 1u << 17,  // a handler that only matters once the command buffer is committed
     S_NEWLIB_FILE = 1u << 18,  // newLibraryWithFile:error: rewritten to newLibraryWithData:error:
     S_GPU_ADDR = 1u << 19,     // gpuAddress: flush dirty host-backed buffer before returning GPU VA
+    S_OBJC_SPECIAL = 1u << 20, // direct ObjC C-API helpers (dispatch_data, bytesNoCopy, counter respondsToSelector)
     C_POOL = 1u << 0, C_COMMAND_BUFFER = 1u << 1,
 };
 struct SelInfo {
@@ -409,6 +412,10 @@ const SelInfo& Transport::sel_info(const char* sel) {
         {"commit", S_SEND}, {"setSignaledValue:", S_SEND},
         {"addCompletedHandler:", S_ADD_HANDLER}, {"addScheduledHandler:", S_ADD_HANDLER},
         {"newLibraryWithFile:error:", S_NEWLIB_FILE}, {"gpuAddress", S_GPU_ADDR},
+        {"newLibraryWithData:error:", S_OBJC_SPECIAL},
+        {"newBufferWithBytesNoCopy:length:options:deallocator:", S_OBJC_SPECIAL},
+        {"respondsToSelector:", S_OBJC_SPECIAL},
+        {"setSupportIndirectCommandBuffers:", S_OBJC_SPECIAL},
     };
     SelInfo info{};
     info.name = name_id(sel);
@@ -1227,6 +1234,48 @@ static int virtio_backend_locked(Transport& t, std::unique_lock<std::mutex>& g, 
     const uint32_t sf = si.flags;
     const uint32_t cf = pi->cls;
 
+    if (sf & S_OBJC_SPECIAL) {
+        if (!strcmp(sel, "newLibraryWithData:error:") && c->nargs >= 1 && c->args[0].kind[0] == '^' && c->args[0].ptr) {
+            const uint8_t* ptr = nullptr;
+            size_t         sz = 0;
+            if (mtlcpp_dispatch_data_bytes(c->args[0].ptr, &ptr, &sz)) {
+                struct BlobGuard {
+                    Blob blob;
+                    ~BlobGuard() {
+                        if (blob.bo) T().blob_destroy(blob);
+                    }
+                } lib_blob;
+                const size_t blen = sz > 0 ? sz : 1;
+                if (t.blob_create(blen, &lib_blob.blob)) return -1;
+                if (sz > 0) memcpy(lib_blob.blob.map, ptr, sz);
+                else ((uint8_t*)lib_blob.blob.map)[0] = 0;
+                mtlcpp_call lib_call = *c;
+                lib_call.backend_slot = nullptr;
+                lib_call.args[0].kind = "D";
+                const uint64_t size64 = blen;
+                memcpy(lib_call.args[0].data, &lib_blob.blob.res, 4);
+                memcpy(lib_call.args[0].data + 4, &size64, 8);
+                return virtio_backend_locked(t, g, &lib_call, ret);
+            }
+        } else if (!strcmp(sel, "newBufferWithBytesNoCopy:length:options:deallocator:") && c->nargs >= 4 &&
+                   !c->args[3].ptr) {
+            uint64_t length = 0, options = 0;
+            memcpy(&length, c->args[1].data, 8);
+            memcpy(&options, c->args[2].data, 8);
+            return new_host_buffer(c, length, options, c->args[0].ptr, ret);
+        } else if (!strcmp(sel, "respondsToSelector:") && c->nargs >= 1 && c->args[0].kind[0] == ':' &&
+                   c->args[0].ptr) {
+            const char* qsel = (const char*)c->args[0].ptr;
+            if (!strcmp(qsel, "counterSets") ||
+                !strcmp(qsel, "newCounterSampleBufferWithDescriptor:error:") ||
+                !strcmp(qsel, "supportsCounterSampling:")) {
+                memset(ret->data, 0, 8);
+                return 0;
+            }
+        } else if (!strcmp(sel, "setSupportIndirectCommandBuffers:") && c->nargs >= 1) {
+            if (!c->args[0].data[0]) return 0;  // false is the Metal default; avoid host allowlist refusal
+        }
+    }
     if ((sf & S_NEWLIB_FILE) && c->receiver_class && !c->is_class && c->nargs == 2) {
         return handle_new_library_with_file(t, g, c, ret);
     }

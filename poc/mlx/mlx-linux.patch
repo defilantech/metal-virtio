@@ -41,7 +41,7 @@ index ece8f46..8bdcc41 100644
      find_library(IOKIT_LIB IOKit)
      target_link_libraries(mlx PRIVATE ${IOKIT_LIB})
 diff --git i/mlx/backend/common/load.cpp w/mlx/backend/common/load.cpp
-index b53c924..6892bf4 100644
+index b53c924..8f14e35 100644
 --- i/mlx/backend/common/load.cpp
 +++ w/mlx/backend/common/load.cpp
 @@ -5,6 +5,9 @@
@@ -54,26 +54,40 @@ index b53c924..6892bf4 100644
  
  namespace {
  
-@@ -30,6 +33,9 @@ namespace mlx::core {
+@@ -29,12 +32,21 @@ namespace mlx::core {
+ 
  void Load::eval_cpu(const std::vector<array>& inputs, array& out) {
    out.set_data(allocator::malloc(out.nbytes()));
-   auto read_task = [out_ptr = out.data<char>(),
+-  auto read_task = [out_ptr = out.data<char>(),
++  auto read_task = [
 +#ifdef MLX_METAL_LINUX
 +                    out_buf = out.buffer().ptr(),
++#else
++                    out_ptr = out.data<char>(),
 +#endif
                      size = out.size(),
                      itemsize = out.itemsize(),
                      offset = offset_,
-@@ -49,6 +55,14 @@ void Load::eval_cpu(const std::vector<array>& inputs, array& out) {
+                     reader = reader_,
+                     swap_endianness_ = swap_endianness_]() mutable {
++#ifdef MLX_METAL_LINUX
++    auto* mtl_buf = static_cast<MTL::Buffer*>(out_buf);
++    char* out_ptr = mtl_buf ? static_cast<char*>(mtl_buf->contents()) : nullptr;
++#endif
+     reader->read(out_ptr, size * itemsize, offset);
+     if (swap_endianness_) {
+       switch (itemsize) {
+@@ -49,6 +61,15 @@ void Load::eval_cpu(const std::vector<array>& inputs, array& out) {
            break;
        }
      }
 +#ifdef MLX_METAL_LINUX
 +    // Flush Tier-2 host-backed weight buffers immediately after reading from disk so the
 +    // guest shadow mapping is reclaimed before subsequent weight tensors load.
-+    if (out_buf != nullptr && size * itemsize > 0) {
-+      static_cast<MTL::Buffer*>(out_buf)->didModifyRange(
-+          NS::Range::Make(0, size * itemsize));
++    // Pass mtl_buf->length() (rounded up to vm_page_size by MetalAllocator) so the
++    // transport recognizes a full-buffer write and unmaps the guest shadow.
++    if (mtl_buf != nullptr && size * itemsize > 0) {
++      mtl_buf->didModifyRange(NS::Range::Make(0, mtl_buf->length()));
 +    }
 +#endif
    };
