@@ -1,6 +1,6 @@
 # Pull request and main-branch checks:
 #   - actionlint on workflows and shellcheck on scripts
-#   - git am of container/*.patch onto apple/container 1.7.1 + vendored-file parity
+#   - git am of container/*.patch onto apple/container 1.8.0 + vendored-file parity
 #   - k8s/device-plugin Go tests, vet, and linux/arm64 build
 #   - poc/llama.cpp-mtlv.patch applying at poc/LLAMA_CPP_BASE_COMMIT and building llama-server on linux/arm64
 #   - host Swift package building on macOS 27
@@ -50,9 +50,9 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Apply container/*.patch onto apple/container 1.7.1 and check vendored files
+      - name: Apply container/*.patch onto apple/container 1.8.0 and check vendored files
         run: |
-          git clone --depth 1 --branch 1.7.1 https://github.com/apple/container.git container-src
+          git clone --depth 1 --branch 1.8.0 https://github.com/apple/container.git container-src
           git -C container-src -c user.name=ci -c user.email=ci@invalid am "$PWD"/container/*.patch
           scripts/check-vendored.sh container-src
 

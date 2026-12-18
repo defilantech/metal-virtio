@@ -1,8 +1,8 @@
 # apple/container with `--gpus`
 
 The metal-virtio device running inside apple/container instead of the standalone VZ host in
-`host/`. Twelve patches against apple/container **1.7.1** (`a15b4609`, which pins containerization
-**0.54.0**). Prototype.
+`host/`. Twelve patches against apple/container **1.8.0** (`762220b3`, which pins containerization
+**0.60.1**). Prototype.
 
 ## What the patches do
 
@@ -133,14 +133,18 @@ have it. See [../kernel](../kernel).
 ## Build and run
 
 ```sh
-git clone --branch 1.7.1 https://github.com/apple/container.git && cd container
+git clone --branch 1.8.0 https://github.com/apple/container.git && cd container
 git am /path/to/metal-virtio/container/*.patch
-make BUILD_CONFIGURATION=release container        # installs into ./bin and ./libexec, no sudo
+make BUILD_CONFIGURATION=release build
+make BUILD_CONFIGURATION=release DEST_DIR="$PWD/" SUDO= ALLOW_MISSING_CLUSTER_SHIM=true install  # installs into ./bin and ./libexec, no sudo
 bin/container system start --install-root "$PWD" --enable-kernel-install
 
 bin/container run --rm --gpus all --kernel /path/to/vmlinux-arm64-gpu \
   docker.io/library/debian:trixie-slim ls -l /dev/dri
 ```
+
+`ALLOW_MISSING_CLUSTER_SHIM=true` skips 1.8.0's `cluster-shim` container build (which otherwise stops
+running container services to compile a Linux binary only needed by `container cluster`).
 
 Pass `--install-root`. On a Mac that also has a stock apple/container (Homebrew, the installer),
 launchd can keep running the stock API server and plugins registered by an earlier `system start`,

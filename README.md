@@ -25,19 +25,20 @@ requirement for building it). This
 serves a small model from a Linux container on the Mac's GPU, in about the time the build takes.
 
 ```sh
-# 1. apple/container 1.7.1 with this repo's patches. Each user has one set of container services, so
+# 1. apple/container 1.8.0 with this repo's patches. Each user has one set of container services, so
 #    stop any container you already run first (`container system stop`). Don't build under
 #    ~/Documents or ~/Desktop: apple/container's BUILDING.md says network creation may fail there.
 git clone https://github.com/defilantech/metal-virtio.git
-git clone --branch 1.7.1 https://github.com/apple/container.git && cd container
+git clone --branch 1.8.0 https://github.com/apple/container.git && cd container
 git am ../metal-virtio/container/*.patch
-make BUILD_CONFIGURATION=release container        # installs into ./bin and ./libexec, no sudo
+make BUILD_CONFIGURATION=release build
+make BUILD_CONFIGURATION=release DEST_DIR="$PWD/" SUDO= ALLOW_MISSING_CLUSTER_SHIM=true install  # ./bin and ./libexec, no sudo
 bin/container system start --install-root "$PWD" --enable-kernel-install
 
 # 2. A guest kernel with virtio_gpu (built by kernel/build-gpu-kernel.sh; container's default
 #    kernel doesn't have the driver)
-curl -fLO https://github.com/defilantech/metal-virtio/releases/download/v0.1.0/vmlinux-arm64-gpu
-curl -fLO https://github.com/defilantech/metal-virtio/releases/download/v0.1.0/SHA256SUMS
+curl -fLO https://github.com/defilantech/metal-virtio/releases/download/v0.2.0/vmlinux-arm64-gpu
+curl -fLO https://github.com/defilantech/metal-virtio/releases/download/v0.2.0/SHA256SUMS
 grep ' vmlinux-arm64-gpu$' SHA256SUMS | shasum -a 256 -c -
 gh attestation verify vmlinux-arm64-gpu -R defilantech/metal-virtio   # optional: built by this repo's CI
 
@@ -67,13 +68,13 @@ Kubernetes (a `container machine` joining a cluster as a GPU worker) is in [k8s/
 it boots `vmlinux-arm64-gpu-k8s` (or `vmlinux-arm64-gpu-k8s-16k`), also in the release, which adds the
 netfilter and ipset options Calico needs.
 
-**Choosing 4K vs 16K guest kernels:** releases after `v0.1.0` ship both 4 KiB (`vmlinux-arm64-gpu`,
+**Choosing 4K vs 16K guest kernels:** releases from `v0.2.0` ship both 4 KiB (`vmlinux-arm64-gpu`,
 `vmlinux-arm64-gpu-k8s`) and 16 KiB (`vmlinux-arm64-gpu-16k`, `vmlinux-arm64-gpu-k8s-16k`) builds.
-Pick the `-16k` kernel on Macs that may push into host swap (for example 16 to 32 GB machines, or when
-running close to memory capacity): every guest crash seen under heavy host swap was on a 4K guest
-([docs/window-and-page-size.md](docs/window-and-page-size.md)). Pick the 4K kernel only if your
-container image ships a binary or allocator compiled specifically for 4 KiB pages (such as older
-`jemalloc` builds).
+Use `vmlinux-arm64-gpu` (4 KiB) for `container run` on apple/container 1.8.0: `vminitd:0.60.1` sets
+an 80 MiB `memory.high` cgroup cap on itself, which a 16 KiB page kernel exceeds during boot and
+throttles. For `container machine` VMs (which boot systemd instead of `vminitd`) and Macs that may
+push into host swap (for example 16 to 32 GB machines), pick `-16k`: every guest crash seen under
+heavy host swap was on a 4K guest ([docs/window-and-page-size.md](docs/window-and-page-size.md)).
 
 ### Tested on
 
@@ -99,7 +100,7 @@ worked or not.
 | Python `mlx` + `mlx-lm` in a Linux container (M6) | `poc/mlx/test_python_mlx.py` (matmul, 4-bit QMM, RMSNorm/RoPE/SDPA, FFT, `mx.compile`, custom `metal_kernel`, `mlx.nn` autograd) is byte-identical to native; `mlx-community/Qwen3-8B-4bit` generates at 33.36 t/s vs 34.14 t/s native (97.7%) |
 | `Qwen4-35B-A3B-8bit` (55.8 GiB) past the 8 GiB PCI BAR in a 16 GB Linux container (M5 Max) | TensorFold 1.4.2 (Linux arm64 Metal over `libmtlcpp.a`): **98.44 t/s** end-to-end vs **101.23 t/s** native (**97.2%**), token-for-token identical, 63.9 GiB wired on Metal, 807 MB PCI BAR used, 344 MB guest RSS. Python MLX (`mlx-vlm 0.8.4`): 60.96 GB peak GPU memory, 258 MB guest RSS, 25.25 t/s default / 38.83 t/s with `MLX_MAX_MB_PER_BUFFER=500` vs 67.35 t/s native ([docs/poc-results.md](docs/poc-results.md)) |
 | metal-cpp conformance | compute, textures (BC, ETC2/EAC, ASTC), render, argument buffers, events, heaps, completion handlers, threads, Metal 4 queues: output identical to native |
-| apple/container | `container run --gpus all` with five patches on 1.7.1; `test-backend-ops` identical to native |
+| apple/container | `container run --gpus all` with twelve patches on 1.8.0 (containerization 0.60.1); `test-backend-ops` identical to native |
 | Long context, M5 Max | Qwen4-35B-A3B UD-Q4_K_XL (with MTP drafting and its vision projector) serves at a 524,288-token context from an LLMKube pod on a 30 GiB `container machine` with a 16 GiB region; `llama-bench` in the pod: generation 95 to 97% of native, prefill 88% at depth 0 and 97% at a 32K depth ([docs/poc-results.md](docs/poc-results.md)) |
 | Kubernetes | a `container machine` joined my home microk8s cluster as a worker; unmodified LLMKube scheduled a model onto it, and a pod on another node called it (27.6 t/s vs 28.1 native) |
 | Isolation | a forged GPU address reads 0 of 1,024 values from another guest context's buffer on both the `mtlv` and metal-cpp paths |
@@ -196,9 +197,10 @@ apple/container with `--gpus` (details in [container/](container/README.md), the
 [k8s/join/](k8s/join/README.md)):
 
 ```sh
-git clone --branch 1.7.1 https://github.com/apple/container.git && cd container
+git clone --branch 1.8.0 https://github.com/apple/container.git && cd container
 git am /path/to/metal-virtio/container/*.patch
-make BUILD_CONFIGURATION=release container
+make BUILD_CONFIGURATION=release build
+make BUILD_CONFIGURATION=release DEST_DIR="$PWD/" SUDO= ALLOW_MISSING_CLUSTER_SHIM=true install
 bin/container system start --install-root "$PWD" --enable-kernel-install
 bin/container run --rm --gpus all --kernel /path/to/vmlinux-arm64-gpu \
   docker.io/library/debian:trixie-slim ls -l /dev/dri
@@ -315,7 +317,7 @@ not done, and how to report a problem privately. In short:
 | `poc/mlx/` | MLX on the metal-cpp runtime: the Linux patch, Mac/guest C++ and Python build scripts, `Dockerfile` + `build-image.sh` for Python `mlx` + `mlx-lm` containers, and check/model programs. |
 | `scripts/`, `poc/memcheck.c`, `poc/execcheck.c` | Set up, run and reach the VM, probe region sizes, interleaved native vs VM `llama-bench`, the host-swap harness and its memory checkers. |
 | `.github/workflows/` | PR checks (`ci.yml`, `dco.yml`), automated releases (`release-please.yml`), and arm64 release artifacts (`release.yml`: llama.cpp image + guest kernels with build provenance). |
-| `container/` | Twelve patches for apple/container 1.7.1: the device as a `VZInstanceExtension` and `--gpus`; the sandboxed executor; the security hardening; the `gpu-shm` region size; per-context sandboxed executors for `mtlv`; shared-memory region validation; per-container `--gpu-memory` budget; per-context memory/aperture/blob quotas; host-enforced Kubernetes pod quota grants; per-context active command-buffer shaping; `MsgExec` hot-path dispatch; `MsgExec` host-backed buffer transfer ops. |
+| `container/` | Twelve patches for apple/container 1.8.0: the device as a `VZInstanceExtension` and `--gpus`; the sandboxed executor; the security hardening; the `gpu-shm` region size; per-context sandboxed executors for `mtlv`; shared-memory region validation; per-container `--gpu-memory` budget; per-context memory/aperture/blob quotas; host-enforced Kubernetes pod quota grants; per-context active command-buffer shaping; `MsgExec` hot-path dispatch; `MsgExec` host-backed buffer transfer ops. |
 | `kernel/` | Guest kernels for container VMs: apple/containerization's `config-arm64` plus `CONFIG_DRM_VIRTIO_GPU`, and a Kubernetes-node fragment. |
 | `k8s/` | LLMKube on a Mac node: images, capacity-aware device plugin (`device-plugin/`), manifests, benchmarks, and joining an existing cluster. |
 | `docs/` | Design, Kubernetes GPU scheduling guide ([k8s-gpu-scheduling.md](docs/k8s-gpu-scheduling.md)), results and raw outputs. |
@@ -386,10 +388,3 @@ or MLX work to a host process, or call an inference service that runs on the hos
   Mac run llama.cpp with GPU acceleration.
 - [container-toolkit-mlx](https://github.com/RobotFlow-Labs/container-toolkit-mlx): apple/container
   Linux containers call an MLX server on the Mac over vsock; the model runs on the host.
-
-## Contributing
-
-Issues and pull requests are welcome. This is a prototype, so for anything bigger than a fix, please
-open an issue first, and I'll tell you early whether it fits where the project is going. If you find
-a way for a guest to reach the host, please report it privately through this repository's security
-advisories rather than in a public issue.

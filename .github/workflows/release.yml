@@ -2,7 +2,7 @@
 #   - the llama.cpp image (llama.cpp at poc/LLAMA_CPP_BASE_COMMIT + the mtlv patch), pushed to
 #     ghcr.io/<owner>/llmkube-llama-mtlv:<llama.cpp commit, 7 chars> (and :<commit>-test for the
 #     test target with test-backend-ops)
-#   - the guest kernels (apple/containerization 0.54.0's config-arm64 + kernel/*.fragment, no source
+#   - the guest kernels (apple/containerization 0.60.1's config-arm64 + kernel/*.fragment, no source
 #     patches), attached to the release with SHA256SUMS
 # Called automatically by release-please.yml when a release is cut, or by hand:
 #   gh workflow run release.yml -f tag=v0.1.0
@@ -30,7 +30,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  CZ_TAG: "0.54.0"   # the containerization tag apple/container 1.7.1 pins
+  CZ_TAG: "0.60.1"   # the containerization tag apple/container 1.8.0 pins
   IMAGE: ghcr.io/${{ github.repository_owner }}/llmkube-llama-mtlv
 
 jobs:
