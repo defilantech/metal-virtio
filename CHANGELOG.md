@@ -2,6 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.1](https://github.com/defilantech/metal-virtio/compare/v0.2.0...v0.2.1) (2026-12-18)
+
+
+### Features
+
+* **mtlcpp:** close remaining 1:1 gaps (bytesNoCopy deallocators, allocatedSize, Metal 4 render/ML) ([#56](https://github.com/defilantech/metal-virtio/issues/56)) ([c2d6b92](https://github.com/defilantech/metal-virtio/commit/c2d6b9243d31edd596b6e2acd65c40ba800b5fd2))
+* **scripts:** add try-it.sh one-command quickstart and hardware report helper ([#52](https://github.com/defilantech/metal-virtio/issues/52)) ([7d9103f](https://github.com/defilantech/metal-virtio/commit/7d9103fad8db4fcff71fa9409be77baf0bd2b9b4))
+
+
+### Performance Improvements
+
+* **device:** pin non-mappable GPU weight blobs with best-effort mlock ([#55](https://github.com/defilantech/metal-virtio/issues/55)) ([3ba2634](https://github.com/defilantech/metal-virtio/commit/3ba2634dfc667913d8f28c8b2912802f96a63a86))
+* **mtlcpp:** pipeline async batches and double-buffer Tier-2 staging ([#53](https://github.com/defilantech/metal-virtio/issues/53)) ([dd0a49b](https://github.com/defilantech/metal-virtio/commit/dd0a49b93274c99f993c1b9ea6525b49d64a7b8c))
+
+
+### Documentation
+
+* **container:** update patch count to thirteen after patch 0013 ([#57](https://github.com/defilantech/metal-virtio/issues/57)) ([143906b](https://github.com/defilantech/metal-virtio/commit/143906bf87d2dce4568409c11e6e2fbf44c12e05))
+
 ## [0.2.0](https://github.com/defilantech/metal-virtio/compare/v0.1.0...v0.2.0) (2026-12-13)
 
 
