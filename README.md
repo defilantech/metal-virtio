@@ -84,7 +84,12 @@ heavy host swap was on a 4K guest ([docs/window-and-page-size.md](docs/window-an
 | MacBook Pro, M6, 32 GB | 27.2.1 | standalone VM, `--gpus` container, `container machine` as a Kubernetes worker; this quickstart from a fresh build with Command Line Tools only |
 
 If you run it on another Mac, please open a report with the "It ran on my Mac" issue form, whether it
-worked or not.
+worked or not. To automate the build, kernel verification, `test-backend-ops` check, and pre-fill
+that report in one command, run:
+
+```sh
+scripts/try-it.sh                           # add --model ~/models/<file>.gguf for llama-bench, --full-ops for all ops
+```
 
 ## What works
 
