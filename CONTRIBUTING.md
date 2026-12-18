@@ -68,7 +68,7 @@ swift test --package-path host
 shellcheck -S warning scripts/*.sh k8s/bench/*.sh poc/*.sh
 
 # Verify apple/container patches apply cleanly and match host/ vendored files
-git clone --depth 1 --branch 1.7.1 https://github.com/apple/container.git /tmp/container-check
+git clone --depth 1 --branch 1.8.0 https://github.com/apple/container.git /tmp/container-check
 git -C /tmp/container-check am "$PWD"/container/*.patch
 scripts/check-vendored.sh /tmp/container-check
 ```
@@ -185,7 +185,7 @@ Every pull request targeting `main` runs the following required checks:
 
 - **`Developer Certificate of Origin`** (`dco.yml`): every commit has a valid `Signed-off-by`
 - **`lint`** (`ci.yml`): `actionlint` on `.github/workflows/*.yml` and `shellcheck -S warning` on `.sh` scripts
-- **`container-patches`** (`ci.yml`): clean `git am` of `container/*.patch` onto `apple/container 1.7.1` + `scripts/check-vendored.sh`
+- **`container-patches`** (`ci.yml`): clean `git am` of `container/*.patch` onto `apple/container 1.8.0` + `scripts/check-vendored.sh`
 - **`llama-guest`** (`ci.yml`): applies `poc/llama.cpp-mtlv.patch` and builds `llama-server` on `linux/arm64`
 - **`host-swift`** (`ci.yml`): builds `host/` on macOS 27 (`xcode-27`)
 

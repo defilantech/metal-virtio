@@ -1,6 +1,6 @@
 # Guest kernels for container VMs
 
-apple/containerization's `kernel/config-arm64` (tag 0.54.0, what container 1.7.1 pins), built against
+apple/containerization's `kernel/config-arm64` (tag 0.60.1, what container 1.8.0 pins), built against
 Linux 6.18.5 (the source its `kernel/Makefile` uses), plus the options in a fragment. No patches.
 Modules are off in that config, so every option is built in.
 
@@ -13,7 +13,7 @@ Modules are off in that config, so every option is built in.
 Build on any arm64 Linux with a native toolchain (here: the spike VM, Debian 13, gcc 14.2):
 
 ```sh
-curl -fsSLO https://raw.githubusercontent.com/apple/containerization/0.54.0/kernel/config-arm64
+curl -fsSLO https://raw.githubusercontent.com/apple/containerization/0.60.1/kernel/config-arm64
 ./build-gpu-kernel.sh config-arm64 out gpu gpu.fragment
 ./build-gpu-kernel.sh config-arm64 out gpu-16k gpu.fragment 16k.fragment
 ./build-gpu-kernel.sh config-arm64 out gpu-k8s gpu.fragment k8s-node.fragment

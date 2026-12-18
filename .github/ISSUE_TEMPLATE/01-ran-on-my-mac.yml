@@ -50,7 +50,7 @@ body:
     attributes:
       label: Versions
       description: This repo's commit (`git rev-parse --short HEAD`), the version your patched container CLI prints (`--version`), and the guest kernel you used.
-      placeholder: "abc1234, container CLI version 1.7.1-4-g..., vmlinux-arm64-gpu from v0.1.0"
+      placeholder: "abc1234, container CLI version 1.8.0-12-g..., vmlinux-arm64-gpu from v0.2.0"
   - type: textarea
     id: numbers
     attributes:

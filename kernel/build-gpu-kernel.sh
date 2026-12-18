@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build an arm64 kernel for container VMs that carry the Metal virtio-gpu device:
-# apple/containerization's kernel/config-arm64 (at the tag container 1.7.1 pins), built against the
+# apple/containerization's kernel/config-arm64 (at the tag container 1.8.0 pins), built against the
 # source its kernel/Makefile uses, plus the options listed in each fragment file. No patches.
 # Modules are off in cz's config, so every option is built in (=y).
 # Runs on any arm64 Linux with a native toolchain (the spike VM works).
