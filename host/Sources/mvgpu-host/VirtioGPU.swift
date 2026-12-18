@@ -256,7 +256,7 @@ final class MetalVirtioGPU: NSObject, VZCustomVirtioDeviceConfigurationDelegate,
                     return respond(el, hdr, VGPU.respErrOutOfMemory)
                 }
                 do {
-                    try exec.createResource(id: resID, size: Int(size), owner: hdr.ctxID)
+                    try exec.createResource(id: resID, size: Int(size), owner: hdr.ctxID, mappable: mappable)
                     respond(el, hdr, VGPU.respOkNodata)
                 } catch {
                     log("gpu: blob \(resID) (blob_id=\(blobID) flags=\(blobFlags) size=\(size)) failed: \(error)")

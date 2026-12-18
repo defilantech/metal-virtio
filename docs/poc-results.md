@@ -496,8 +496,13 @@ Native stayed steady across the `ab-container/` rounds (2,497 to 2,540 t/s), and
 sets off (`GGML_METAL_NO_RESIDENCY=1`) cost it 0.55% (`native-residency.txt`). My leading explanation
 is host memory pressure on the guest's weights: the device holds them in POSIX shared memory (see
 "Host memory" above), which macOS can compress or swap and nothing wires, where native llama.cpp maps
-the model file. It is not proven: these runs show the pressure, not that it picks the slow mode.
-The test is to wire the weight blobs on the host and rerun the container set.
+the model file. A controlled follow-up on the M5 Max (`docs/results/2026-12-18-mlock/README.md`, 16 GiB
+weight blob under a 96 GiB host `hog` burst) confirmed this: unpinned `shm_open` suffered 1.79M
+compressed pages and 550K decompressions on Pass 0 (5,673.9 ms / 3.0 GB/s vs 68.7 ms idle), while
+wiring the mapping with `mlock` eliminated the compression (`0` hog compressions, `0` swap-ins,
+217.3 ms Pass 0, matching native `newBufferWithLength:` at 283.4 ms). `MetalExecutor` now wires
+non-mappable GPU-only weight blobs with best-effort `mlock` by default (bounded by `maxBlobBytes`,
+opt-out via `MVGPU_PIN_WEIGHTS=0`).
 
 **Served.** The InferenceService from `k8s/manifests/33-qwen4-35b-a3b.yaml` (524,288-token context,
 q8_0 K/V, MTP drafting, vision projector loaded), 2026-12-05; server-side timings,

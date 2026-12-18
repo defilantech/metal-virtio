@@ -35,6 +35,10 @@ struct Limits {
     var maxActiveCommandBuffersPerContext: Int? = nil
     /// Libraries, pipelines and events one context may hold (compiles in flight count too).
     var maxObjectsPerContext = 4096
+    /// Best-effort `mlock` for non-mappable GPU-only weight blobs (bounded by `maxBlobBytes`) so
+    /// macOS does not compress or swap model weights out of POSIX shared memory under host pressure.
+    /// Set `MVGPU_PIN_WEIGHTS=0` to disable.
+    var pinWeightBlobs: Bool = ProcessInfo.processInfo.environment["MVGPU_PIN_WEIGHTS"] != "0"
 
     /// The defaults: GPU memory is bounded by what Metal recommends this device keep resident.
     static func defaults(for device: MTLDevice) -> Limits {

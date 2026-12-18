@@ -30,7 +30,9 @@ final class MetalExecutor {
         let fd: Int32
         /// Holds the BlobBudget reservation until this Resource and any executor mapping it are gone.
         let lease: BlobLease
-        /// Only created in MVGPU_EXEC=inprocess debug mode; its deallocator then owns munmap/close/lease.
+        /// True when `mlock(ptr, size)` succeeded for this non-mappable GPU-only weight blob.
+        let pinned: Bool
+        /// Only created in MVGPU_EXEC=inprocess debug mode; its deallocator then owns munlock/munmap/close/lease.
         private var _buffer: MTLBuffer?
         /// Offset of the live guest mapping (exactly `size` bytes), if any. While this is set the
         /// pages must not be freed: the guest can still reach them.
@@ -42,7 +44,8 @@ final class MetalExecutor {
         /// Run once the in-flight map or unmap completes.
         var transitionWaiters: [() -> Void] = []
 
-        init(id: UInt32, ptr: UnsafeMutableRawPointer, size: Int, owner: UInt32, ownerGen: UInt64, fd: Int32, lease: BlobLease) {
+        init(id: UInt32, ptr: UnsafeMutableRawPointer, size: Int, owner: UInt32, ownerGen: UInt64,
+             fd: Int32, lease: BlobLease, pinned: Bool = false) {
             self.id = id
             self.ptr = ptr
             self.size = size
@@ -50,6 +53,7 @@ final class MetalExecutor {
             self.ownerGen = ownerGen
             self.fd = fd
             self.lease = lease
+            self.pinned = pinned
         }
 
         /// Lazily wraps the pages as an MTLBuffer in this process (MVGPU_EXEC=inprocess only).
@@ -57,9 +61,11 @@ final class MetalExecutor {
             if let b = _buffer { return b }
             let fd = self.fd
             let lease = self.lease
+            let pinned = self.pinned
             guard let b = device.makeBuffer(
                 bytesNoCopy: ptr, length: size, options: .storageModeShared,
                 deallocator: { ptr, len in
+                    if pinned { munlock(ptr, len) }
                     munmap(ptr, len)
                     close(fd)
                     _ = lease
@@ -71,6 +77,7 @@ final class MetalExecutor {
 
         deinit {
             if _buffer == nil {
+                if pinned { munlock(ptr, size) }
                 munmap(ptr, size)
                 close(fd)
             }
@@ -128,6 +135,7 @@ final class MetalExecutor {
         var commandBytes = 0
         var resourcesCreated = 0
         var bytesAllocated = 0
+        var bytesPinned = 0
         var hostEncodeNS: UInt64 = 0
     }
 
@@ -302,7 +310,7 @@ final class MetalExecutor {
 
     // MARK: resources
 
-    func createResource(id: UInt32, size: Int, owner: UInt32) throws {
+    func createResource(id: UInt32, size: Int, owner: UInt32, mappable: Bool = true) throws {
         guard resources[id] == nil else { throw ProtocolError("resource \(id) exists") }
         guard let ownerCtx = contexts[owner] else { throw ProtocolError("blob \(id) for context \(owner), which does not exist") }
         guard size > 0, size % pageSize == 0 else { throw ProtocolError("size \(size) not a multiple of \(pageSize)") }
@@ -320,9 +328,21 @@ final class MetalExecutor {
             close(fd)
             throw ProtocolError("mmap \(size) failed: errno \(errno)")
         }
+        // Best-effort wire of non-mappable GPU-only weight blobs (bounded by maxBlobBytes) so
+        // macOS does not compress or swap model weights out of POSIX shared memory under pressure.
+        var pinned = false
+        if !mappable && limits.pinWeightBlobs {
+            if mlock(p, size) == 0 {
+                pinned = true
+                stats.bytesPinned += size
+            } else {
+                log("gpu: mlock(\(size)) for non-mappable blob \(id) skipped: errno \(errno)")
+            }
+        }
         // The owner is live (checked above), so the blob takes its current generation: ids Linux reuses
         // after a guest reboot don't match.
-        resources[id] = Resource(id: id, ptr: p, size: size, owner: owner, ownerGen: ownerCtx.gen, fd: fd, lease: lease)
+        resources[id] = Resource(id: id, ptr: p, size: size, owner: owner, ownerGen: ownerCtx.gen,
+                                 fd: fd, lease: lease, pinned: pinned)
         stats.resourcesCreated += 1
         stats.bytesAllocated += size
     }
