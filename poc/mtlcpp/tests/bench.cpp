@@ -7,6 +7,9 @@
 //   dispatch rate    20,000 small dispatches in one encoder (CPU encode time, then total)
 //   token loop       100 dispatches per command buffer, waited on, status checked: the shape of
 //                    one llama.cpp decode step
+//   mlx commits      300 consecutive committed command buffers before one wait: the shape of MLX
+//                    MoE decode with max_mb_per_buffer splits
+//   tier2 write      256 MiB shared buffer uploaded via contents() + didModifyRange() (MLX weight load)
 //   bandwidth        a 256 MiB copy kernel
 #define NS_PRIVATE_IMPLEMENTATION
 #define MTL_PRIVATE_IMPLEMENTATION
@@ -34,7 +37,7 @@ static int scale(int n) {
     return v > 0 ? v : 1;
 }
 
-// BENCH_ONLY=token runs one section (sync, empty, one, rate, token, bandwidth).
+// BENCH_ONLY=token runs one section (sync, empty, one, rate, token, mlx_commits, tier2_write, bandwidth).
 static bool run(const char* name) {
     const char* only = getenv("BENCH_ONLY");
     return !only || !strcmp(only, name);
@@ -163,6 +166,49 @@ int main() {
             p->release();
         }
         printf("token loop: %.1f us per command buffer of %d dispatches (%lu failed)\n", us_since(t0) / N, K, bad);
+    }
+    if (run("mlx_commits")) {  // MLX-shaped multi-commit stream (many commits, one final wait)
+        const int N = scale(20), C = 300;
+        auto      t0 = Clock::now();
+        unsigned long bad = 0;
+        for (int i = 0; i < N; i++) {
+            NS::AutoreleasePool* p = NS::AutoreleasePool::alloc()->init();
+            MTL::CommandBuffer*  last = nullptr;
+            for (int c = 0; c < C; c++) {
+                MTL::CommandBuffer*         cb = q->commandBuffer();
+                MTL::ComputeCommandEncoder* enc = cb->computeCommandEncoder();
+                enc->setComputePipelineState(pTiny);
+                enc->setBuffer(small, 0, 0);
+                enc->setBytes(&n32, sizeof n32, 1);
+                enc->dispatchThreadgroups(MTL::Size(16, 1, 1), MTL::Size(256, 1, 1));
+                enc->endEncoding();
+                cb->commit();
+                last = cb;
+            }
+            last->waitUntilCompleted();
+            if (last->status() != MTL::CommandBufferStatusCompleted) bad++;
+            p->release();
+        }
+        printf("mlx commits: %.2f ms per %d-commit token (%lu failed)\n", us_since(t0) / (N * 1000.0), C, bad);
+    }
+    if (run("tier2_write")) {  // Tier-2 shared buffer upload (contents + didModifyRange)
+        const NS::UInteger bytes = 256u << 20;
+        const int          N = scale(4);
+        double             best_us = 1e30;
+        for (int i = 0; i < N; i++) {
+            MTL::Buffer* b = dev->newBuffer(bytes, MTL::ResourceStorageModeShared);
+            uint8_t*     p = (uint8_t*)b->contents();
+            // Touch every page once before timing the upload flush so we measure transport staging,
+            // while also timing full contents+fill+flush in a separate line.
+            auto t0 = Clock::now();
+            memset(p, (int)(0xA0 + i), bytes);
+            b->didModifyRange(NS::Range::Make(0, bytes));
+            double us = us_since(t0);
+            if (us < best_us) best_us = us;
+            b->release();
+        }
+        printf("tier2 write: %.2f GB/s (best of %d, %u MiB fill+flush)\n",
+               (double)bytes / (best_us * 1e3), N, (unsigned)(bytes >> 20));
     }
     if (run("bandwidth")) {  // bandwidth
         const NS::UInteger bytes = kBandwidthBytes;

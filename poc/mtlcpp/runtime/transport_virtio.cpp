@@ -11,13 +11,14 @@
 
 #include <Block.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <algorithm>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -37,10 +38,19 @@ namespace {
 
 constexpr size_t kHostPage = 16384;
 // Calls that return nothing collect in a batch. Past this size the batch goes to the host without
-// waiting for it (one such batch in flight), so the host runs it while the guest encodes the next.
+// waiting for it (pipelined up to kAsyncInFlight batches in flight), so the host runs them while
+// the guest encodes the next.
 const size_t kAsyncFlush = [] {
     const char* kb = getenv("MTLCPP_ASYNC_KB");  // tuning
     return (kb ? (size_t)atoi(kb) : 128) << 10;
+}();
+
+const size_t kAsyncInFlight = [] {
+    const char* n = getenv("MTLCPP_ASYNC_INFLIGHT");  // tuning (1..32)
+    int         v = n ? atoi(n) : 16;
+    if (v < 1) v = 1;
+    if (v > 32) v = 32;
+    return (size_t)v;
 }();
 
 // What the transport needs to know about a selector or a receiver class, worked out once per name
@@ -85,16 +95,26 @@ struct Transport {
     std::atomic<bool>    ready_fast{false};
     uint32_t             drop_name_id = 0;
     uint32_t             buf_write_id = 0, buf_read_id = 0, new_buf_len_id = 0;
+    struct AsyncFence {
+        uint32_t seq = 0;
+        int      fd = -1;
+    };
+
     mtlv_caps            caps{};
-    Blob                 reply, status, staging;
+    Blob                 reply, status;
+    Blob                 staging[2];
+    AsyncFence           staging_fence[2];
+    int                  staging_count = 0;
+    int                  staging_next = 0;
     size_t               direct_shm_max = 4u << 20;  // <= 4 MiB use zero-copy SHM while under budget
     uint64_t             shm_soft_limit = 0;         // soft SHM ceiling; overflow spills to Tier-2 host buffers
     uint64_t             shm_bytes_live = 0;
     uint32_t             seq = 0;
     uint64_t             next_blob_id = 1;
-    std::vector<uint8_t> batch;  // queued messages (body only)
+    std::vector<uint8_t> batch;       // queued messages (body only)
+    std::vector<uint8_t> submit_rec;  // reusable record buffer for flush / flush_async
     uint32_t             queued = 0;
-    int                  async_fence = -1;  // the batch sent without waiting, if any
+    std::deque<AsyncFence> async_fences;  // batches sent without waiting, in FIFO order
 
     // Names (selectors, classes, functions) go to the host once, as ids: new ones are defined in
     // the next batch, ahead of its messages.
@@ -124,8 +144,10 @@ struct Transport {
     int      query(std::vector<uint8_t>& rec, std::vector<uint8_t>* out, Channel* ch, std::unique_lock<std::mutex>* lk);
     void     batch_record(std::vector<uint8_t>& rec, uint32_t flags);
     int      flush(std::vector<uint8_t>* out, std::unique_lock<std::mutex>* lk = nullptr);
-    int      flush_async();
-    int      wait_async();
+    int      flush_async(std::unique_lock<std::mutex>* lk = nullptr, AsyncFence* out_fence = nullptr);
+    void     reap_async();
+    int      wait_async_one(std::unique_lock<std::mutex>* lk = nullptr);
+    int      wait_all_async(std::unique_lock<std::mutex>* lk = nullptr);
     uint32_t name_id(const char* s);
 
     std::unordered_map<const void*, Blob> buffer_blobs;  // Tier-1 direct SHM buffer proxy -> its blob
@@ -139,7 +161,8 @@ struct Transport {
         void*    shadow = nullptr;
     };
     std::unordered_map<const void*, HostBuffer> host_buffers;
-    bool ensure_staging();
+    bool ensure_staging(bool want_double);
+    int  wait_staging_slot(int slot);
     int  stage_write(uint64_t handle, const void* src, uint64_t dst_off, uint64_t len);
     int  stage_read(uint64_t handle, void* dst, uint64_t src_off, uint64_t len);
     int  flush_host_buffer(const void* obj, bool reclaim_shadow);
@@ -492,11 +515,32 @@ int wait_fence(int fence) {
     return 0;
 }
 
-int Transport::wait_async() {
-    if (async_fence < 0) return 0;
-    const int f = async_fence;
-    async_fence = -1;
-    return wait_fence(f);
+void Transport::reap_async() {
+    while (!async_fences.empty()) {
+        pollfd p{async_fences.front().fd, POLLIN, 0};
+        if (poll(&p, 1, 0) <= 0) break;
+        close(async_fences.front().fd);
+        async_fences.pop_front();
+    }
+}
+
+int Transport::wait_async_one(std::unique_lock<std::mutex>* lk) {
+    if (async_fences.empty()) return 0;
+    const int f = async_fences.front().fd;
+    async_fences.pop_front();
+    if (lk) lk->unlock();
+    int e = wait_fence(f);
+    if (lk) lk->lock();
+    return e;
+}
+
+int Transport::wait_all_async(std::unique_lock<std::mutex>* lk) {
+    int err = 0;
+    while (!async_fences.empty()) {
+        int e = wait_async_one(lk);
+        if (e && !err) err = e;
+    }
+    return err;
 }
 
 // Sends a query and waits for its answer. A message batch goes on `ch`'s ring and is answered in
@@ -525,7 +569,17 @@ int Transport::query(std::vector<uint8_t>& rec, std::vector<uint8_t>* out, Chann
     int waited = wait_fence(fence);
     if (lk) lk->lock();
     if (waited) return waited;
-    if (async_fence >= 0) close(async_fence), async_fence = -1;  // answered before this one
+    // The host runs batches FIFO per context, so any async batch submitted before `s` is done.
+    while (!async_fences.empty() && (int32_t)(s - async_fences.front().seq) > 0) {
+        close(async_fences.front().fd);
+        async_fences.pop_front();
+    }
+    for (int i = 0; i < 2; i++) {
+        if (staging_fence[i].fd >= 0 && (int32_t)(s - staging_fence[i].seq) > 0) {
+            close(staging_fence[i].fd);
+            staging_fence[i] = AsyncFence{};
+        }
+    }
     const mtlv_reply* h = (const mtlv_reply*)rb.map;
     if (h->seq != s) return -1;
     uint32_t len = h->len < MTLV_REPLY_SIZE - sizeof(mtlv_reply) ? h->len : 0;
@@ -539,6 +593,7 @@ int Transport::query(std::vector<uint8_t>& rec, std::vector<uint8_t>* out, Chann
 }
 
 void Transport::batch_record(std::vector<uint8_t>& rec, uint32_t flags) {
+    rec.clear();
     rec.reserve(24 + defs.size() + batch.size());
     put_u32(rec, MTLV_OP_MSG_BATCH);
     put_u32(rec, 0);  // length, set by submit
@@ -557,25 +612,36 @@ void Transport::batch_record(std::vector<uint8_t>& rec, uint32_t flags) {
 
 int Transport::flush(std::vector<uint8_t>* out, std::unique_lock<std::mutex>* lk) {
     if (!queued) return 0;
-    std::vector<uint8_t> rec;
-    batch_record(rec, 0);
-    return query(rec, out, channel(), lk);
+    batch_record(submit_rec, 0);
+    // When `lk` is unlocked inside query(), another thread may call flush/flush_async, so move
+    // submit_rec out only if unlocking, or submit before unlocking (submit copies via ioctl while locked).
+    return query(submit_rec, out, channel(), lk);
 }
 
-// Sends the batch without waiting for its answer. A failure there is reported by the host in the
-// answer to the next batch that is waited for.
-int Transport::flush_async() {
+// Sends the batch without waiting for its answer, pipelining up to kAsyncInFlight batches in
+// flight. A failure is reported by the host in the answer to the next batch that is waited for.
+int Transport::flush_async(std::unique_lock<std::mutex>* lk, AsyncFence* out_fence) {
     if (!queued) return 0;
-    const double t0 = mtlcpp_stats_on ? mtlcpp_now_us() : 0;
-    int          e = wait_async();  // one batch in flight at a time
-    if (mtlcpp_stats_on) mtlcpp_stats.query_us += mtlcpp_now_us() - t0;
-    if (e) return e;
-    std::vector<uint8_t> rec;
-    batch_record(rec, MTLCPP_BATCH_ASYNC);
+    reap_async();
+    if (async_fences.size() >= kAsyncInFlight) {
+        const double t0 = mtlcpp_stats_on ? mtlcpp_now_us() : 0;
+        int          e = wait_async_one(lk);
+        if (mtlcpp_stats_on) mtlcpp_stats.query_us += mtlcpp_now_us() - t0;
+        if (e) return e;
+        if (!queued) return 0;  // flushed by another thread while unlocked
+    }
+    batch_record(submit_rec, MTLCPP_BATCH_ASYNC);
     Channel* ch = channel();
     const uint32_t res = ch->reply.map ? ch->reply.res : reply.res;
-    memcpy(&rec[12], &res, 4);
-    return submit(rec, &async_fence, ch->ring);
+    memcpy(&submit_rec[12], &res, 4);
+    int fence = -1;
+    if (int e = submit(submit_rec, &fence, ch->ring)) return e;
+    if (out_fence) {
+        *out_fence = AsyncFence{seq, fence};
+    } else if (fence >= 0) {
+        async_fences.push_back(AsyncFence{seq, fence});
+    }
+    return 0;
 }
 
 // ---- host-to-guest callbacks --------------------------------------------------------------------
@@ -954,26 +1020,46 @@ int new_blob_buffer(const mtlcpp_call* c, uint64_t length, const void* bytes, mt
     return 0;
 }
 
-bool Transport::ensure_staging() {
-    if (staging.map) return true;
-    size_t want = 16u << 20;
-    if (caps.shm_size > 0 && caps.shm_size / 16 < want) want = (size_t)(caps.shm_size / 16);
-    if (want < kHostPage) want = kHostPage;
-    want = (want + kHostPage - 1) / kHostPage * kHostPage;
-    if (blob_create(want, &staging) == 0) return true;
-    if (want > (1u << 20) && blob_create(1u << 20, &staging) == 0) return true;
-    if (want > (64u << 10) && blob_create(64u << 10, &staging) == 0) return true;
-    return false;
+bool Transport::ensure_staging(bool want_double) {
+    auto alloc_one = [&](Blob* dst) -> bool {
+        size_t want = 16u << 20;
+        if (caps.shm_size > 0 && caps.shm_size / 16 < want) want = (size_t)(caps.shm_size / 16);
+        if (want < kHostPage) want = kHostPage;
+        want = (want + kHostPage - 1) / kHostPage * kHostPage;
+        if (blob_create(want, dst) == 0) return true;
+        if (want > (1u << 20) && blob_create(1u << 20, dst) == 0) return true;
+        if (want > (64u << 10) && blob_create(64u << 10, dst) == 0) return true;
+        return false;
+    };
+    if (staging_count == 0) {
+        if (!alloc_one(&staging[0])) return false;
+        staging_count = 1;
+    }
+    if (want_double && staging_count == 1) {
+        if (alloc_one(&staging[1])) staging_count = 2;
+    }
+    return true;
+}
+
+int Transport::wait_staging_slot(int slot) {
+    if (staging_fence[slot].fd < 0) return 0;
+    int f = staging_fence[slot].fd;
+    staging_fence[slot] = AsyncFence{};
+    return wait_fence(f);
 }
 
 int Transport::stage_write(uint64_t handle, const void* src, uint64_t dst_off, uint64_t len) {
     if (!len) return 0;
-    if (!ensure_staging()) return -1;
+    if (!ensure_staging(true)) return -1;
     if (!buf_write_id) buf_write_id = name_id(MTLCPP_FN_BUF_WRITE);
     const uint8_t* p = (const uint8_t*)src;
     for (uint64_t off = 0; off < len;) {
-        const uint64_t chunk = std::min<uint64_t>(len - off, (uint64_t)staging.size);
-        memcpy(staging.map, p + off, (size_t)chunk);
+        const int   slot = staging_next % staging_count;
+        staging_next = (slot + 1) % staging_count;
+        if (wait_staging_slot(slot) != 0) return -1;
+        const Blob&    sb = staging[slot];
+        const uint64_t chunk = std::min<uint64_t>(len - off, (uint64_t)sb.size);
+        memcpy(sb.map, p + off, (size_t)chunk);
         const uint64_t host_off = dst_off + off;
         const size_t   start = batch.size();
         const uint32_t flags = MTLCPP_MSG_FUNCTION, zero32 = 0, nargs = 3;
@@ -986,11 +1072,13 @@ int Transport::stage_write(uint64_t handle, const void* src, uint64_t dst_off, u
         memcpy(hdr + 20, &buf_write_id, 4);
         memcpy(hdr + 24, &zero32, 4);
         memcpy(hdr + 28, &nargs, 4);
-        put_arg_bytes(batch, MTLCPP_ARG_VALUE, &staging.res, 4);
+        put_arg_bytes(batch, MTLCPP_ARG_VALUE, &sb.res, 4);
         put_arg_bytes(batch, MTLCPP_ARG_VALUE, &host_off, 8);
         put_arg_bytes(batch, MTLCPP_ARG_VALUE, &chunk, 8);
         queued++;
-        if (flush(nullptr, nullptr) != 0) return -1;
+        AsyncFence af{};
+        if (flush_async(nullptr, &af) != 0) return -1;
+        staging_fence[slot] = af;
         off += chunk;
     }
     return 0;
@@ -998,11 +1086,13 @@ int Transport::stage_write(uint64_t handle, const void* src, uint64_t dst_off, u
 
 int Transport::stage_read(uint64_t handle, void* dst, uint64_t src_off, uint64_t len) {
     if (!len) return 0;
-    if (!ensure_staging()) return -1;
+    if (!ensure_staging(false)) return -1;
     if (!buf_read_id) buf_read_id = name_id(MTLCPP_FN_BUF_READ);
-    uint8_t* p = (uint8_t*)dst;
+    if (wait_staging_slot(0) != 0) return -1;
+    const Blob& sb = staging[0];
+    uint8_t*    p = (uint8_t*)dst;
     for (uint64_t off = 0; off < len;) {
-        const uint64_t chunk = std::min<uint64_t>(len - off, (uint64_t)staging.size);
+        const uint64_t chunk = std::min<uint64_t>(len - off, (uint64_t)sb.size);
         const uint64_t host_off = src_off + off;
         const size_t   start = batch.size();
         const uint32_t flags = MTLCPP_MSG_FUNCTION, zero32 = 0, nargs = 3;
@@ -1015,12 +1105,12 @@ int Transport::stage_read(uint64_t handle, void* dst, uint64_t src_off, uint64_t
         memcpy(hdr + 20, &buf_read_id, 4);
         memcpy(hdr + 24, &zero32, 4);
         memcpy(hdr + 28, &nargs, 4);
-        put_arg_bytes(batch, MTLCPP_ARG_VALUE, &staging.res, 4);
+        put_arg_bytes(batch, MTLCPP_ARG_VALUE, &sb.res, 4);
         put_arg_bytes(batch, MTLCPP_ARG_VALUE, &host_off, 8);
         put_arg_bytes(batch, MTLCPP_ARG_VALUE, &chunk, 8);
         queued++;
         if (flush(nullptr, nullptr) != 0) return -1;
-        memcpy(p + off, staging.map, (size_t)chunk);
+        memcpy(p + off, sb.map, (size_t)chunk);
         off += chunk;
     }
     return 0;
@@ -1109,7 +1199,8 @@ int sync_host_buf_args(Transport& t, const mtlcpp_call* c, uint32_t sf, const Se
                     mtlcpp_proxy_set_flags(v.ptr, af | MTLCPP_PROXY_GPU_USED);
                 }
             }
-        } else if ((k == '^' || k == '[') && v.ptr && si.mem_rules[i] && mtlcpp_mem_objects(si.mem_rules[i])) {
+        } else if ((k == '^' || k == '[') && !(k == '^' && v.kind[1] == '@' && !v.kind[2]) &&
+                   v.ptr && si.mem_rules[i] && mtlcpp_mem_objects(si.mem_rules[i])) {
             const uint64_t count = mem_size(c, si.mem_rules[i]) / 8;
             const void* const* objs = (const void* const*)v.ptr;
             for (uint64_t j = 0; j < count; j++) {
@@ -1467,7 +1558,7 @@ static int virtio_backend_locked(Transport& t, std::unique_lock<std::mutex>& g, 
         // waits for, a CPU-side signal), so the batch goes now, without waiting for an answer.
         const bool send_now = (sf & S_SEND) || (t.sent_block && !(sf & S_ADD_HANDLER));
         t.sent_block = false;
-        if (send_now || t.batch.size() > kAsyncFlush) return t.flush_async();
+        if (send_now || t.batch.size() > kAsyncFlush) return t.flush_async(&g);
         return 0;
     }
     t.sent_block = false;
@@ -1635,10 +1726,14 @@ void release_object(const void* obj) {
 __attribute__((destructor)) static void mtlcpp_flush_at_exit() {
     Transport& t = T();
     std::lock_guard<std::mutex> g(t.mu);
-    if (t.ready && t.queued) {  // on the context's own channel: thread channels are gone by now
-        std::vector<uint8_t> rec;
-        t.batch_record(rec, 0);
-        t.query(rec, nullptr, nullptr, nullptr);
+    if (t.ready) {
+        if (t.queued) {  // on the context's own channel: thread channels are gone by now
+            std::vector<uint8_t> rec;
+            t.batch_record(rec, 0);
+            t.query(rec, nullptr, nullptr, nullptr);
+        }
+        t.wait_all_async();
+        for (int i = 0; i < 2; i++) t.wait_staging_slot(i);
     }
     if (mtlcpp_stats_on) {
         const mtlcpp_stats_t& s = mtlcpp_stats;
