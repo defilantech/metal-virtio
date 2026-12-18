@@ -1,7 +1,7 @@
 # apple/container with `--gpus`
 
 The metal-virtio device running inside apple/container instead of the standalone VZ host in
-`host/`. Twelve patches against apple/container **1.8.0** (`762220b3`, which pins containerization
+`host/`. Thirteen patches against apple/container **1.8.0** (`762220b3`, which pins containerization
 **0.60.1**). Prototype.
 
 ## What the patches do
