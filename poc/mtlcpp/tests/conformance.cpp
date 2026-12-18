@@ -374,6 +374,57 @@ int main() {
         dsts->release();
     }
 
+    // ---- newBufferWithBytesNoCopy (pointer identity + custom deallocator) and allocatedSize --------
+    {
+        void* raw = nullptr;
+        const size_t nbytes = 16384;
+        if (posix_memalign(&raw, 16384, nbytes) != 0 || !raw) return 1;
+        uint32_t* words = (uint32_t*)raw;
+        for (size_t i = 0; i < nbytes / 4; i++) words[i] = (uint32_t)(i * 3 + 7);
+        __block int    dealloc_called = 0;
+        __block void*  dealloc_ptr = nullptr;
+        __block size_t dealloc_len = 0;
+        MTL::Buffer* ncb = dev->newBuffer(
+            raw, nbytes, MTL::ResourceStorageModeShared,
+            ^(void* ptr, NS::UInteger len) {
+                dealloc_called++;
+                dealloc_ptr = ptr;
+                dealloc_len = (size_t)len;
+            });
+        const int same_ptr = ncb && ncb->contents() == raw;
+        const unsigned long nc_len = ncb ? (unsigned long)ncb->length() : 0ul;
+        const unsigned long nc_alloc = ncb ? (unsigned long)ncb->allocatedSize() : 0ul;
+        // Copy through GPU blit into a second buffer and back to verify host sync of caller memory.
+        MTL::Buffer* dst = dev->newBuffer(nbytes, MTL::ResourceStorageModeShared);
+        memset(dst->contents(), 0, nbytes);
+        MTL::CommandBuffer*      cb = q->commandBuffer();
+        MTL::BlitCommandEncoder* bl = cb->blitCommandEncoder();
+        bl->copyFromBuffer(ncb, 0, dst, 0, nbytes);
+        bl->endEncoding();
+        cb->commit();
+        cb->waitUntilCompleted();
+        int bad = 0;
+        const uint32_t* out = (const uint32_t*)dst->contents();
+        for (size_t i = 0; i < nbytes / 4; i++) bad += out[i] != (uint32_t)(i * 3 + 7);
+        dst->release();
+        ncb->release();
+        printf("bytesNoCopy: same_ptr %d, len %lu, alloc %lu, gpu_copy_wrong %d, dealloc %d (same_ptr %d, len %zu)\n",
+               same_ptr, nc_len, nc_alloc, bad, dealloc_called, dealloc_ptr == raw, dealloc_len);
+        free(raw);
+
+        MTL::Buffer* b64 = dev->newBuffer(64, MTL::ResourceStorageModeShared);
+        MTL::Buffer* b4k = dev->newBuffer(4096, MTL::ResourceStorageModeShared);
+        MTL::Buffer* b16k = dev->newBuffer(16384, MTL::ResourceStorageModeShared);
+        MTL::Buffer* b20k = dev->newBuffer(20000, MTL::ResourceStorageModeShared);
+        printf("allocatedSize: 64->%lu 4096->%lu 16384->%lu 20000->%lu\n",
+               (unsigned long)b64->allocatedSize(), (unsigned long)b4k->allocatedSize(),
+               (unsigned long)b16k->allocatedSize(), (unsigned long)b20k->allocatedSize());
+        b64->release();
+        b4k->release();
+        b16k->release();
+        b20k->release();
+    }
+
     // ---- exported constants and the device list ----------------------------------------------------
     NS::Array* all = MTL::CopyAllDevices();
     printf("CopyAllDevices: %s, count %lu\n", all ? "array" : "null", all ? (unsigned long)all->count() : 0ul);

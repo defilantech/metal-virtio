@@ -247,10 +247,10 @@ bin/container run --rm --gpus all --kernel /path/to/vmlinux-arm64-gpu \
   and the device now wires non-mappable GPU-only weight blobs with best-effort `mlock` by default
   (bounded by `--gpu-memory`, opt-out via `MVGPU_PIN_WEIGHTS=0`). `kernel/` ships `16k.fragment` to build 16K kernels (`vmlinux-arm64-gpu-16k`,
   `vmlinux-arm64-gpu-k8s-16k`), and releases include both 4K and 16K builds.
-- **Not 1:1 yet on the metal-cpp path:** presentation, MetalFX, APIs that reach host files, processes
-  or Mach ports (refused by design), `newBufferWithBytesNoCopy` with a custom deallocator block, and
-  Metal 4 render and machine-learning encoders (untested). Small shared buffers report a 16 KiB
-  `allocatedSize`.
+- **Not 1:1 on the metal-cpp path (by design):** presentation (no display in the guest), MetalFX,
+  and APIs that reach host files, processes or Mach ports (refused by design). `newBufferWithBytesNoCopy`
+  (with pointer identity and custom deallocator blocks), small shared buffer `allocatedSize`, and
+  Metal 4 compute, render, and machine-learning encoders are covered by the conformance suite.
 - **Other engines.** TensorFold runs in a Linux arm64 container over the metal-cpp / ObjC C-API
   runtime (`poc/mtlcpp/runtime/objc_c_api.cpp`): on Apple M5 Max, TensorFold 1.4.2 serves
   `Qwen4-35B-A3B-8bit` (55.8 GiB weights, 63.9 GiB wired on Metal) inside a 16 GB RAM Linux
