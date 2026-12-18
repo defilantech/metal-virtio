@@ -234,9 +234,11 @@ bin/container run --rm --gpus all --kernel /path/to/vmlinux-arm64-gpu \
   p ≈ 0.11). Every crash I've seen was on a 4K guest; the M5 Max never got deep into swap in those crash A/B runs and never showed it. Use
   a 16K guest kernel if you can, and leave the host memory to spare. Pressure also costs speed: with
   a second large VM beside a node VM holding Qwen4-35B-A3B, on a Mac deep in swap, prefill ran at 51
-  to 57% of native in 3 of 5 runs. The device keeps the guest's weights in POSIX shared memory that
-  nothing wires, which is the leading suspect, not a proven cause (docs/poc-results.md, "Memory
-  pressure"). `kernel/` ships `16k.fragment` to build 16K kernels (`vmlinux-arm64-gpu-16k`,
+  to 57% of native in 3 of 5 runs because macOS compressed unwired `shm_open` weight blobs. A
+  controlled 16 GiB + 96 GiB `hog` test confirmed this (5,674 ms unpinned vs 217 ms with `mlock`,
+  matching native `MTLBuffer` at 283 ms; [docs/results/2026-12-18-mlock/](docs/results/2026-12-18-mlock/README.md)),
+  and the device now wires non-mappable GPU-only weight blobs with best-effort `mlock` by default
+  (bounded by `--gpu-memory`, opt-out via `MVGPU_PIN_WEIGHTS=0`). `kernel/` ships `16k.fragment` to build 16K kernels (`vmlinux-arm64-gpu-16k`,
   `vmlinux-arm64-gpu-k8s-16k`), and releases include both 4K and 16K builds.
 - **Not 1:1 yet on the metal-cpp path:** presentation, MetalFX, APIs that reach host files, processes
   or Mach ports (refused by design), `newBufferWithBytesNoCopy` with a custom deallocator block, and

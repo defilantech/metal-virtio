@@ -127,6 +127,13 @@ The metal-virtio device running inside apple/container instead of the standalone
   Tier-2 host-backed shared `MTLBuffer`s outside the virtio-gpu PCI BAR can stream CPU data through
   a reusable staging blob.
 
+`0013` pins non-mappable GPU-only weight blobs with best-effort `mlock`:
+
+- Syncs `Limits.swift`, `MetalExecutor.swift`, and `VirtioGPU.swift` with `host/`: passes `mappable`
+  to `createResource`, calls best-effort `mlock` for non-mappable weight blobs when `pinWeightBlobs`
+  is enabled (default on, bounded by `--gpu-memory`, opt-out via `MVGPU_PIN_WEIGHTS=0`), and
+  `munlock`s on deallocation.
+
 The guest needs a kernel with `CONFIG_DRM_VIRTIO_GPU`; container's default kernel (Kata's) doesn't
 have it. See [../kernel](../kernel).
 
