@@ -16,6 +16,13 @@ static const char* kSource = R"(
 #include <metal_stdlib>
 using namespace metal;
 kernel void add1(device uint* x [[buffer(0)]], uint i [[thread_position_in_grid]]) { x[i] += 1u; }
+struct VOut { float4 pos [[position]]; float4 col; };
+vertex VOut vmain(uint id [[vertex_id]]) {
+    float2 p[3] = { {-0.8f, -0.8f}, {0.8f, -0.8f}, {0.0f, 0.8f} };
+    float4 c[3] = { {1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1} };
+    VOut o; o.pos = float4(p[id], 0, 1); o.col = c[id]; return o;
+}
+fragment float4 fmain(VOut in [[stage_in]]) { return in.col; }
 )";
 
 static NS::String* str(const char* s) { return NS::String::string(s, NS::UTF8StringEncoding); }
@@ -140,6 +147,73 @@ int main() {
         c2->release();
         a1->release();
         a2->release();
+    }
+    {  // Metal 4 offscreen render encoder + machine-learning encoder lifecycle
+        MTL4::LibraryFunctionDescriptor* vf = MTL4::LibraryFunctionDescriptor::alloc()->init();
+        vf->setName(str("vmain"));
+        vf->setLibrary(lib);
+        MTL4::LibraryFunctionDescriptor* ff = MTL4::LibraryFunctionDescriptor::alloc()->init();
+        ff->setName(str("fmain"));
+        ff->setLibrary(lib);
+        MTL4::RenderPipelineDescriptor* rpd = MTL4::RenderPipelineDescriptor::alloc()->init();
+        rpd->setVertexFunctionDescriptor(vf);
+        rpd->setFragmentFunctionDescriptor(ff);
+        rpd->colorAttachments()->object(0)->setPixelFormat(MTL::PixelFormatRGBA8Unorm);
+        MTL::RenderPipelineState* rpso = compiler->newRenderPipelineState(rpd, nullptr, &err);
+
+        const int W = 32, H = 32;
+        MTL::TextureDescriptor* td = MTL::TextureDescriptor::texture2DDescriptor(MTL::PixelFormatRGBA8Unorm, W, H, false);
+        td->setUsage(MTL::TextureUsageRenderTarget | MTL::TextureUsageShaderRead);
+        td->setStorageMode(MTL::StorageModeShared);
+        MTL::Texture* tex = dev->newTexture(td);
+        rs->addAllocation(tex);
+        rs->commit();
+
+        MTL4::RenderPassDescriptor* rp = MTL4::RenderPassDescriptor::alloc()->init();
+        rp->colorAttachments()->object(0)->setTexture(tex);
+        rp->colorAttachments()->object(0)->setLoadAction(MTL::LoadActionClear);
+        rp->colorAttachments()->object(0)->setStoreAction(MTL::StoreActionStore);
+        rp->colorAttachments()->object(0)->setClearColor(MTL::ClearColor::Make(0.25, 0.5, 0.75, 1.0));
+
+        MTL4::CommandAllocator* ra = dev->newCommandAllocator();
+        MTL4::CommandBuffer*    rcb = dev->newCommandBuffer();
+        rcb->beginCommandBuffer(ra);
+        MTL4::RenderCommandEncoder* re = rcb->renderCommandEncoder(rp);
+        re->setRenderPipelineState(rpso);
+        re->drawPrimitives(MTL::PrimitiveTypeTriangle, (NS::UInteger)0, (NS::UInteger)3);
+        re->endEncoding();
+        // Exercise Metal 4 ML command encoder creation/encoding lifecycle as well.
+        MTL4::MachineLearningCommandEncoder* mle = rcb->machineLearningCommandEncoder();
+        const int ml_enc_ok = mle != nullptr;
+        if (mle) mle->endEncoding();
+        rcb->endCommandBuffer();
+
+        const MTL4::CommandBuffer* rone[] = {rcb};
+        q->commit(rone, 1);
+        q->signalEvent(done, 4);
+        bool rfin = done->waitUntilSignaledValue(4, 10000);
+
+        uint8_t px[W * H * 4];
+        memset(px, 0, sizeof px);
+        tex->getBytes(px, W * 4, MTL::Region::Make2D(0, 0, W, H), 0);
+        uint64_t h = 14695981039346656037ull;
+        for (size_t i = 0; i < sizeof px; i++) h = (h ^ px[i]) * 1099511628211ull;
+        const uint8_t* c0 = px;
+        const uint8_t* mid = px + ((H / 2) * W + (W / 2)) * 4;
+        printf("metal 4 render: pso %d, finished %d, corner %u %u %u %u, center %u %u %u %u, hash %016llx; ml encoder %d\n",
+               rpso != nullptr, (int)rfin, c0[0], c0[1], c0[2], c0[3], mid[0], mid[1], mid[2], mid[3],
+               (unsigned long long)h, ml_enc_ok);
+
+        rcb->release();
+        ra->release();
+        rp->release();
+        rs->removeAllocation(tex);
+        rs->commit();
+        tex->release();
+        rpso->release();
+        rpd->release();
+        ff->release();
+        vf->release();
     }
 
     for (auto* t : tables) t->release();

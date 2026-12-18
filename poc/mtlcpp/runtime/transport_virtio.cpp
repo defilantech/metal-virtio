@@ -86,6 +86,7 @@ struct Blob {
     uint32_t bo = 0, res = 0;
     void*    map = nullptr;
     size_t   size = 0;
+    uint32_t bind_seq = 0;  // seq after which host has processed FN_BLOB_BUFFER for this blob
 };
 
 struct Transport {
@@ -110,6 +111,7 @@ struct Transport {
     uint64_t             shm_soft_limit = 0;         // soft SHM ceiling; overflow spills to Tier-2 host buffers
     uint64_t             shm_bytes_live = 0;
     uint32_t             seq = 0;
+    uint32_t             last_completed_seq = 0;
     uint64_t             next_blob_id = 1;
     std::vector<uint8_t> batch;       // queued messages (body only)
     std::vector<uint8_t> submit_rec;  // reusable record buffer for flush / flush_async
@@ -159,6 +161,13 @@ struct Transport {
         uint64_t length = 0;
         size_t   aligned_len = 0;
         void*    shadow = nullptr;
+        bool     caller_owned = false;   // true for newBufferWithBytesNoCopy: never munmap shadow
+        void*    deallocator = nullptr;  // _Block_copy of void (^)(void*, NS::UInteger)
+    };
+    struct PendingDealloc {
+        void*    block;
+        void*    ptr;
+        uint64_t len;
     };
     std::unordered_map<const void*, HostBuffer> host_buffers;
     bool ensure_staging(bool want_double);
@@ -569,6 +578,7 @@ int Transport::query(std::vector<uint8_t>& rec, std::vector<uint8_t>* out, Chann
     int waited = wait_fence(fence);
     if (lk) lk->lock();
     if (waited) return waited;
+    if ((int32_t)(s - last_completed_seq) > 0) last_completed_seq = s;
     // The host runs batches FIFO per context, so any async batch submitted before `s` is done.
     while (!async_fences.empty() && (int32_t)(s - async_fences.front().seq) > 0) {
         close(async_fences.front().fd);
@@ -645,6 +655,24 @@ int Transport::flush_async(std::unique_lock<std::mutex>* lk, AsyncFence* out_fen
 }
 
 // ---- host-to-guest callbacks --------------------------------------------------------------------
+
+thread_local std::vector<Transport::PendingDealloc> t_pending_deallocs;
+
+void run_pending_deallocators() {
+    while (!t_pending_deallocs.empty()) {
+        auto batch = std::move(t_pending_deallocs);
+        t_pending_deallocs.clear();
+        for (const auto& d : batch) {
+            struct DeallocBlock {
+                void* isa;
+                int   flags, reserved;
+                void (*invoke)(void*, void*, size_t);
+            };
+            ((DeallocBlock*)d.block)->invoke(d.block, d.ptr, (size_t)d.len);
+            _Block_release(d.block);
+        }
+    }
+}
 
 void release_object(const void* obj);
 
@@ -767,6 +795,7 @@ void Transport::events_loop() {
                 for (const void* o : made)
                     if (o) release_object(o);
             }
+            run_pending_deallocators();
             if (flags & MTLCPP_EVENT_FINAL) {
                 void*       finished = nullptr;
                 const void* receiver = nullptr;
@@ -784,8 +813,11 @@ void Transport::events_loop() {
                 // that holds the transport lock takes cb_mu to add a handler: the two deadlocked.
                 if (finished) _Block_release(finished);
                 if (receiver) {
-                    std::lock_guard<std::mutex> g(mu);
-                    release_object(receiver);
+                    {
+                        std::lock_guard<std::mutex> g(mu);
+                        release_object(receiver);
+                    }
+                    run_pending_deallocators();
                 }
             }
             {
@@ -1006,13 +1038,15 @@ int new_blob_buffer(const mtlcpp_call* c, uint64_t length, const void* bytes, mt
     static const char* kBufferClass = mtlcpp_intern("MTL::Buffer");
     id buf = mtlcpp_proxy_interned(c->ret_handle, kBufferClass);
     mtlcpp_proxy_set_memory(buf, blob.map, length);
+    blob.bind_seq = t.seq + 1;
     t.buffer_blobs[buf] = blob;
-    // What the host would answer, known here: a buffer over guest memory is in no heap, and Metal
-    // reports a no-copy buffer's allocation as its whole length (the blob's, in host pages).
+    // What the host would answer, known here: a buffer over guest memory is in no heap, and on
+    // Apple silicon Metal sub-allocates buffers <= 16 KiB (reporting allocatedSize == length) and
+    // rounds larger buffers up to host pages.
     static const char* kHeap = sel_getName(sel_registerName("heap"));  // the interned name, as calls carry
     static const char* kAllocated = sel_getName(sel_registerName("allocatedSize"));
     Transport::ConstAnswer heap{kHeap, true, 0, {}}, allocated{kAllocated, false, 8, {}};
-    const uint64_t         size = blob.size;
+    const uint64_t         size = length <= kHostPage ? length : (uint64_t)blob.size;
     memcpy(allocated.data, &size, 8);
     t.const_answers[buf] = {heap, allocated};
     ret->ptr = buf;
@@ -1123,7 +1157,7 @@ int Transport::flush_host_buffer(const void* obj, bool reclaim_shadow) {
     if (hb.shadow && (mtlcpp_proxy_flags(obj) & MTLCPP_PROXY_CPU_DIRTY)) {
         if (stage_write(mtlcpp_handle(obj), hb.shadow, 0, hb.length) != 0) return -1;
     }
-    if (reclaim_shadow && hb.shadow) {
+    if (reclaim_shadow && hb.shadow && !hb.caller_owned) {
         munmap(hb.shadow, hb.aligned_len);
         hb.shadow = nullptr;
     }
@@ -1133,7 +1167,8 @@ int Transport::flush_host_buffer(const void* obj, bool reclaim_shadow) {
 
 // Tier-2 host-backed shared MTLBuffer: allocated directly in host Metal memory outside the
 // virtio-gpu PCI BAR. Consumes 0 bytes of PCI BAR and 0 bytes of guest RAM unless contents() is called.
-int new_host_buffer(const mtlcpp_call* c, uint64_t length, uint64_t options, const void* bytes, mtlcpp_val* ret) {
+int new_host_buffer(const mtlcpp_call* c, uint64_t length, uint64_t options, const void* bytes, mtlcpp_val* ret,
+                    bool caller_owned = false, const void* deallocator = nullptr) {
     Transport& t = T();
     if (!t.new_buf_len_id) t.new_buf_len_id = t.name_id("newBufferWithLength:options:");
     const size_t   start = t.batch.size();
@@ -1154,8 +1189,13 @@ int new_host_buffer(const mtlcpp_call* c, uint64_t length, uint64_t options, con
     const size_t       aligned = (length ? length + kHostPage - 1 : kHostPage) / kHostPage * kHostPage;
     id                 buf = mtlcpp_proxy_interned(c->ret_handle, kBufferClass);
     mtlcpp_proxy_set_length(buf, length);
-    mtlcpp_proxy_set_flags(buf, MTLCPP_PROXY_HOST_BUF | (bytes ? MTLCPP_PROXY_GPU_USED : 0));
-    t.host_buffers[buf] = Transport::HostBuffer{length, aligned, nullptr};
+    const uint32_t init_flags = caller_owned
+                                    ? (MTLCPP_PROXY_HOST_BUF | MTLCPP_PROXY_CPU_DIRTY)
+                                    : (MTLCPP_PROXY_HOST_BUF | (bytes ? MTLCPP_PROXY_GPU_USED : 0));
+    mtlcpp_proxy_set_flags(buf, init_flags);
+    t.host_buffers[buf] = Transport::HostBuffer{
+        length, aligned, caller_owned ? const_cast<void*>(bytes) : nullptr, caller_owned,
+        (caller_owned && deallocator) ? _Block_copy(deallocator) : nullptr};
 
     static const char* kHeap = sel_getName(sel_registerName("heap"));
     static const char* kAllocated = sel_getName(sel_registerName("allocatedSize"));
@@ -1163,13 +1203,13 @@ int new_host_buffer(const mtlcpp_call* c, uint64_t length, uint64_t options, con
     Transport::ConstAnswer heap{kHeap, true, 0, {}};
     Transport::ConstAnswer allocated{kAllocated, false, 8, {}};
     Transport::ConstAnswer smode{kStorageMode, false, 8, {}};
-    const uint64_t         alloc_sz = aligned;
+    const uint64_t         alloc_sz = (!caller_owned && length <= kHostPage) ? length : (uint64_t)aligned;
     const uint64_t         storage = (options >> 4) & 0xF;
     memcpy(allocated.data, &alloc_sz, 8);
     memcpy(smode.data, &storage, 8);
     t.const_answers[buf] = {heap, allocated, smode};
 
-    if (bytes && length > 0) {
+    if (!caller_owned && bytes && length > 0) {
         if (t.stage_write(c->ret_handle, bytes, 0, length) != 0) {
             release_object(buf);
             return -1;
@@ -1348,12 +1388,16 @@ static int virtio_backend_locked(Transport& t, std::unique_lock<std::mutex>& g, 
                 memcpy(lib_call.args[0].data + 4, &size64, 8);
                 return virtio_backend_locked(t, g, &lib_call, ret);
             }
-        } else if (!strcmp(sel, "newBufferWithBytesNoCopy:length:options:deallocator:") && c->nargs >= 4 &&
-                   !c->args[3].ptr) {
-            uint64_t length = 0, options = 0;
+        } else if (!strcmp(sel, "newBufferWithBytesNoCopy:length:options:deallocator:") && c->nargs >= 4) {
+            const void* ptr = c->args[0].ptr;
+            uint64_t    length = 0, options = 0;
             memcpy(&length, c->args[1].data, 8);
             memcpy(&options, c->args[2].data, 8);
-            return new_host_buffer(c, length, options, c->args[0].ptr, ret);
+            if (!ptr || !length) {
+                ret->ptr = nullptr;
+                return 0;
+            }
+            return new_host_buffer(c, length, options, ptr, ret, /*caller_owned=*/true, c->args[3].ptr);
         } else if (!strcmp(sel, "respondsToSelector:") && c->nargs >= 1 && c->args[0].kind[0] == ':' &&
                    c->args[0].ptr) {
             const char* qsel = (const char*)c->args[0].ptr;
@@ -1456,8 +1500,10 @@ static int virtio_backend_locked(Transport& t, std::unique_lock<std::mutex>& g, 
                     if (hb.shadow && (pf & MTLCPP_PROXY_CPU_DIRTY)) {
                         if (rlen > 0 && t.stage_write(c->receiver, (const uint8_t*)hb.shadow + loc, loc, rlen) != 0) return -1;
                         if (loc == 0 && rlen >= hb.length) {
-                            munmap(hb.shadow, hb.aligned_len);
-                            hb.shadow = nullptr;
+                            if (!hb.caller_owned) {
+                                munmap(hb.shadow, hb.aligned_len);
+                                hb.shadow = nullptr;
+                            }
                             mtlcpp_proxy_set_flags(c->receiver_obj, MTLCPP_PROXY_HOST_BUF | MTLCPP_PROXY_GPU_USED);
                         }
                     }
@@ -1681,7 +1727,10 @@ extern "C" int mtlcpp_virtio_backend(const mtlcpp_call* c, mtlcpp_val* ret, void
         fprintf(stderr, "mtlcpp: no Metal virtio-gpu device (capset %u)\n", MTLV_CAPSET_ID);
         return -1;
     }
-    return virtio_backend_locked(t, g, c, ret);
+    int rc = virtio_backend_locked(t, g, c, ret);
+    if (g.owns_lock()) g.unlock();
+    run_pending_deallocators();
+    return rc;
 }
 
 namespace {
@@ -1693,7 +1742,13 @@ void release_object(const void* obj) {
     if (pf & MTLCPP_PROXY_HOST_BUF) {
         auto hit = T().host_buffers.find(obj);
         if (hit != T().host_buffers.end()) {
-            if (hit->second.shadow) munmap(hit->second.shadow, hit->second.aligned_len);
+            if (hit->second.deallocator) {
+                t_pending_deallocs.push_back(
+                    Transport::PendingDealloc{hit->second.deallocator, hit->second.shadow, hit->second.length});
+            }
+            if (hit->second.shadow && !hit->second.caller_owned) {
+                munmap(hit->second.shadow, hit->second.aligned_len);
+            }
             T().host_buffers.erase(hit);
         }
     }
@@ -1717,8 +1772,14 @@ void release_object(const void* obj) {
         t.queued++;
     }
     if (blob != T().buffer_blobs.end()) {  // a shared buffer: its blob goes too
-        T().blob_destroy(blob->second);
+        Blob b = blob->second;
         T().buffer_blobs.erase(blob);
+        // If FN_BLOB_BUFFER for this blob has not yet completed on the host, flush before closing
+        // the GEM handle so RESOURCE_UNREF does not race ahead of the queued bind message.
+        if (b.bind_seq && (int32_t)(b.bind_seq - T().last_completed_seq) > 0) {
+            T().flush(nullptr);
+        }
+        T().blob_destroy(b);
     }
 }
 }  // namespace
