@@ -83,12 +83,13 @@ final class MetalVirtioGPU: NSObject, VZCustomVirtioDeviceConfigurationDelegate,
         c.pciClassID = 0x03  // display controller
         c.pciSubclassID = 0x80  // other
         c.virtioQueueCount = 2  // controlq, cursorq
-        c.optionalFeatures.subset0 = VGPU.featVirgl | VGPU.featResourceBlob | VGPU.featContextInit
+        c.optionalFeatures.subset0 = VGPU.featVirgl | VGPU.featResourceBlob | VGPU.featContextInit | VGPU.featBlobAlignment
         var cfg = Writer()
         cfg.u32(0)  // events_read
         cfg.u32(0)  // events_clear
         cfg.u32(0)  // num_scanouts: render-only
         cfg.u32(1)  // num_capsets
+        cfg.u32(UInt32(exec.pageSize))  // blob_alignment (VIRTIO_GPU_F_BLOB_ALIGNMENT, Linux 7.2+)
         c.deviceSpecificConfiguration = VZVirtioDeviceSpecificConfiguration(configurationData: cfg.data)
         // --shm-gb 0: no host-visible window (isolates the device from its shared-memory region).
         c.sharedMemoryRegions = shmSize == 0 ? [] : [
@@ -126,6 +127,7 @@ final class MetalVirtioGPU: NSObject, VZCustomVirtioDeviceConfigurationDelegate,
         } else {
             log("gpu: DRIVER_OK")
         }
+        exec.prewarmStandby(deviceQueue: deviceQueue)
     }
 
     func customVirtioDeviceWillReset(_ device: VZCustomVirtioDevice) {

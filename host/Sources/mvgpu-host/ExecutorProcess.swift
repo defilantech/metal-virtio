@@ -9,7 +9,14 @@ import Foundation
 /// compromised executor that stops reading holds up only itself, and one whose backlog passes
 /// `maxBacklog` is ended.
 final class ExecutorProcess {
-    let ctxID: UInt32
+    private let ctxIDLock = NSLock()
+    private var _ctxID: UInt32
+    var ctxID: UInt32 {
+        ctxIDLock.lock()
+        defer { ctxIDLock.unlock() }
+        return _ctxID
+    }
+    let binaryPath: String
     let pid: pid_t
     private let sock: Int32
     private let writeQueue: DispatchQueue
@@ -63,7 +70,8 @@ final class ExecutorProcess {
             throw ProtocolError("starting \(path) failed: errno \(-pid)")
         }
         self.privateDir = dir
-        self.ctxID = ctxID
+        self.binaryPath = path
+        self._ctxID = ctxID
         self.pid = pid
         self.sock = s
         self.writeQueue = DispatchQueue(label: "mvgpu.exec.write.\(ctxID)")
@@ -79,6 +87,13 @@ final class ExecutorProcess {
             guard let self, self.hello == nil else { return }
             self.refuse("no sandbox check within \(Int(ExecutorProcess.helloDeadline)) s")
         }
+    }
+
+    /// Assigns a pre-warmed standby executor (ctxID == 0) to a live guest context.
+    func assign(ctxID: UInt32) {
+        ctxIDLock.lock()
+        _ctxID = ctxID
+        ctxIDLock.unlock()
     }
 
     deinit { close(sock) }

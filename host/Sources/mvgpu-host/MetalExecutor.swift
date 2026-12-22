@@ -547,13 +547,51 @@ final class MetalExecutor {
     /// The executor binary mvgpu-host would start (checked against the shares at start-up).
     static var resolvedExecutorPath: String { executorPath }
 
-    /// The context's executor process, started on first use.
+    /// One pre-warmed sandboxed executor waiting for the next context (device queue only).
+    /// Started on DRIVER_OK and replenished after each claim so a new guest process avoids the
+    /// sandbox and Metal initialization latency on first use.
+    private var standbyExecutor: ExecutorProcess?
+    private var standbyEnabled = false
+
+    /// Starts a pre-warmed standby executor (device queue only) if none is waiting and room
+    /// remains within `limits.maxExecutors`.
+    func prewarmStandby(deviceQueue: DispatchQueue) {
+        standbyEnabled = true
+        guard !MetalExecutor.executorsInProcess else { return }
+        if let s = standbyExecutor, s.stopped == nil, s.binaryPath == MetalExecutor.executorPath { return }
+        if let s = standbyExecutor {
+            standbyExecutor = nil
+            s.terminate()
+        }
+        let running = contexts.values.filter { $0.exec != nil }.count
+        guard running + 1 <= limits.maxExecutors else { return }
+        guard FileManager.default.isExecutableFile(atPath: MetalExecutor.executorPath) else { return }
+        do {
+            standbyExecutor = try ExecutorProcess(path: MetalExecutor.executorPath, ctxID: 0, deviceQueue: deviceQueue, owner: self)
+        } catch {
+            log("standby executor: \(error)")
+        }
+    }
+
+    /// The context's executor process, claimed from the pre-warmed standby or started on first use.
     func executorProcess(_ ctx: Context, deviceQueue: DispatchQueue) -> ExecutorProcess? {
         if let ex = ctx.exec { return ex }
         let running = contexts.values.filter { $0.exec != nil }.count
         guard running < limits.maxExecutors else {
             log("ctx \(ctx.id): executor limit (\(limits.maxExecutors)) reached")
             return nil
+        }
+        if let warm = standbyExecutor {
+            standbyExecutor = nil
+            if warm.stopped == nil && warm.binaryPath == MetalExecutor.executorPath {
+                warm.assign(ctxID: ctx.id)
+                warm.configureMemoryBudget(effectiveMemoryBudget(for: ctx))
+                ctx.exec = warm
+                log("ctx \(ctx.id) claimed pre-warmed executor (pid \(warm.pid))")
+                if standbyEnabled { prewarmStandby(deviceQueue: deviceQueue) }
+                return warm
+            }
+            warm.terminate()
         }
         let t0 = DispatchTime.now().uptimeNanoseconds
         do {
@@ -672,6 +710,11 @@ final class MetalExecutor {
     /// Drops contexts. Resources are taken separately (takeAllResources) so the device can keep
     /// any still-mapped memory alive until it is unmapped.
     func reset() {
+        standbyEnabled = false
+        if let s = standbyExecutor {
+            standbyExecutor = nil
+            s.terminate()
+        }
         for id in Array(contexts.keys) { destroyContext(id) }
         for g in quotaGroups { g.revoked = true }
         quotaGroups.removeAll()

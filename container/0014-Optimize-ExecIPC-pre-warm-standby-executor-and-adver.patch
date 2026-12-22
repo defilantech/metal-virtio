@@ -1,0 +1,273 @@
+From 910742fb8fe7e5e4f29a325278fc3534300c2677 Mon Sep 17 00:00:00 2001
+From: Christopher Maher <chris@mahercode.io>
+Date: Tue, 22 Dec 2026 11:47:39 -0800
+Subject: [PATCH] Optimize ExecIPC, pre-warm standby executor, and advertise
+ BLOB_ALIGNMENT
+
+---
+ .../ContainerMetalGPU/ExecutorProcess.swift   | 19 ++++-
+ Sources/ContainerMetalGPU/MetalExecutor.swift | 45 +++++++++++-
+ Sources/ContainerMetalGPU/Protocol.swift      |  1 +
+ Sources/ContainerMetalGPU/VirtioGPU.swift     |  4 +-
+ Sources/ExecIPC/ExecIPC.c                     | 72 ++++++++++++++-----
+ 5 files changed, 119 insertions(+), 22 deletions(-)
+
+diff --git a/Sources/ContainerMetalGPU/ExecutorProcess.swift b/Sources/ContainerMetalGPU/ExecutorProcess.swift
+index 8c89442..ae6e3bd 100644
+--- a/Sources/ContainerMetalGPU/ExecutorProcess.swift
++++ b/Sources/ContainerMetalGPU/ExecutorProcess.swift
+@@ -9,7 +9,14 @@ import Foundation
+ /// compromised executor that stops reading holds up only itself, and one whose backlog passes
+ /// `maxBacklog` is ended.
+ final class ExecutorProcess {
+-    let ctxID: UInt32
++    private let ctxIDLock = NSLock()
++    private var _ctxID: UInt32
++    var ctxID: UInt32 {
++        ctxIDLock.lock()
++        defer { ctxIDLock.unlock() }
++        return _ctxID
++    }
++    let binaryPath: String
+     let pid: pid_t
+     private let sock: Int32
+     private let writeQueue: DispatchQueue
+@@ -63,7 +70,8 @@ final class ExecutorProcess {
+             throw ProtocolError("starting \(path) failed: errno \(-pid)")
+         }
+         self.privateDir = dir
+-        self.ctxID = ctxID
++        self.binaryPath = path
++        self._ctxID = ctxID
+         self.pid = pid
+         self.sock = s
+         self.writeQueue = DispatchQueue(label: "mvgpu.exec.write.\(ctxID)")
+@@ -81,6 +89,13 @@ final class ExecutorProcess {
+         }
+     }
+ 
++    /// Assigns a pre-warmed standby executor (ctxID == 0) to a live guest context.
++    func assign(ctxID: UInt32) {
++        ctxIDLock.lock()
++        _ctxID = ctxID
++        ctxIDLock.unlock()
++    }
++
+     deinit { close(sock) }
+ 
+     /// Ends every executor this process started, at once: the device is stopping or the process exits. A
+diff --git a/Sources/ContainerMetalGPU/MetalExecutor.swift b/Sources/ContainerMetalGPU/MetalExecutor.swift
+index 4e993b4..e823764 100644
+--- a/Sources/ContainerMetalGPU/MetalExecutor.swift
++++ b/Sources/ContainerMetalGPU/MetalExecutor.swift
+@@ -547,7 +547,33 @@ final class MetalExecutor {
+     /// The executor binary mvgpu-host would start (checked against the shares at start-up).
+     static var resolvedExecutorPath: String { executorPath }
+ 
+-    /// The context's executor process, started on first use.
++    /// One pre-warmed sandboxed executor waiting for the next context (device queue only).
++    /// Started on DRIVER_OK and replenished after each claim so a new guest process avoids the
++    /// sandbox and Metal initialization latency on first use.
++    private var standbyExecutor: ExecutorProcess?
++    private var standbyEnabled = false
++
++    /// Starts a pre-warmed standby executor (device queue only) if none is waiting and room
++    /// remains within `limits.maxExecutors`.
++    func prewarmStandby(deviceQueue: DispatchQueue) {
++        standbyEnabled = true
++        guard !MetalExecutor.executorsInProcess else { return }
++        if let s = standbyExecutor, s.stopped == nil, s.binaryPath == MetalExecutor.executorPath { return }
++        if let s = standbyExecutor {
++            standbyExecutor = nil
++            s.terminate()
++        }
++        let running = contexts.values.filter { $0.exec != nil }.count
++        guard running + 1 <= limits.maxExecutors else { return }
++        guard FileManager.default.isExecutableFile(atPath: MetalExecutor.executorPath) else { return }
++        do {
++            standbyExecutor = try ExecutorProcess(path: MetalExecutor.executorPath, ctxID: 0, deviceQueue: deviceQueue, owner: self)
++        } catch {
++            log("standby executor: \(error)")
++        }
++    }
++
++    /// The context's executor process, claimed from the pre-warmed standby or started on first use.
+     func executorProcess(_ ctx: Context, deviceQueue: DispatchQueue) -> ExecutorProcess? {
+         if let ex = ctx.exec { return ex }
+         let running = contexts.values.filter { $0.exec != nil }.count
+@@ -555,6 +581,18 @@ final class MetalExecutor {
+             log("ctx \(ctx.id): executor limit (\(limits.maxExecutors)) reached")
+             return nil
+         }
++        if let warm = standbyExecutor {
++            standbyExecutor = nil
++            if warm.stopped == nil && warm.binaryPath == MetalExecutor.executorPath {
++                warm.assign(ctxID: ctx.id)
++                warm.configureMemoryBudget(effectiveMemoryBudget(for: ctx))
++                ctx.exec = warm
++                log("ctx \(ctx.id) claimed pre-warmed executor (pid \(warm.pid))")
++                if standbyEnabled { prewarmStandby(deviceQueue: deviceQueue) }
++                return warm
++            }
++            warm.terminate()
++        }
+         let t0 = DispatchTime.now().uptimeNanoseconds
+         do {
+             let ex = try ExecutorProcess(path: MetalExecutor.executorPath, ctxID: ctx.id, deviceQueue: deviceQueue, owner: self)
+@@ -672,6 +710,11 @@ final class MetalExecutor {
+     /// Drops contexts. Resources are taken separately (takeAllResources) so the device can keep
+     /// any still-mapped memory alive until it is unmapped.
+     func reset() {
++        standbyEnabled = false
++        if let s = standbyExecutor {
++            standbyExecutor = nil
++            s.terminate()
++        }
+         for id in Array(contexts.keys) { destroyContext(id) }
+         for g in quotaGroups { g.revoked = true }
+         quotaGroups.removeAll()
+diff --git a/Sources/ContainerMetalGPU/Protocol.swift b/Sources/ContainerMetalGPU/Protocol.swift
+index ee7ea21..1241bee 100644
+--- a/Sources/ContainerMetalGPU/Protocol.swift
++++ b/Sources/ContainerMetalGPU/Protocol.swift
+@@ -34,6 +34,7 @@ enum VGPU {
+     static let featVirgl: UInt32 = 1 << 0  // required: gates CONTEXT_INIT, EXECBUFFER, HOST3D blobs
+     static let featResourceBlob: UInt32 = 1 << 3
+     static let featContextInit: UInt32 = 1 << 4
++    static let featBlobAlignment: UInt32 = 1 << 5  // Linux 7.2+: struct virtio_gpu_config.blob_alignment
+ 
+     static let blobMemHost3D: UInt32 = 2
+     static let mapCacheCached: UInt32 = 1
+diff --git a/Sources/ContainerMetalGPU/VirtioGPU.swift b/Sources/ContainerMetalGPU/VirtioGPU.swift
+index d454841..efbb024 100644
+--- a/Sources/ContainerMetalGPU/VirtioGPU.swift
++++ b/Sources/ContainerMetalGPU/VirtioGPU.swift
+@@ -84,12 +84,13 @@ final class MetalVirtioGPU: NSObject, VZCustomVirtioDeviceConfigurationDelegate,
+         c.pciClassID = 0x03  // display controller
+         c.pciSubclassID = 0x80  // other
+         c.virtioQueueCount = 2  // controlq, cursorq
+-        c.optionalFeatures.subset0 = VGPU.featVirgl | VGPU.featResourceBlob | VGPU.featContextInit
++        c.optionalFeatures.subset0 = VGPU.featVirgl | VGPU.featResourceBlob | VGPU.featContextInit | VGPU.featBlobAlignment
+         var cfg = Writer()
+         cfg.u32(0)  // events_read
+         cfg.u32(0)  // events_clear
+         cfg.u32(0)  // num_scanouts: render-only
+         cfg.u32(1)  // num_capsets
++        cfg.u32(UInt32(exec.pageSize))  // blob_alignment (VIRTIO_GPU_F_BLOB_ALIGNMENT, Linux 7.2+)
+         c.deviceSpecificConfiguration = VZVirtioDeviceSpecificConfiguration(configurationData: cfg.data)
+         // --shm-gb 0: no host-visible window (isolates the device from its shared-memory region).
+         c.sharedMemoryRegions = shmSize == 0 ? [] : [
+@@ -127,6 +128,7 @@ final class MetalVirtioGPU: NSObject, VZCustomVirtioDeviceConfigurationDelegate,
+         } else {
+             log("gpu: DRIVER_OK")
+         }
++        exec.prewarmStandby(deviceQueue: deviceQueue)
+     }
+ 
+     func customVirtioDeviceWillReset(_ device: VZCustomVirtioDevice) {
+diff --git a/Sources/ExecIPC/ExecIPC.c b/Sources/ExecIPC/ExecIPC.c
+index e326be8..1739652 100644
+--- a/Sources/ExecIPC/ExecIPC.c
++++ b/Sources/ExecIPC/ExecIPC.c
+@@ -68,33 +68,64 @@ static int read_all(int sock, void* p, size_t n) {
+ 
+ int exec_send(int sock, uint32_t type, uint64_t id, const void* payload, size_t len, int fd) {
+     Header       h = {type, 0, id, len};
+-    struct iovec iov = {&h, sizeof h};
++    struct iovec iov[2] = {{&h, sizeof h}, {(void*)payload, len}};
++    int          iovcnt = len ? 2 : 1;
++    // Fast path (no descriptor): write header and payload in one writev syscall instead of two.
++    if (fd < 0) {
++        size_t sent = 0, total = sizeof h + len;
++        while (sent < total) {
++            struct iovec cur[2];
++            int          n = 0;
++            if (sent < sizeof h) {
++                cur[n].iov_base = (uint8_t*)&h + sent;
++                cur[n].iov_len = sizeof h - sent;
++                n++;
++                if (len) {
++                    cur[n].iov_base = (void*)payload;
++                    cur[n].iov_len = len;
++                    n++;
++                }
++            } else {
++                cur[n].iov_base = (uint8_t*)payload + (sent - sizeof h);
++                cur[n].iov_len = total - sent;
++                n++;
++            }
++            ssize_t w = writev(sock, cur, n);
++            if (w < 0) {
++                if (errno == EINTR) continue;
++                return -errno;
++            }
++            sent += (size_t)w;
++        }
++        return 0;
++    }
+     union {
+         struct cmsghdr c;
+         char           buf[CMSG_SPACE(sizeof(int))];
+     } ctl;
+     struct msghdr m = {0};
+-    m.msg_iov = &iov;
+-    m.msg_iovlen = 1;
+-    if (fd >= 0) {
+-        memset(&ctl, 0, sizeof ctl);
+-        m.msg_control = ctl.buf;
+-        m.msg_controllen = sizeof ctl.buf;
+-        struct cmsghdr* c = CMSG_FIRSTHDR(&m);
+-        c->cmsg_level = SOL_SOCKET;
+-        c->cmsg_type = SCM_RIGHTS;
+-        c->cmsg_len = CMSG_LEN(sizeof(int));
+-        memcpy(CMSG_DATA(c), &fd, sizeof(int));
+-    }
++    m.msg_iov = iov;
++    m.msg_iovlen = iovcnt;
++    memset(&ctl, 0, sizeof ctl);
++    m.msg_control = ctl.buf;
++    m.msg_controllen = sizeof ctl.buf;
++    struct cmsghdr* c = CMSG_FIRSTHDR(&m);
++    c->cmsg_level = SOL_SOCKET;
++    c->cmsg_type = SCM_RIGHTS;
++    c->cmsg_len = CMSG_LEN(sizeof(int));
++    memcpy(CMSG_DATA(c), &fd, sizeof(int));
+     ssize_t w;
+     do w = sendmsg(sock, &m, 0);
+     while (w < 0 && errno == EINTR);
+     if (w < 0) return -errno;
+-    if ((size_t)w < sizeof h) {  // the rest of the header; the descriptor went with the first part
+-        int e = write_all(sock, (const uint8_t*)&h + w, sizeof h - (size_t)w);
++    size_t sent = (size_t)w;
++    if (sent < sizeof h) {  // the rest of the header; the descriptor went with the first part
++        int e = write_all(sock, (const uint8_t*)&h + sent, sizeof h - sent);
+         if (e) return e;
++        sent = sizeof h;
+     }
+-    return len ? write_all(sock, payload, len) : 0;
++    size_t pay_sent = sent - sizeof h;
++    return pay_sent < len ? write_all(sock, (const uint8_t*)payload + pay_sent, len - pay_sent) : 0;
+ }
+ 
+ int exec_recv(int sock, uint32_t* type, uint64_t* id, void** payload, size_t* len, int* fd) {
+@@ -183,10 +214,15 @@ pid_t exec_spawn(const char* path, char* const envp[], int* sock, int* logfd) {
+     fcntl(sv[0], F_SETFD, FD_CLOEXEC);
+     fcntl(lp[0], F_SETFD, FD_CLOEXEC);
+     // A write to a peer that is gone must be an error, not SIGPIPE: on the VM process's side a
+-    // signal would take down every guest because one executor died.
+-    int one = 1;
++    // signal would take down every guest because one executor died. Raise the socket buffers from
++    // macOS's 8 KiB default so batched MLX/metal-cpp frames (up to 128 KiB) cross in one wakeup.
++    int one = 1, sockbuf = 256 << 10;
+     setsockopt(sv[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+     setsockopt(sv[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
++    setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &sockbuf, sizeof sockbuf);
++    setsockopt(sv[0], SOL_SOCKET, SO_RCVBUF, &sockbuf, sizeof sockbuf);
++    setsockopt(sv[1], SOL_SOCKET, SO_SNDBUF, &sockbuf, sizeof sockbuf);
++    setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &sockbuf, sizeof sockbuf);
+     posix_spawn_file_actions_t fa;
+     posix_spawn_file_actions_init(&fa);
+     posix_spawn_file_actions_adddup2(&fa, sv[1], 3);
+-- 
+2.54.0 (Apple Git-157)
+
