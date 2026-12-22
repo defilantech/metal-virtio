@@ -325,9 +325,9 @@ not done, and how to report a problem privately. In short:
 | `scripts/`, `poc/memcheck.c`, `poc/execcheck.c` | Set up, run and reach the VM, probe region sizes, interleaved native vs VM `llama-bench`, the host-swap harness and its memory checkers. |
 | `.github/workflows/` | PR checks (`ci.yml`, `dco.yml`), automated releases (`release-please.yml`), and arm64 release artifacts (`release.yml`: llama.cpp image + guest kernels with build provenance). |
 | `container/` | Thirteen patches for apple/container 1.8.0: the device as a `VZInstanceExtension` and `--gpus`; the sandboxed executor; the security hardening; the `gpu-shm` region size; per-context sandboxed executors for `mtlv`; shared-memory region validation; per-container `--gpu-memory` budget; per-context memory/aperture/blob quotas; host-enforced Kubernetes pod quota grants; per-context active command-buffer shaping; `MsgExec` hot-path dispatch; `MsgExec` host-backed buffer transfer ops; best-effort `mlock` pinning for non-mappable weight blobs. |
-| `kernel/` | Guest kernels for container VMs: apple/containerization's `config-arm64` plus `CONFIG_DRM_VIRTIO_GPU`, and a Kubernetes-node fragment. |
+| `kernel/` | Guest kernels for container VMs: apple/containerization's `config-arm64` plus `CONFIG_DRM_VIRTIO_GPU`, a Kubernetes-node fragment, 16K page-size fragment, and upstream-targeted Linux `virtio-gpu` cleanup patches (`kernel/patches/`). |
 | `k8s/` | LLMKube on a Mac node: images, capacity-aware device plugin (`device-plugin/`), manifests, benchmarks, and joining an existing cluster. |
-| `docs/` | Design, Kubernetes GPU scheduling guide ([k8s-gpu-scheduling.md](docs/k8s-gpu-scheduling.md)), results and raw outputs. |
+| `docs/` | Design, wire protocol v2 specification ([protocol-spec.md](docs/protocol-spec.md)), Kubernetes GPU scheduling guide ([k8s-gpu-scheduling.md](docs/k8s-gpu-scheduling.md)), results and raw outputs. |
 
 ## Contributing
 
