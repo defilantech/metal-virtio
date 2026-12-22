@@ -71,6 +71,10 @@ COPY --from=builder /opt/mlx-venv /opt/mlx-venv
 COPY test_python_mlx.py /app/test_python_mlx.py
 
 ENV PATH="/opt/mlx-venv/bin:${PATH}"
+# Batch more ops/bytes per MTLCommandBuffer over virtio-gpu (cut commits/token ~10x on MoE models;
+# overridable at runtime with `container run -e MLX_MAX_MB_PER_BUFFER=...`).
+ENV MLX_MAX_MB_PER_BUFFER=500
+ENV MLX_MAX_OPS_PER_BUFFER=500
 WORKDIR /app
 
 CMD ["python3", "/app/test_python_mlx.py"]
