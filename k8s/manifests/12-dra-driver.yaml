@@ -1,0 +1,112 @@
+# Kubernetes 1.36+ Dynamic Resource Allocation (DRA) driver for metal-virtio (DRAConsumableCapacity + CDI).
+# Requires kube-apiserver/kube-scheduler/kubelet with resource.k8s.io/v1 + DRAConsumableCapacity enabled,
+# and containerd configured with enable_cdi = true.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: metal-virtio-dra-driver
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: metal-virtio-dra-driver
+rules:
+  - apiGroups: ["resource.k8s.io"]
+    resources: ["resourceslices"]
+    verbs: ["get", "list", "create", "update", "delete"]
+  - apiGroups: ["resource.k8s.io"]
+    resources: ["resourceclaims"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: metal-virtio-dra-driver
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: metal-virtio-dra-driver
+subjects:
+  - kind: ServiceAccount
+    name: metal-virtio-dra-driver
+    namespace: kube-system
+---
+apiVersion: resource.k8s.io/v1
+kind: DeviceClass
+metadata:
+  name: metal-virtio-gpu
+spec:
+  selectors:
+    - cel:
+        expression: device.driver == "gpu.metal-virtio.dev"
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: metal-virtio-dra-driver
+  namespace: kube-system
+spec:
+  selector:
+    matchLabels:
+      app: metal-virtio-dra-driver
+  template:
+    metadata:
+      labels:
+        app: metal-virtio-dra-driver
+    spec:
+      serviceAccountName: metal-virtio-dra-driver
+      nodeSelector:
+        kubernetes.io/arch: arm64
+      containers:
+        - name: dra-driver
+          image: metal-virtio-dra-driver:dev
+          imagePullPolicy: IfNotPresent
+          args:
+            - --render-node=/dev/dri/renderD128
+            - --reserve-gib=2
+            - --metrics-addr=:9403
+            # Uncomment when the node VM runs with --gpu-quota-admin-key for host-enforced pod quotas:
+            # - --admin-key-file=/etc/metal-virtio/quota-admin.key
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+          ports:
+            - name: metrics
+              containerPort: 9403
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - name: dri
+              mountPath: /dev/dri
+            - name: cdi
+              mountPath: /var/run/cdi
+            - name: plugins
+              mountPath: /var/lib/kubelet/plugins/gpu.metal-virtio.dev
+            - name: plugins-registry
+              mountPath: /var/lib/kubelet/plugins_registry
+            # - name: quota-admin-key
+            #   mountPath: /etc/metal-virtio/quota-admin.key
+            #   readOnly: true
+      volumes:
+        - name: dri
+          hostPath:
+            path: /dev/dri
+        - name: cdi
+          hostPath:
+            path: /var/run/cdi
+            type: DirectoryOrCreate
+        - name: plugins
+          hostPath:
+            path: /var/lib/kubelet/plugins/gpu.metal-virtio.dev
+            type: DirectoryOrCreate
+        - name: plugins-registry
+          hostPath:
+            path: /var/lib/kubelet/plugins_registry
+            type: Directory
+        # - name: quota-admin-key
+        #   hostPath:
+        #     path: /etc/metal-virtio/quota-admin.key
+        #     type: File

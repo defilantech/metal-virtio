@@ -1,0 +1,36 @@
+# Example Kubernetes 1.36+ DRA workload requesting independent GPU memory (8Gi) and PCI BAR
+# aperture (2Gi) capacities from the shared metal-gpu-0 device on a Mac node.
+apiVersion: resource.k8s.io/v1
+kind: ResourceClaimTemplate
+metadata:
+  name: metal-virtio-8gi-gpu
+  namespace: default
+spec:
+  spec:
+    devices:
+      requests:
+        - name: gpu
+          exactly:
+            deviceClassName: metal-virtio-gpu
+            capacity:
+              requests:
+                memory: 8Gi
+                aperture: 2Gi
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: metal-smi-dra-check
+  namespace: default
+spec:
+  restartPolicy: Never
+  containers:
+    - name: check
+      image: ghcr.io/defilantech/llmkube-llama-mtlv:1c9c6b3-test
+      command: ["/app/test-backend-ops", "-b", "MTL0", "-o", "ADD"]
+      resources:
+        claims:
+          - name: gpu
+  resourceClaims:
+    - name: gpu
+      resourceClaimTemplateName: metal-virtio-8gi-gpu
