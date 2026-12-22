@@ -64,6 +64,7 @@ jobs:
           mkdir ctx
           rsync -a --exclude .git --exclude '/llama.cpp/build*' --exclude '*.gguf' poc/llama.cpp ctx/
           rsync -a --exclude smoke poc/mtlv ctx/
+          rsync -a --exclude metal-smi poc/tools ctx/
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -172,3 +173,104 @@ jobs:
             out/vmlinux-arm64-gpu-16k
             out/vmlinux-arm64-gpu-k8s
             out/vmlinux-arm64-gpu-k8s-16k
+
+  tools:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build metal-smi linux/arm64 binary
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc linux-libc-dev
+          mkdir -p out
+          cc -O2 -Wall -Wextra -Werror -Ipoc/mtlv poc/tools/metal-smi.c -o out/metal-smi-linux-arm64
+          (cd out && sha256sum metal-smi-linux-arm64 > metal-smi-linux-arm64.sha256 && cat metal-smi-linux-arm64.sha256)
+
+      - name: Attach metal-smi to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          gh release upload --repo "$GITHUB_REPOSITORY" --clobber -- "$TAG" \
+            out/metal-smi-linux-arm64 out/metal-smi-linux-arm64.sha256
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        continue-on-error: true
+        with:
+          subject-path: out/metal-smi-linux-arm64
+
+  k8s-images:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push metal-virtio-device-plugin linux/arm64
+        id: dp
+        env:
+          TAG: ${{ inputs.tag }}
+          DP_IMAGE: ghcr.io/${{ github.repository_owner }}/metal-virtio-device-plugin
+        run: |
+          docker buildx build k8s/device-plugin --platform linux/arm64 \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.description=Capacity-aware Kubernetes GPU device plugin for metal-virtio" \
+            --tag "${DP_IMAGE}:${TAG}" --tag "${DP_IMAGE}:latest" --push --metadata-file dp-meta.json
+          echo "digest=$(jq -r '."containerimage.digest"' dp-meta.json)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        continue-on-error: true
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/metal-virtio-device-plugin
+          subject-digest: ${{ steps.dp.outputs.digest }}
+          push-to-registry: true
+
+      - name: Build and push metal-virtio-dra-driver linux/arm64 (when present)
+        id: dra
+        env:
+          TAG: ${{ inputs.tag }}
+          DRA_IMAGE: ghcr.io/${{ github.repository_owner }}/metal-virtio-dra-driver
+        run: |
+          if [ ! -f k8s/dra-driver/Dockerfile ]; then
+            echo "skipped=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          docker buildx build k8s/dra-driver --platform linux/arm64 \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.description=Kubernetes DRA (DRAConsumableCapacity + CDI) driver for metal-virtio" \
+            --tag "${DRA_IMAGE}:${TAG}" --tag "${DRA_IMAGE}:latest" --push --metadata-file dra-meta.json
+          echo "digest=$(jq -r '."containerimage.digest"' dra-meta.json)" >> "$GITHUB_OUTPUT"
+          echo "skipped=false" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        if: steps.dra.outputs.skipped == 'false'
+        continue-on-error: true
+        with:
+          subject-name: ghcr.io/${{ github.repository_owner }}/metal-virtio-dra-driver
+          subject-digest: ${{ steps.dra.outputs.digest }}
+          push-to-registry: true
