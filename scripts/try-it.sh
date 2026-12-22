@@ -14,7 +14,7 @@
 #   --container-dir <dir>  Reuse an existing patched apple/container checkout
 #   --kernel <path>        Reuse an existing guest kernel image
 #   --kernel-name <name>   Release kernel asset name (default: vmlinux-arm64-gpu)
-#   --release <tag>        metal-virtio release tag for kernels (default: v0.2.0)
+#   --release <tag>        metal-virtio release tag for kernels (default: v0.2.1)
 #   --model <path.gguf>    Optional GGUF model to benchmark with llama-bench (-p 512 -n 128 -r 3)
 #   --cpus <n>             vCPUs for the test container (default: 4)
 #   --memory <size>        RAM for the test container (default: 8g)
@@ -27,7 +27,7 @@ set -euo pipefail
 
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 CONTAINER_TAG="${CONTAINER_TAG:-1.8.0}"
-RELEASE_TAG="v0.2.0"
+RELEASE_TAG="v0.2.1"
 KERNEL_NAME="vmlinux-arm64-gpu"
 WORKDIR="${HOME}/Library/Caches/metal-virtio/try-it"
 CONTAINER_DIR=""
@@ -201,6 +201,9 @@ GPU_LINE=$(grep -m1 'GPU name:' "$OPS_LOG" | tr -d '\r' || true)
 FAMILY_LINES=$(grep 'GPU family:' "$OPS_LOG" | tr -d '\r' | paste -sd ';' - | sed 's/;/; /g' || true)
 SUMMARY_LINE=$(grep -E '[0-9]+/[0-9]+ tests passed|Backend MTL0:' "$OPS_LOG" | tail -n 2 | tr -d '\r' | sed 's/^ *//' | paste -sd ';' - | sed 's/;/; /g' || true)
 
+SMI_JSON=$("$CONTAINER_BIN" run --rm --gpus all --kernel "$KERNEL_PATH" --cpus "$CPUS" --memory "$MEMORY" \
+  --entrypoint /bin/sh "$TEST_IMAGE" -c 'if [ -x /app/metal-smi ]; then /app/metal-smi --json; fi' 2>/dev/null | tr -d '\r' || true)
+
 BENCH_OUT=""
 BENCH_RC=0
 if [ -n "$MODEL_PATH" ]; then
@@ -254,6 +257,14 @@ ${SUMMARY_LINE:-test summary not captured}
 ${BENCH_OUT:+
 $BENCH_OUT}
 \`\`\`
+${SMI_JSON:+
+<details>
+<summary>metal-smi --json</summary>
+
+\`\`\`json
+${SMI_JSON}
+\`\`\`
+</details>}
 
 ### What happened
 - \`test-backend-ops\` exit code: ${OPS_RC}
