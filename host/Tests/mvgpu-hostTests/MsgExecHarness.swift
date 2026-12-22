@@ -10,6 +10,7 @@ final class MsgExecHarness {
         let kind: UInt8
         let bytes: [UInt8]
         static func object(_ h: UInt64) -> Arg { Arg(kind: UInt8(ascii: "O"), bytes: le(h)) }
+        static func outObj(_ h: UInt64) -> Arg { Arg(kind: UInt8(ascii: "P"), bytes: le(h)) }
         static func objects(_ hs: [UInt64]) -> Arg { Arg(kind: UInt8(ascii: "A"), bytes: hs.flatMap { le($0) }) }
         static func cstring(_ s: String) -> Arg { Arg(kind: UInt8(ascii: "Z"), bytes: Array(s.utf8) + [0]) }
         static func u32(_ v: UInt32) -> Arg { Arg(kind: UInt8(ascii: "V"), bytes: le(v)) }
@@ -42,6 +43,13 @@ final class MsgExecHarness {
         var present: Bool? {
             guard err == 0, bytes.count >= 12, bytes[0] == UInt8(ascii: "O") else { return nil }
             return bytes[8] != 0
+        }
+        /// A C-string reply ('Z' kind, u32 len, NUL-terminated bytes).
+        var cString: String? {
+            guard err == 0, bytes.count >= 8, bytes[0] == UInt8(ascii: "Z") else { return nil }
+            let len = Int(bytes[4..<8].enumerated().reduce(0) { $0 | UInt32($1.element) << (8 * UInt32($1.offset)) })
+            guard bytes.count >= 8 + len else { return nil }
+            return String(decoding: bytes[8..<(8 + len)].prefix { $0 != 0 }, as: UTF8.self)
         }
     }
 

@@ -1,7 +1,7 @@
 # apple/container with `--gpus`
 
 The metal-virtio device running inside apple/container instead of the standalone VZ host in
-`host/`. Fourteen patches against apple/container **1.8.0** (`762220b3`, which pins containerization
+`host/`. Fifteen patches against apple/container **1.8.0** (`762220b3`, which pins containerization
 **0.60.1**). Prototype.
 
 ## What the patches do
@@ -141,6 +141,14 @@ The metal-virtio device running inside apple/container instead of the standalone
   fd) with 256 KiB Unix socket buffers, pre-warms one standby `mvgpu-exec` process on `DRIVER_OK`
   (replenished on claim and cleaned up on reset), and advertises `VIRTIO_GPU_F_BLOB_ALIGNMENT`
   (feature bit 5 + `blob_alignment` in config space) for Linux 7.2+ guests.
+
+`0015` hardens `MsgExec` `MTL4ArgumentTable` bounds and shader compile error diagnostics:
+
+- Syncs `Sources/MsgExec/MsgExec.m` with `host/Sources/MsgExec/MsgExec.m`: captures each
+  `MTL4ArgumentTable`'s own descriptor bind counts (`maxBufferBindCount`, `maxTextureBindCount`,
+  `maxSamplerStateBindCount`) and enforces them on slot writes, and scrubs `NSError` diagnostics
+  returned by `newLibraryWithSource:...` (both synchronous and completion handler paths) to keep
+  only `program_source:` blocks.
 
 The guest needs a kernel with `CONFIG_DRM_VIRTIO_GPU`; container's default kernel (Kata's) doesn't
 have it. See [../kernel](../kernel).

@@ -1,0 +1,289 @@
+From 53efd9d7b855ab7f10be812e20f07706676868db Mon Sep 17 00:00:00 2001
+From: Christopher Maher <chris@mahercode.io>
+Date: Tue, 22 Dec 2026 13:03:20 -0800
+Subject: [PATCH] Harden MsgExec MTL4ArgumentTable bounds and compile error
+ diagnostics
+
+---
+ Sources/MsgExec/MsgExec.m | 155 +++++++++++++++++++++++++++++++++-----
+ 1 file changed, 138 insertions(+), 17 deletions(-)
+
+diff --git a/Sources/MsgExec/MsgExec.m b/Sources/MsgExec/MsgExec.m
+index 2781c0f..e616bb3 100644
+--- a/Sources/MsgExec/MsgExec.m
++++ b/Sources/MsgExec/MsgExec.m
+@@ -82,6 +82,8 @@
+     BOOL               owned, isInit, isAlloc;
+     BOOL               isEndEncoding;
+     BOOL               isRecommendedWorkingSet;
++    BOOL               isNewArgTable;
++    BOOL               isLibraryCompile;
+     uint8_t            allocKind;
+     int                blocking;  // 1: waitUntilCompleted/Scheduled, 2: waitUntilSignaledValue:timeoutMS:
+     int8_t             returnsEncoder;  // -1 unknown, 0 no, 1 yes (seen once a result comes back)
+@@ -107,6 +109,7 @@
+     // Argument-table indexes and ranges (index_rules): release Metal writes at an index-scaled offset
+     // without checking it, so a value argument with a rule must fall below argLimit.
+     uint8_t            argRule[kMaxArgs];
++    uint8_t            argSlotKind[kMaxArgs];  // 1=buffer, 2=texture, 3=sampler on MTL4ArgumentTable
+     uint32_t           argLimit[kMaxArgs];
+     uint8_t            fastKind;
+     BOOL               useFFI;
+@@ -640,6 +643,10 @@ static void method_insert(MXContext* ctx, MXMethod* m) {
+         NSString* s = sn->name;
+         if ([s isEqualToString:@"recommendedMaxWorkingSetSize"]) {
+             m->isRecommendedWorkingSet = YES;
++        } else if ([s isEqualToString:@"newArgumentTableWithDescriptor:error:"]) {
++            m->isNewArgTable = YES;
++        } else if ([s hasPrefix:@"newLibraryWithSource:"]) {
++            m->isLibraryCompile = YES;
+         } else if ([s isEqualToString:@"newBufferWithLength:options:"] ||
+                    [s isEqualToString:@"newBufferWithLength:options:placementSparsePageSize:"] ||
+                    [s isEqualToString:@"newAccelerationStructureWithSize:"]) {
+@@ -770,10 +777,46 @@ static void post_event(MXContext* ctx, MXEvent* ev) {
+     if (fn) fn(user);
+ }
+ 
++// Scrubs Metal shader compiler diagnostics to keep only `program_source:` blocks (matching
++// MtlvExec's guest_safe_diagnostics) and drops any other NSError userInfo entries so host paths
++// or internal SDK header locations never reach the guest.
++static NSString* guest_safe_diagnostics(NSString* text) {
++    static NSRegularExpression* headerRegex = nil;
++    static dispatch_once_t      once;
++    dispatch_once(&once, ^{
++        headerRegex = [NSRegularExpression
++            regularExpressionWithPattern:@"^(.+?):\\d+:\\d+: (fatal error|error|warning|note|remark):"
++                                 options:0
++                                   error:nil];
++    });
++    BOOL            keep = YES;
++    NSMutableArray* out = [NSMutableArray array];
++    for (NSString* line in [text componentsSeparatedByString:@"\n"]) {
++        if ([line hasPrefix:@"In file included from"]) continue;
++        NSTextCheckingResult* m = [headerRegex firstMatchInString:line options:0 range:NSMakeRange(0, line.length)];
++        if (m) {
++            NSString* file = [line substringWithRange:[m rangeAtIndex:1]];
++            keep = [file isEqualToString:@"program_source"];
++        }
++        if (keep) [out addObject:line];
++    }
++    return [out componentsJoinedByString:@"\n"];
++}
++
++static NSError* sanitize_compile_error(NSError* err) {
++    if (!err || ![err isKindOfClass:[NSError class]]) return err;
++    NSString* desc = err.localizedDescription ?: @"";
++    NSString* scrubbed = guest_safe_diagnostics(desc);
++    return [NSError errorWithDomain:err.domain
++                               code:err.code
++                           userInfo:@{NSLocalizedDescriptionKey : scrubbed ?: @""}];
++}
++
+ // The block Metal gets in place of the guest's: up to four parameters, each an object or an
+ // integer word (kinds from kBlocks, so from metal-cpp's declarations). Calling it posts an event.
+ // Holding the context (the block retains it when copied) keeps the event queue alive.
+-static id make_block(MXContext* ctx, uint64_t cb, const char* kinds, BOOL once, uint64_t recvHandle) {
++static id make_block(MXContext* ctx, uint64_t cb, const char* kinds, BOOL once, uint64_t recvHandle,
++                     BOOL sanitizeError) {
+     const size_t n = strlen(kinds);
+     void (^b)(void*, void*, void*, void*) = ^(void* a0, void* a1, void* a2, void* a3) {
+         void*    a[4] = {a0, a1, a2, a3};
+@@ -784,8 +827,15 @@ static id make_block(MXContext* ctx, uint64_t cb, const char* kinds, BOOL once,
+         ev->guestHandle = recvHandle;
+         for (size_t i = 0; i < n; i++) {
+             ev->kinds[i] = kinds[i];
+-            if (kinds[i] == '@') ev->objs[i] = [(id)a[i] retain];  // alive only for this call otherwise
+-            else ev->words[i] = (uint64_t)a[i];
++            if (kinds[i] == '@') {
++                id obj = (id)a[i];
++                if (sanitizeError && obj && [obj isKindOfClass:[NSError class]]) {
++                    obj = sanitize_compile_error((NSError*)obj);
++                }
++                ev->objs[i] = [obj retain];  // alive only for this call otherwise
++            } else {
++                ev->words[i] = (uint64_t)a[i];
++            }
+         }
+         // A completed handler's command buffer: its status is final, so the guest need not ask
+         // (MLX checks it in every handler, a round trip each).
+@@ -899,6 +949,23 @@ static void bind(MXContext* ctx, uint64_t handle, id obj, BOOL owned) {
+ }
+ 
+ enum { RULE_NONE, RULE_INDEX, RULE_RANGE, RULE_TG_LENGTH, RULE_ARGBUF_OFFSET, RULE_ARGBUF_ELEMENT };
++enum { SLOT_NONE = 0, SLOT_BUFFER = 1, SLOT_TEXTURE = 2, SLOT_SAMPLER = 3 };
++
++static const char kArgTableBoundsKey = 0;
++
++// Per-table bind-count caps captured from MTL4ArgumentTableDescriptor at creation time so an
++// MTL4ArgumentTable created with smaller counts than Metal's per-function maximums (31/128/16)
++// rejects out-of-range slots before Metal sees them.
++@interface MXArgTableBounds : NSObject {
++@public
++    uint32_t maxBuffers;
++    uint32_t maxTextures;
++    uint32_t maxSamplers;
++}
++@end
++
++@implementation MXArgTableBounds
++@end
+ 
+ // Which value arguments are argument-table slots, and their bounds: on Metal encoders, argument tables and
+ // indirect commands, an argument whose selector keyword ends in "Index" (atIndex:, atBufferIndex:) is a
+@@ -948,14 +1015,23 @@ static void index_rules(MXMethod* m, id target, NSString* selName) {
+     }
+     BOOL isTable = NO;
+     for (Protocol* p in tables) isTable = isTable || [target conformsToProtocol:p];
++    Protocol* mtl4ArgTable = NSProtocolFromString(@"MTL4ArgumentTable");
++    BOOL isMtl4ArgTable = mtl4ArgTable && [target conformsToProtocol:mtl4ArgTable];
+     BOOL isArgEncoder = argEncoder && [target conformsToProtocol:argEncoder];
+     if (!isTable && !isArgEncoder) return;
+     NSArray<NSString*>* kw = [selName componentsSeparatedByString:@":"];
+     NSString*           family = kw[0].lowercaseString;
+     uint32_t            limit = 31;
+-    if ([family containsString:@"texture"]) limit = 128;
+-    else if ([family containsString:@"sampler"]) limit = 16;
+-    else if ([family containsString:@"color"]) limit = 8;
++    uint8_t             slotKind = isMtl4ArgTable ? SLOT_BUFFER : SLOT_NONE;
++    if ([family containsString:@"texture"]) {
++        limit = 128;
++        if (isMtl4ArgTable) slotKind = SLOT_TEXTURE;
++    } else if ([family containsString:@"sampler"]) {
++        limit = 16;
++        if (isMtl4ArgTable) slotKind = SLOT_SAMPLER;
++    } else if ([family containsString:@"color"]) {
++        limit = 8;
++    }
+     if (isArgEncoder) limit = 65536;
+     for (uint32_t i = 0; i < m->nargs && i < kw.count; i++) {
+         const char* t = m->type[i];
+@@ -963,9 +1039,11 @@ static void index_rules(MXMethod* m, id target, NSString* selName) {
+         if (integer && i > 0 && [kw[i].lowercaseString hasSuffix:@"index"]) {
+             m->argRule[i] = RULE_INDEX;
+             m->argLimit[i] = limit;
++            m->argSlotKind[i] = slotKind;
+         } else if ([kw[i] isEqualToString:@"withRange"] && !strncmp(t, "{_NSRange", 9)) {
+             m->argRule[i] = RULE_RANGE;
+             m->argLimit[i] = limit;
++            m->argSlotKind[i] = slotKind;
+         }
+     }
+     // Where an argument encoder writes (setArgumentBuffer:): its encoded length, or the arrayElement'th
+@@ -979,26 +1057,37 @@ static void index_rules(MXMethod* m, id target, NSString* selName) {
+ }
+ 
+ // The refusal for value argument i (the guest's bytes, m->size[i] of them), or nil if it is in bounds.
+-static NSString* index_error(const MXMethod* m, uint32_t i, const void* v, NSString* selName) {
++static NSString* index_error(id target, const MXMethod* m, uint32_t i, const void* v, NSString* selName) {
+     uint64_t a = 0, b = 0;
++    uint32_t limit = m->argLimit[i];
++    if (m->argSlotKind[i] != SLOT_NONE) {
++        MXArgTableBounds* tb = objc_getAssociatedObject(target, &kArgTableBoundsKey);
++        if (tb) {
++            uint32_t tableCap = limit;
++            if (m->argSlotKind[i] == SLOT_BUFFER) tableCap = tb->maxBuffers;
++            else if (m->argSlotKind[i] == SLOT_TEXTURE) tableCap = tb->maxTextures;
++            else if (m->argSlotKind[i] == SLOT_SAMPLER) tableCap = tb->maxSamplers;
++            if (tableCap < limit) limit = tableCap;
++        }
++    }
+     switch (m->argRule[i]) {
+     case RULE_INDEX:
+         memcpy(&a, v, m->size[i] < 8 ? m->size[i] : 8);
+-        if (a >= m->argLimit[i])
+-            return [NSString stringWithFormat:@"-%@ argument %u: index %llu is not below %u", selName, i, a, m->argLimit[i]];
++        if (a >= limit)
++            return [NSString stringWithFormat:@"-%@ argument %u: index %llu is not below %u", selName, i, a, limit];
+         return nil;
+     case RULE_RANGE:
+         if (m->size[i] < 16) return @"bad range";
+         memcpy(&a, v, 8);
+         memcpy(&b, (const uint8_t*)v + 8, 8);
+-        if (a > m->argLimit[i] || b > m->argLimit[i] - a)
+-            return [NSString stringWithFormat:@"-%@ argument %u: range {%llu, %llu} goes past %u", selName, i, a, b, m->argLimit[i]];
++        if (a > limit || b > limit - a)
++            return [NSString stringWithFormat:@"-%@ argument %u: range {%llu, %llu} goes past %u", selName, i, a, b, limit];
+         return nil;
+     case RULE_TG_LENGTH:
+         memcpy(&a, v, m->size[i] < 8 ? m->size[i] : 8);
+-        if (a % 16 || a > m->argLimit[i])
++        if (a % 16 || a > limit)
+             return [NSString stringWithFormat:@"-%@ argument %u: threadgroup memory length %llu is not a multiple of 16 up to %u",
+-                                              selName, i, a, m->argLimit[i]];
++                                              selName, i, a, limit];
+         return nil;
+     default:
+         return nil;
+@@ -1453,7 +1542,7 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
+                 NSString* e = argbuf_error(target, buf, start, element, hasElement, sn->name);
+                 if (e) FAIL_ARG(e);
+             } else if (m->argRule[i]) {
+-                NSString* e = index_error(m, i, args[i].bytes, sn->name);
++                NSString* e = index_error(target, m, i, args[i].bytes, sn->name);
+                 if (e) FAIL_ARG(e);
+             }
+             break;
+@@ -1539,7 +1628,8 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
+         case MTLCPP_ARG_BLOCK: {
+             uint64_t cb = 0;
+             memcpy(&cb, args[i].bytes, 8);
+-            id b = make_block(ctx, cb, m->blockKinds[i], m->blockOnce[i], isClassMsg ? 0 : recvHandle);
++            id b = make_block(ctx, cb, m->blockKinds[i], m->blockOnce[i], isClassMsg ? 0 : recvHandle,
++                              m->isLibraryCompile);
+             blocks[nblocks++] = b;
+             memcpy(store[i], &b, sizeof b);
+             break;
+@@ -1763,6 +1853,33 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
+             }
+             allocLease = 0;
+         }
++        if (m->isNewArgTable && result && nargs >= 1) {
++            id desc = nil;
++            memcpy(&desc, store[0], sizeof desc);
++            if (desc) {
++                MXArgTableBounds* tb = [[MXArgTableBounds alloc] init];
++                tb->maxBuffers = 31;
++                tb->maxTextures = 128;
++                tb->maxSamplers = 16;
++                SEL sBuf = NSSelectorFromString(@"maxBufferBindCount");
++                SEL sTex = NSSelectorFromString(@"maxTextureBindCount");
++                SEL sSmp = NSSelectorFromString(@"maxSamplerStateBindCount");
++                if ([desc respondsToSelector:sBuf]) {
++                    NSUInteger v = ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, sBuf);
++                    tb->maxBuffers = v < 31 ? (uint32_t)v : 31;
++                }
++                if ([desc respondsToSelector:sTex]) {
++                    NSUInteger v = ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, sTex);
++                    tb->maxTextures = v < 128 ? (uint32_t)v : 128;
++                }
++                if ([desc respondsToSelector:sSmp]) {
++                    NSUInteger v = ((NSUInteger (*)(id, SEL))objc_msgSend)(desc, sSmp);
++                    tb->maxSamplers = v < 16 ? (uint32_t)v : 16;
++                }
++                objc_setAssociatedObject(result, &kArgTableBoundsKey, tb, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++                [tb release];
++            }
++        }
+         if (result && m->returnsEncoder < 0) m->returnsEncoder = [result conformsToProtocol:@protocol(MTLCommandEncoder)] ? 1 : 0;
+         if (result && m->returnsEncoder == 1) [ctx->openEncoders addObject:result];
+         bind(ctx, retHandle, result, m->owned);
+@@ -1796,10 +1913,14 @@ static int32_t run_one(MXContext* ctx, Rd* r, NSMutableData* reply, BOOL want, M
+             if (args[i].kind != MTLCPP_ARG_OUTOBJ) continue;
+             uint64_t h = 0;
+             memcpy(&h, args[i].bytes, 8);
+-            bind(ctx, h, outObjs[i], NO);
++            id outObj = outObjs[i];
++            if (m->isLibraryCompile && outObj && [outObj isKindOfClass:[NSError class]]) {
++                outObj = sanitize_compile_error((NSError*)outObj);
++            }
++            bind(ctx, h, outObj, NO);
+             if (want) {
+                 put_u32(reply, i);
+-                put_u32(reply, outObjs[i] ? 1 : 0);
++                put_u32(reply, outObj ? 1 : 0);
+             }
+         }
+     } else if (want) {
+-- 
+2.54.0 (Apple Git-157)
+
