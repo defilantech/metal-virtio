@@ -1,7 +1,7 @@
 # apple/container with `--gpus`
 
 The metal-virtio device running inside apple/container instead of the standalone VZ host in
-`host/`. Thirteen patches against apple/container **1.8.0** (`762220b3`, which pins containerization
+`host/`. Fourteen patches against apple/container **1.8.0** (`762220b3`, which pins containerization
 **0.60.1**). Prototype.
 
 ## What the patches do
@@ -133,6 +133,14 @@ The metal-virtio device running inside apple/container instead of the standalone
   to `createResource`, calls best-effort `mlock` for non-mappable weight blobs when `pinWeightBlobs`
   is enabled (default on, bounded by `--gpu-memory`, opt-out via `MVGPU_PIN_WEIGHTS=0`), and
   `munlock`s on deallocation.
+
+`0014` optimizes `ExecIPC`, pre-warms a standby executor, and advertises `VIRTIO_GPU_F_BLOB_ALIGNMENT`:
+
+- Syncs `ExecIPC.c`, `ExecutorProcess.swift`, `MetalExecutor.swift`, `Protocol.swift`, and
+  `VirtioGPU.swift` with `host/`: uses single-syscall `writev` (and 2-iov `sendmsg` when passing an
+  fd) with 256 KiB Unix socket buffers, pre-warms one standby `mvgpu-exec` process on `DRIVER_OK`
+  (replenished on claim and cleaned up on reset), and advertises `VIRTIO_GPU_F_BLOB_ALIGNMENT`
+  (feature bit 5 + `blob_alignment` in config space) for Linux 7.2+ guests.
 
 The guest needs a kernel with `CONFIG_DRM_VIRTIO_GPU`; container's default kernel (Kata's) doesn't
 have it. See [../kernel](../kernel).

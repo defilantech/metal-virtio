@@ -68,33 +68,64 @@ static int read_all(int sock, void* p, size_t n) {
 
 int exec_send(int sock, uint32_t type, uint64_t id, const void* payload, size_t len, int fd) {
     Header       h = {type, 0, id, len};
-    struct iovec iov = {&h, sizeof h};
+    struct iovec iov[2] = {{&h, sizeof h}, {(void*)payload, len}};
+    int          iovcnt = len ? 2 : 1;
+    // Fast path (no descriptor): write header and payload in one writev syscall instead of two.
+    if (fd < 0) {
+        size_t sent = 0, total = sizeof h + len;
+        while (sent < total) {
+            struct iovec cur[2];
+            int          n = 0;
+            if (sent < sizeof h) {
+                cur[n].iov_base = (uint8_t*)&h + sent;
+                cur[n].iov_len = sizeof h - sent;
+                n++;
+                if (len) {
+                    cur[n].iov_base = (void*)payload;
+                    cur[n].iov_len = len;
+                    n++;
+                }
+            } else {
+                cur[n].iov_base = (uint8_t*)payload + (sent - sizeof h);
+                cur[n].iov_len = total - sent;
+                n++;
+            }
+            ssize_t w = writev(sock, cur, n);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                return -errno;
+            }
+            sent += (size_t)w;
+        }
+        return 0;
+    }
     union {
         struct cmsghdr c;
         char           buf[CMSG_SPACE(sizeof(int))];
     } ctl;
     struct msghdr m = {0};
-    m.msg_iov = &iov;
-    m.msg_iovlen = 1;
-    if (fd >= 0) {
-        memset(&ctl, 0, sizeof ctl);
-        m.msg_control = ctl.buf;
-        m.msg_controllen = sizeof ctl.buf;
-        struct cmsghdr* c = CMSG_FIRSTHDR(&m);
-        c->cmsg_level = SOL_SOCKET;
-        c->cmsg_type = SCM_RIGHTS;
-        c->cmsg_len = CMSG_LEN(sizeof(int));
-        memcpy(CMSG_DATA(c), &fd, sizeof(int));
-    }
+    m.msg_iov = iov;
+    m.msg_iovlen = iovcnt;
+    memset(&ctl, 0, sizeof ctl);
+    m.msg_control = ctl.buf;
+    m.msg_controllen = sizeof ctl.buf;
+    struct cmsghdr* c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof(int));
+    memcpy(CMSG_DATA(c), &fd, sizeof(int));
     ssize_t w;
     do w = sendmsg(sock, &m, 0);
     while (w < 0 && errno == EINTR);
     if (w < 0) return -errno;
-    if ((size_t)w < sizeof h) {  // the rest of the header; the descriptor went with the first part
-        int e = write_all(sock, (const uint8_t*)&h + w, sizeof h - (size_t)w);
+    size_t sent = (size_t)w;
+    if (sent < sizeof h) {  // the rest of the header; the descriptor went with the first part
+        int e = write_all(sock, (const uint8_t*)&h + sent, sizeof h - sent);
         if (e) return e;
+        sent = sizeof h;
     }
-    return len ? write_all(sock, payload, len) : 0;
+    size_t pay_sent = sent - sizeof h;
+    return pay_sent < len ? write_all(sock, (const uint8_t*)payload + pay_sent, len - pay_sent) : 0;
 }
 
 int exec_recv(int sock, uint32_t* type, uint64_t* id, void** payload, size_t* len, int* fd) {
@@ -183,10 +214,15 @@ pid_t exec_spawn(const char* path, char* const envp[], int* sock, int* logfd) {
     fcntl(sv[0], F_SETFD, FD_CLOEXEC);
     fcntl(lp[0], F_SETFD, FD_CLOEXEC);
     // A write to a peer that is gone must be an error, not SIGPIPE: on the VM process's side a
-    // signal would take down every guest because one executor died.
-    int one = 1;
+    // signal would take down every guest because one executor died. Raise the socket buffers from
+    // macOS's 8 KiB default so batched MLX/metal-cpp frames (up to 128 KiB) cross in one wakeup.
+    int one = 1, sockbuf = 256 << 10;
     setsockopt(sv[0], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
     setsockopt(sv[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+    setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &sockbuf, sizeof sockbuf);
+    setsockopt(sv[0], SOL_SOCKET, SO_RCVBUF, &sockbuf, sizeof sockbuf);
+    setsockopt(sv[1], SOL_SOCKET, SO_SNDBUF, &sockbuf, sizeof sockbuf);
+    setsockopt(sv[1], SOL_SOCKET, SO_RCVBUF, &sockbuf, sizeof sockbuf);
     posix_spawn_file_actions_t fa;
     posix_spawn_file_actions_init(&fa);
     posix_spawn_file_actions_adddup2(&fa, sv[1], 3);

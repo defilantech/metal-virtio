@@ -34,6 +34,7 @@ enum VGPU {
     static let featVirgl: UInt32 = 1 << 0  // required: gates CONTEXT_INIT, EXECBUFFER, HOST3D blobs
     static let featResourceBlob: UInt32 = 1 << 3
     static let featContextInit: UInt32 = 1 << 4
+    static let featBlobAlignment: UInt32 = 1 << 5  // Linux 7.2+: struct virtio_gpu_config.blob_alignment
 
     static let blobMemHost3D: UInt32 = 2
     static let mapCacheCached: UInt32 = 1
