@@ -18,9 +18,16 @@ mkdir -p "$WORK" "$OUT"
 FRAGS=(); for f in "$@"; do FRAGS+=("$(realpath "$f")"); done
 cd "$WORK"
 if [ ! -f "linux-$KVER.tar.xz" ]; then
-  # Checked against kernel.org's sha256sums.asc (the list, not its signature).
   curl -fsSLo "linux-$KVER.tar.xz.part" "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-$KVER.tar.xz"
-  want=$(curl -fsSL https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc | awk -v f="linux-$KVER.tar.xz" '$2 == f {print $1}')
+  curl -fsSLo "sha256sums-$KVER.asc" "https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc"
+  if [ "${KERNEL_GPG_VERIFY:-0}" = "1" ] || [ -n "${KERNEL_GPG_KEYRING:-}" ]; then
+    if [ -n "${KERNEL_GPG_KEYRING:-}" ]; then
+      gpgv --keyring "$KERNEL_GPG_KEYRING" "sha256sums-$KVER.asc"
+    else
+      gpg --verify "sha256sums-$KVER.asc"
+    fi
+  fi
+  want=$(awk -v f="linux-$KVER.tar.xz" '$2 == f {print $1}' "sha256sums-$KVER.asc")
   got=$(sha256sum "linux-$KVER.tar.xz.part" | awk '{print $1}')
   if [ -z "$want" ] || [ "$want" != "$got" ]; then echo "linux-$KVER.tar.xz does not match sha256sums.asc" >&2; exit 1; fi
   mv "linux-$KVER.tar.xz.part" "linux-$KVER.tar.xz"

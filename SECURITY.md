@@ -64,10 +64,13 @@ network and memory), the device's process, and other guest contexts' GPU memory.
   taken only where its element type is known (each element is checked).
 - Release Metal reads and writes CPU-side tables at whatever index, offset or range it is given. So
   every such argument on the allowlist is either checked by the host (argument-table slots against
-  Metal's per-function limits, argument-encoder writes against the buffer, descriptor arrays and
-  function constants against their real sizes) or is a value only the GPU uses (an encoder's buffer
-  offsets); a method with one that is neither is left off the list
-  (`poc/mtlcpp/gen/out/unchecked.txt`, kept by the generator).
+  Metal's per-function limits and each `MTL4ArgumentTable`'s own descriptor bind counts,
+  argument-encoder writes against the buffer, descriptor arrays and function constants against their
+  real sizes) or is a value only the GPU uses (an encoder's buffer offsets); a method with one that
+  is neither is left off the list (`poc/mtlcpp/gen/out/unchecked.txt`, kept by the generator).
+- Shader compiler `NSError`s returned by `newLibraryWithSource:...` (both synchronous and completion
+  handler paths) are scrubbed to keep only `program_source:` diagnostic blocks and drop extra
+  `userInfo` entries, matching `mtlv`.
 - Also off the list: lifetime messages (retain, release, autorelease, autorelease pools),
   introspection that prints host addresses, calls that reach host files, processes or Mach ports, raw
   `MTLResourceID` values (Metal dereferences them, and the getters hand out host addresses), compile
@@ -129,17 +132,14 @@ network and memory), the device's process, and other guest contexts' GPU memory.
   as a privileged pod on the node VM) remains inside the node VM trust boundary.
 - Executors run without Metal's on-disk shader cache (it is shared by every app of the user), so
   they recompile shaders.
-- Argument-table indexes are checked against Metal's per-function maximums (31 buffers, 128 textures,
-  16 samplers, 8 color attachments), not against a Metal 4 argument table's own, smaller counts (a
-  table made for one buffer took slots up to 30 without a fault, natively and under Guard Malloc),
-  and an argument encoder's `[[id]]` slots only below 65,536.
-- On the `mtlv` path, compile errors keep only the guest's own source; on the metal-cpp path the
-  error object goes back as Metal made it, from an executor that can read only its own directories.
+- Argument-encoder `[[id]]` slots are checked below 65,536 (encoder and `MTL4ArgumentTable` slots
+  are checked against Metal's per-function maximums and each `MTL4ArgumentTable`'s own descriptor
+  bind counts).
 - `MVGPU_EXEC=inprocess` runs guest contexts in the device's process, without isolation. It is for
   debugging and logs a warning.
 - The executor's standard output and error go to the device's log, escaped and under the same rate
   limit as the device's own lines.
-- `kernel/build-gpu-kernel.sh` checks the kernel tarball against kernel.org's checksum list, not its
-  signature, and the guest kernels it makes are built wherever you run it: build them on a machine
-  you trust.
+- `kernel/build-gpu-kernel.sh` checks the kernel tarball against kernel.org's `sha256sums.asc`
+  checksum list, and supports optional GPG signature verification via `KERNEL_GPG_VERIFY=1` /
+  `KERNEL_GPG_KEYRING=<path>`; build guest kernels on a machine you trust.
 - macOS 27 only (`VZCustomVirtioDevice`).
