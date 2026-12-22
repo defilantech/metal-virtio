@@ -2,6 +2,31 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.2.2](https://github.com/defilantech/metal-virtio/compare/v0.2.1...v0.2.2) (2026-12-22)
+
+
+### Features
+
+* **k8s:** add Kubernetes 1.36+ DRA driver (DRAConsumableCapacity + CDI) and device-plugin Prometheus /metrics ([#65](https://github.com/defilantech/metal-virtio/issues/65)) ([4b4b6f7](https://github.com/defilantech/metal-virtio/commit/4b4b6f7eaf05f28bd96fbb59fef128eabb795ac7))
+* **release:** bundle metal-smi in images, publish K8s/tool artifacts, and add metal-smi JSON to try-it.sh ([#66](https://github.com/defilantech/metal-virtio/issues/66)) ([c2b8f00](https://github.com/defilantech/metal-virtio/commit/c2b8f00dd80a9d5ed181eb4709e1e5d961ab3eb7))
+* **tools:** add zero-dependency metal-smi guest diagnostic CLI ([#60](https://github.com/defilantech/metal-virtio/issues/60)) ([e5721b8](https://github.com/defilantech/metal-virtio/commit/e5721b821cbe8c9bc674ce0ebdda9f4493f9a3ff))
+
+
+### Bug Fixes
+
+* **security:** enforce MTL4ArgumentTable per-table bounds, scrub metal-cpp compile errors, and support kernel GPG verify ([#63](https://github.com/defilantech/metal-virtio/issues/63)) ([6af1b6f](https://github.com/defilantech/metal-virtio/commit/6af1b6fd5497e77b9146cf724da163ae083ea824))
+
+
+### Performance Improvements
+
+* **host:** optimize ExecIPC, pre-warm standby executor, and advertise BLOB_ALIGNMENT ([#59](https://github.com/defilantech/metal-virtio/issues/59)) ([ce67de3](https://github.com/defilantech/metal-virtio/commit/ce67de39d76cb0a96f46b430d287275659f61c1f))
+* **mtlcpp:** zero-copy batch framing, 4-slot 32 MiB Tier-2 staging ring, and MLX container batching defaults ([#64](https://github.com/defilantech/metal-virtio/issues/64)) ([657c4b3](https://github.com/defilantech/metal-virtio/commit/657c4b37f56370b8597a04b20395f997e9ea0f11))
+
+
+### Documentation
+
+* **spec:** add wire protocol v2 spec and Linux 64-bit capset mask patch ([#61](https://github.com/defilantech/metal-virtio/issues/61)) ([14e30a8](https://github.com/defilantech/metal-virtio/commit/14e30a857d1ece5826b17ab469d5a78ad2861976))
+
 ## [0.2.1](https://github.com/defilantech/metal-virtio/compare/v0.2.0...v0.2.1) (2026-12-18)
 
 
