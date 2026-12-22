@@ -37,6 +37,9 @@ extern "C" int mtlcpp_dispatch_data_bytes(const void* obj, const uint8_t** out_p
 namespace {
 
 constexpr size_t kHostPage = 16384;
+// Reserved prefix in `batch` so the steady-state hot path (ndefs == 0) fills the 28-byte
+// MTLV_OP_MSG_BATCH header in place and swaps buffers without copying up to 128 KiB per flush.
+constexpr size_t kBatchHeaderSize = 28;
 // Calls that return nothing collect in a batch. Past this size the batch goes to the host without
 // waiting for it (pipelined up to kAsyncInFlight batches in flight), so the host runs them while
 // the guest encodes the next.
@@ -51,6 +54,14 @@ const size_t kAsyncInFlight = [] {
     if (v < 1) v = 1;
     if (v > 32) v = 32;
     return (size_t)v;
+}();
+
+const size_t kStagingSlotBytes = [] {
+    const char* mb = getenv("MTLCPP_STAGING_MB");  // tuning (default 32 MiB per slot, up to 4 slots)
+    int         v = mb ? atoi(mb) : 32;
+    if (v < 1) v = 1;
+    if (v > 64) v = 64;
+    return (size_t)v << 20;
 }();
 
 // What the transport needs to know about a selector or a receiver class, worked out once per name
@@ -101,10 +112,12 @@ struct Transport {
         int      fd = -1;
     };
 
+    static constexpr int kMaxStagingSlots = 4;
+
     mtlv_caps            caps{};
     Blob                 reply, status;
-    Blob                 staging[2];
-    AsyncFence           staging_fence[2];
+    Blob                 staging[kMaxStagingSlots];
+    AsyncFence           staging_fence[kMaxStagingSlots];
     int                  staging_count = 0;
     int                  staging_next = 0;
     size_t               direct_shm_max = 4u << 20;  // <= 4 MiB use zero-copy SHM while under budget
@@ -170,8 +183,9 @@ struct Transport {
         uint64_t len;
     };
     std::unordered_map<const void*, HostBuffer> host_buffers;
-    bool ensure_staging(bool want_double);
+    bool ensure_staging(int want_slots);
     int  wait_staging_slot(int slot);
+    void reap_staging_fences();
     int  stage_write(uint64_t handle, const void* src, uint64_t dst_off, uint64_t len);
     int  stage_read(uint64_t handle, void* dst, uint64_t src_off, uint64_t len);
     int  flush_host_buffer(const void* obj, bool reclaim_shadow);
@@ -402,7 +416,9 @@ bool Transport::init() {
         uint64_t req = mb > 0 ? ((uint64_t)mb << 20) : 0;
         shm_soft_limit = req < hard_cap ? req : hard_cap;
     }
-    batch.reserve(kAsyncFlush + (64u << 10));
+    batch.reserve(kBatchHeaderSize + kAsyncFlush + (64u << 10));
+    batch.resize(kBatchHeaderSize);
+    submit_rec.reserve(kBatchHeaderSize + kAsyncFlush + (64u << 10));
     ready_fast.store(true, std::memory_order_release);
     return ready;
 }
@@ -584,7 +600,7 @@ int Transport::query(std::vector<uint8_t>& rec, std::vector<uint8_t>* out, Chann
         close(async_fences.front().fd);
         async_fences.pop_front();
     }
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < kMaxStagingSlots; i++) {
         if (staging_fence[i].fd >= 0 && (int32_t)(s - staging_fence[i].seq) > 0) {
             close(staging_fence[i].fd);
             staging_fence[i] = AsyncFence{};
@@ -603,8 +619,24 @@ int Transport::query(std::vector<uint8_t>& rec, std::vector<uint8_t>* out, Chann
 }
 
 void Transport::batch_record(std::vector<uint8_t>& rec, uint32_t flags) {
+    if (ndefs == 0 && batch.size() >= kBatchHeaderSize) {
+        const uint32_t op = MTLV_OP_MSG_BATCH;
+        const uint32_t zero = 0;
+        memcpy(batch.data() + 0, &op, 4);
+        memcpy(batch.data() + 4, &zero, 4);   // length, set by submit
+        memcpy(batch.data() + 8, &zero, 4);   // seq, set by submit
+        memcpy(batch.data() + 12, &zero, 4);  // reply blob resource, set by query/flush_async
+        memcpy(batch.data() + 16, &flags, 4);
+        memcpy(batch.data() + 20, &zero, 4);  // ndefs == 0
+        memcpy(batch.data() + 24, &queued, 4);
+        rec.swap(batch);
+        batch.resize(kBatchHeaderSize);
+        queued = 0;
+        return;
+    }
+    const size_t body_len = batch.size() > kBatchHeaderSize ? batch.size() - kBatchHeaderSize : 0;
     rec.clear();
-    rec.reserve(24 + defs.size() + batch.size());
+    rec.reserve(kBatchHeaderSize + defs.size() + body_len);
     put_u32(rec, MTLV_OP_MSG_BATCH);
     put_u32(rec, 0);  // length, set by submit
     put_u32(rec, 0);  // seq, set by submit
@@ -613,18 +645,18 @@ void Transport::batch_record(std::vector<uint8_t>& rec, uint32_t flags) {
     put_u32(rec, ndefs);
     rec.insert(rec.end(), defs.begin(), defs.end());
     put_u32(rec, queued);
-    rec.insert(rec.end(), batch.begin(), batch.end());
+    if (body_len) rec.insert(rec.end(), batch.begin() + kBatchHeaderSize, batch.end());
     defs.clear();
     ndefs = 0;
-    batch.clear();
+    batch.resize(kBatchHeaderSize);
     queued = 0;
 }
 
 int Transport::flush(std::vector<uint8_t>* out, std::unique_lock<std::mutex>* lk) {
     if (!queued) return 0;
     batch_record(submit_rec, 0);
-    // When `lk` is unlocked inside query(), another thread may call flush/flush_async, so move
-    // submit_rec out only if unlocking, or submit before unlocking (submit copies via ioctl while locked).
+    // submit() runs before lk is unlocked inside query(), so submit_rec is copied into the kernel
+    // while locked and `batch` is already reset for any concurrent encoder thread.
     return query(submit_rec, out, channel(), lk);
 }
 
@@ -632,7 +664,7 @@ int Transport::flush(std::vector<uint8_t>* out, std::unique_lock<std::mutex>* lk
 // flight. A failure is reported by the host in the answer to the next batch that is waited for.
 int Transport::flush_async(std::unique_lock<std::mutex>* lk, AsyncFence* out_fence) {
     if (!queued) return 0;
-    reap_async();
+    if (async_fences.size() >= (kAsyncInFlight + 1) / 2) reap_async();
     if (async_fences.size() >= kAsyncInFlight) {
         const double t0 = mtlcpp_stats_on ? mtlcpp_now_us() : 0;
         int          e = wait_async_one(lk);
@@ -1054,25 +1086,39 @@ int new_blob_buffer(const mtlcpp_call* c, uint64_t length, const void* bytes, mt
     return 0;
 }
 
-bool Transport::ensure_staging(bool want_double) {
+bool Transport::ensure_staging(int want_slots) {
+    if (want_slots > kMaxStagingSlots) want_slots = kMaxStagingSlots;
     auto alloc_one = [&](Blob* dst) -> bool {
-        size_t want = 16u << 20;
-        if (caps.shm_size > 0 && caps.shm_size / 16 < want) want = (size_t)(caps.shm_size / 16);
+        size_t want = kStagingSlotBytes;
+        // Keep the entire 4-slot staging ring within 12.5% of the PCI BAR aperture.
+        if (caps.shm_size > 0 && caps.shm_size / (size_t)(kMaxStagingSlots * 8) < want) {
+            want = (size_t)(caps.shm_size / (size_t)(kMaxStagingSlots * 8));
+        }
         if (want < kHostPage) want = kHostPage;
         want = (want + kHostPage - 1) / kHostPage * kHostPage;
         if (blob_create(want, dst) == 0) return true;
+        if (want > (16u << 20) && blob_create(16u << 20, dst) == 0) return true;
+        if (want > (4u << 20) && blob_create(4u << 20, dst) == 0) return true;
         if (want > (1u << 20) && blob_create(1u << 20, dst) == 0) return true;
         if (want > (64u << 10) && blob_create(64u << 10, dst) == 0) return true;
         return false;
     };
-    if (staging_count == 0) {
-        if (!alloc_one(&staging[0])) return false;
-        staging_count = 1;
+    while (staging_count < want_slots) {
+        if (!alloc_one(&staging[staging_count])) break;
+        staging_count++;
     }
-    if (want_double && staging_count == 1) {
-        if (alloc_one(&staging[1])) staging_count = 2;
+    return staging_count > 0;
+}
+
+void Transport::reap_staging_fences() {
+    for (int i = 0; i < staging_count; i++) {
+        if (staging_fence[i].fd < 0) continue;
+        pollfd p{staging_fence[i].fd, POLLIN, 0};
+        if (poll(&p, 1, 0) > 0) {
+            close(staging_fence[i].fd);
+            staging_fence[i] = AsyncFence{};
+        }
     }
-    return true;
 }
 
 int Transport::wait_staging_slot(int slot) {
@@ -1084,8 +1130,9 @@ int Transport::wait_staging_slot(int slot) {
 
 int Transport::stage_write(uint64_t handle, const void* src, uint64_t dst_off, uint64_t len) {
     if (!len) return 0;
-    if (!ensure_staging(true)) return -1;
+    if (!ensure_staging(kMaxStagingSlots)) return -1;
     if (!buf_write_id) buf_write_id = name_id(MTLCPP_FN_BUF_WRITE);
+    reap_staging_fences();
     const uint8_t* p = (const uint8_t*)src;
     for (uint64_t off = 0; off < len;) {
         const int   slot = staging_next % staging_count;
@@ -1120,7 +1167,7 @@ int Transport::stage_write(uint64_t handle, const void* src, uint64_t dst_off, u
 
 int Transport::stage_read(uint64_t handle, void* dst, uint64_t src_off, uint64_t len) {
     if (!len) return 0;
-    if (!ensure_staging(false)) return -1;
+    if (!ensure_staging(1)) return -1;
     if (!buf_read_id) buf_read_id = name_id(MTLCPP_FN_BUF_READ);
     if (wait_staging_slot(0) != 0) return -1;
     const Blob& sb = staging[0];
@@ -1794,7 +1841,7 @@ __attribute__((destructor)) static void mtlcpp_flush_at_exit() {
             t.query(rec, nullptr, nullptr, nullptr);
         }
         t.wait_all_async();
-        for (int i = 0; i < 2; i++) t.wait_staging_slot(i);
+        for (int i = 0; i < Transport::kMaxStagingSlots; i++) t.wait_staging_slot(i);
     }
     if (mtlcpp_stats_on) {
         const mtlcpp_stats_t& s = mtlcpp_stats;
