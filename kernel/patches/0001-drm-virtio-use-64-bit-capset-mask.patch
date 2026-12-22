@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Christopher Maher <chris@mahercode.io>
+Date: Tue, 22 Dec 2026 00:00:00 -0800
+Subject: [PATCH] drm/virtio: use 64-bit shift when setting capset_id_mask
+
+vgdev->capset_id_mask is a u64 bitmask, and virtgpu_ioctl.c already tests
+against it using a 64-bit shift (1ULL << value). In virtgpu_kms.c, however,
+populating the mask uses a 32-bit `1 << id`, which triggers undefined
+behavior for capset IDs >= 31 and prevents registering capset IDs 32..63.
+
+Switch the shift in virtio_gpu_get_capsets() to 1ULL << id (and guard
+against id >= 64) so the full 64-bit capset_id_mask works as intended.
+
+Signed-off-by: Christopher Maher <chris@mahercode.io>
+---
+ drivers/gpu/drm/virtio/virtgpu_kms.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/virtio/virtgpu_kms.c b/drivers/gpu/drm/virtio/virtgpu_kms.c
+index 000000000000..111111111111 100644
+--- a/drivers/gpu/drm/virtio/virtgpu_kms.c
++++ b/drivers/gpu/drm/virtio/virtgpu_kms.c
+@@ -85,10 +85,11 @@ static void virtio_gpu_get_capsets(struct virtio_gpu_device *vgdev,
+ 			return;
+ 		}
+ 		vgdev->capsets[i].id = id;
+ 		vgdev->capsets[i].max_version = max_version;
+ 		vgdev->capsets[i].max_size = max_size;
+-		vgdev->capset_id_mask |= 1 << id;
++		if (id < 64)
++			vgdev->capset_id_mask |= 1ULL << id;
+ 		DRM_INFO("cap set %d: id %d, max-version %d, max-size %d\n",
+ 			 i, id, max_version, max_size);
+ 	}
+-- 
+2.47.0
