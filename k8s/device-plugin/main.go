@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -72,6 +73,7 @@ func main() {
 		adminKeyFile   = flag.String("admin-key-file", "", "Optional path to 32-byte raw or 64-hex host quota admin key for host-enforced pod grants")
 		socketDir      = flag.String("socket-dir", pluginapi.DevicePluginPath, "Directory where kubelet device plugin sockets live")
 		socketName     = flag.String("socket-name", defaultSocketName, "Unix socket filename for this plugin")
+		metricsAddr    = flag.String("metrics-addr", "", "Optional HTTP listen address for Prometheus /metrics and /healthz (e.g. :9402)")
 		probeOnly      = flag.Bool("probe-only", false, "Probe the GPU render node, print detected capacity as JSON, and exit")
 	)
 	flag.Parse()
@@ -165,6 +167,26 @@ func main() {
 
 	ctx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSignals()
+
+	var metricsSrv *http.Server
+	if *metricsAddr != "" {
+		metricsSrv = &http.Server{
+			Addr:              *metricsAddr,
+			Handler:           MetricsHandler(plugin),
+			ReadHeaderTimeout: 5 * time.Second,
+		}
+		go func() {
+			logger.Printf("serving Prometheus metrics on %s/metrics", *metricsAddr)
+			if err := metricsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				logger.Printf("metrics server stopped: %v", err)
+			}
+		}()
+		defer func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_ = metricsSrv.Shutdown(shutCtx)
+		}()
+	}
 
 	// Wait briefly for our local listener before registering with kubelet.
 	readyCtx, readyCancel := context.WithTimeout(ctx, 5*time.Second)

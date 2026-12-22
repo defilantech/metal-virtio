@@ -76,8 +76,28 @@ type AllocationPlan struct {
 }
 
 type activeGrant struct {
-	token     [32]byte
-	deviceIDs []string
+	token            [32]byte
+	deviceIDs        []string
+	maxBytes         uint64
+	maxApertureBytes uint64
+}
+
+// MetricsSnapshot is a point-in-time view of node capacity and live grant metrics.
+type MetricsSnapshot struct {
+	DeviceName            string
+	RenderNode            string
+	ResourceName          string
+	WorkingSetBytes       uint64
+	UsableMemoryBytes     uint64
+	TotalApertureBytes    uint64
+	HostPageSize          uint64
+	TotalUnits            int
+	HostGrantsEnabled     bool
+	ActiveGrants          int
+	GrantedMemoryBytes    uint64
+	GrantedApertureBytes  uint64
+	AllocationsTotal      uint64
+	AllocationErrorsTotal uint64
 }
 
 // Plugin implements kubelet's v1beta1 DevicePluginServer using discrete GPU memory units.
@@ -98,8 +118,10 @@ type Plugin struct {
 
 	stopCh chan struct{}
 
-	mu            sync.Mutex
-	deviceToGrant map[string]*activeGrant
+	mu                    sync.Mutex
+	deviceToGrant         map[string]*activeGrant
+	allocationsTotal      uint64
+	allocationErrorsTotal uint64
 }
 
 // NewPlugin validates cfg against probed device capabilities and builds the advertised unit list.
@@ -180,6 +202,43 @@ func (p *Plugin) UsableMemoryBytes() uint64 {
 // TotalApertureBytes returns the node's GPU shared-memory aperture size.
 func (p *Plugin) TotalApertureBytes() uint64 {
 	return p.totalAperture
+}
+
+// Snapshot returns a thread-safe snapshot of capacity, active grants, and allocation counters.
+func (p *Plugin) Snapshot() MetricsSnapshot {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	seen := make(map[*activeGrant]struct{})
+	var grantedMem, grantedAp uint64
+	for _, g := range p.deviceToGrant {
+		if g == nil {
+			continue
+		}
+		if _, ok := seen[g]; ok {
+			continue
+		}
+		seen[g] = struct{}{}
+		grantedMem += g.maxBytes
+		grantedAp += g.maxApertureBytes
+	}
+
+	return MetricsSnapshot{
+		DeviceName:            p.caps.Name,
+		RenderNode:            p.cfg.RenderNode,
+		ResourceName:          p.cfg.ResourceName,
+		WorkingSetBytes:       p.caps.RecommendedMaxWorkingSetSize,
+		UsableMemoryBytes:     p.usableMemory,
+		TotalApertureBytes:    p.totalAperture,
+		HostPageSize:          p.hostPageSize,
+		TotalUnits:            len(p.devices),
+		HostGrantsEnabled:     p.quotaClient != nil,
+		ActiveGrants:          len(seen),
+		GrantedMemoryBytes:    grantedMem,
+		GrantedApertureBytes:  grantedAp,
+		AllocationsTotal:      p.allocationsTotal,
+		AllocationErrorsTotal: p.allocationErrorsTotal,
+	}
 }
 
 // PlanAllocation calculates the memory and proportional aperture quotas for requestedUnits.
@@ -311,13 +370,18 @@ func (p *Plugin) revokeStaleGrantsLocked(deviceIDs []string) {
 	}
 }
 
-func (p *Plugin) Allocate(_ context.Context, req *pluginapi.AllocateRequest) (*pluginapi.AllocateResponse, error) {
+func (p *Plugin) Allocate(_ context.Context, req *pluginapi.AllocateRequest) (out *pluginapi.AllocateResponse, retErr error) {
 	resp := &pluginapi.AllocateResponse{
 		ContainerResponses: make([]*pluginapi.ContainerAllocateResponse, 0, len(req.ContainerRequests)),
 	}
 
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	defer func() {
+		if retErr != nil {
+			p.allocationErrorsTotal++
+		}
+		p.mu.Unlock()
+	}()
 
 	for _, creq := range req.ContainerRequests {
 		if len(creq.DevicesIDs) == 0 {
@@ -364,8 +428,10 @@ func (p *Plugin) Allocate(_ context.Context, req *pluginapi.AllocateRequest) (*p
 			}
 
 			rec := &activeGrant{
-				token:     tok,
-				deviceIDs: append([]string(nil), creq.DevicesIDs...),
+				token:            tok,
+				deviceIDs:        append([]string(nil), creq.DevicesIDs...),
+				maxBytes:         plan.MemoryBytes,
+				maxApertureBytes: plan.ApertureBytes,
 			}
 			for _, id := range rec.deviceIDs {
 				p.deviceToGrant[id] = rec
@@ -373,6 +439,7 @@ func (p *Plugin) Allocate(_ context.Context, req *pluginapi.AllocateRequest) (*p
 			envs["METAL_VIRTIO_QUOTA_TOKEN"] = hex.EncodeToString(tok[:])
 		}
 
+		p.allocationsTotal++
 		p.logger.Printf("allocated %d unit(s) (mem=%d MiB, aperture=%d MiB, host-grant=%v)",
 			plan.Units, plan.MemoryBytes>>20, plan.ApertureBytes>>20, p.quotaClient != nil)
 
