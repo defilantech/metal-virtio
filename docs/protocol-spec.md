@@ -139,6 +139,7 @@ struct mtlv_status {
 | `11` | `MTLV_OP_QUOTA_GRANT` | `u32 seq, u8 admin_key[32], u8 token[32], u64 max_bytes, u64 max_aperture, u32 max_blobs, u32 max_ctxs` | empty (admin: registers a per-pod `QuotaGroup`) |
 | `12` | `MTLV_OP_QUOTA_REVOKE` | `u32 seq, u8 admin_key[32], u8 token[32]` | empty (admin: revokes a per-pod `QuotaGroup`) |
 | `13` | `MTLV_OP_QUOTA_ATTACH` | `u32 seq, u8 token[32]` | `u64 max_bytes, u64 max_aperture` (attaches context to a pod `QuotaGroup`) |
+| `14` | `MTLV_OP_LIBRARY_NEW_DATA` | `u32 seq, u32 lib_id, u32 data_len, u8 data[data_len]` (4-byte padded) | empty (`err = 0`) or guest-safe load error (executable `.metallib` only) |
 
 When the host is started with a quota admin key (`--gpu-quota-admin-key`), contexts remain fail-closed until they complete `MTLV_OP_QUOTA_ATTACH` (unattached contexts are restricted to two bootstrap blobs for `MTLV_OP_SETUP` and `MTLV_OP_QUOTA_ATTACH` or admin grant/revoke calls).
 

@@ -1,0 +1,116 @@
+From 6f16a180a0810fe0bf0ef92b34f6d33f2eeaba2d Mon Sep 17 00:00:00 2001
+From: "defilan-agent[bot]"
+ <355440997+defilan-agent[bot]@users.noreply.github.com>
+Date: Fri, 1 Jan 2027 11:44:36 -0800
+Subject: [PATCH] Add MTLV_OP_LIBRARY_NEW_DATA for AOT metallib loading
+
+Signed-off-by: defilan-agent[bot] <355440997+defilan-agent[bot]@users.noreply.github.com>
+---
+ Sources/ContainerMetalGPU/MetalExecutor.swift |  2 +-
+ Sources/ContainerMetalGPU/Protocol.swift      |  1 +
+ Sources/MtlvExec/MtlvExec.m                   | 57 ++++++++++++++++++-
+ 3 files changed, 57 insertions(+), 3 deletions(-)
+
+diff --git a/Sources/ContainerMetalGPU/MetalExecutor.swift b/Sources/ContainerMetalGPU/MetalExecutor.swift
+index e823764..7e2b720 100644
+--- a/Sources/ContainerMetalGPU/MetalExecutor.swift
++++ b/Sources/ContainerMetalGPU/MetalExecutor.swift
+@@ -934,7 +934,7 @@ final class MetalExecutor {
+                 w.u64(cap.maxApertureBytes ?? 0)
+                 reply(0, w.data)
+ 
+-            case MV.opLibraryNew, MV.opLibraryNames, MV.opPipelineNew, MV.opEventNew,
++            case MV.opLibraryNew, MV.opLibraryNewData, MV.opLibraryNames, MV.opPipelineNew, MV.opEventNew,
+                  MV.opEventQuery, MV.opObjectFree, MV.opMemoryInfo:
+                 try claim(ctx, .mtlv)
+                 if !MetalExecutor.executorsInProcess {
+diff --git a/Sources/ContainerMetalGPU/Protocol.swift b/Sources/ContainerMetalGPU/Protocol.swift
+index 1241bee..ba5083f 100644
+--- a/Sources/ContainerMetalGPU/Protocol.swift
++++ b/Sources/ContainerMetalGPU/Protocol.swift
+@@ -66,6 +66,7 @@ enum MV {
+     static let opQuotaGrant: UInt32 = 11  // admin: register a per-pod QuotaGroup grant
+     static let opQuotaRevoke: UInt32 = 12  // admin: revoke a per-pod QuotaGroup grant
+     static let opQuotaAttach: UInt32 = 13  // pod context: attach to a granted QuotaGroup
++    static let opLibraryNewData: UInt32 = 14  // load precompiled AOT .metallib bytes
+ 
+     // ring 0 command buffer
+     static let opCBBegin: UInt32 = 16
+diff --git a/Sources/MtlvExec/MtlvExec.m b/Sources/MtlvExec/MtlvExec.m
+index 253c21b..3cb2946 100644
+--- a/Sources/MtlvExec/MtlvExec.m
++++ b/Sources/MtlvExec/MtlvExec.m
+@@ -14,8 +14,9 @@
+     MTLV_OP_PIPELINE_NEW  = 4,
+     MTLV_OP_EVENT_NEW     = 5,
+     MTLV_OP_EVENT_QUERY   = 6,
+-    MTLV_OP_OBJECT_FREE   = 7,
+-    MTLV_OP_MEMORY_INFO   = 8,
++    MTLV_OP_OBJECT_FREE      = 7,
++    MTLV_OP_MEMORY_INFO      = 8,
++    MTLV_OP_LIBRARY_NEW_DATA = 14,
+ 
+     MTLV_OP_CB_BEGIN      = 16,
+     MTLV_OP_ENC_COMPUTE   = 17,
+@@ -318,6 +319,58 @@ void mtlvexec_query(void* ctx, const uint8_t* payload, size_t len,
+             return;
+         }
+ 
++        case MTLV_OP_LIBRARY_NEW_DATA: {
++            uint32_t libID = 0, dataLen = 0;
++            if (!r_u32(&r, &libID) || !r_u32(&r, &dataLen)) {
++                fail_query(done, user, @"malformed query: short LIBRARY_NEW_DATA");
++                return;
++            }
++            size_t pad = (4 - (dataLen % 4)) % 4;
++            if (dataLen == 0 || (size_t)dataLen > r.len - r.off || pad > (r.len - r.off) - (size_t)dataLen) {
++                fail_query(done, user, @"malformed query: invalid metallib length");
++                return;
++            }
++            if (object_count(c) >= c->maxObjects) {
++                fail_query(done, user, [NSString stringWithFormat:@"object limit (%u) reached", c->maxObjects]);
++                return;
++            }
++            NSData* rawData = [NSData dataWithBytes:r.p + r.off length:dataLen];
++            r.off += (size_t)dataLen + pad;
++            c->pendingCompiles++;
++            id<MTLDevice> dev = c->device;
++            dispatch_async(c->compileQueue, ^{
++                @autoreleasepool {
++                    dispatch_data_t dd = dispatch_data_create(rawData.bytes, rawData.length, NULL,
++                                                              DISPATCH_DATA_DESTRUCTOR_DEFAULT);
++                    NSError*        err = nil;
++                    id<MTLLibrary>  lib = [dev newLibraryWithData:dd error:&err];
++                    NSString*       errText = err ? err.localizedDescription : nil;
++                    if (lib && lib.type != MTLLibraryTypeExecutable) {
++                        lib = nil;
++                        errText = @"library data must be an executable metallib";
++                    }
++                    dispatch_async(c->queue, ^{
++                        @autoreleasepool {
++                            c->pendingCompiles--;
++                            if (!c->alive) {
++                                fail_query(done, user, @"context closed");
++                                return;
++                            }
++                            if (lib) {
++                                c->libraries[@(libID)] = lib;
++                                done(user, 0, NULL, 0);
++                            } else {
++                                NSString* safe = guest_safe_diagnostics(errText ?: @"metallib load failed");
++                                fail_query(done, user,
++                                           [NSString stringWithFormat:@"library %u: %@", libID, safe]);
++                            }
++                        }
++                    });
++                }
++            });
++            return;
++        }
++
+         case MTLV_OP_LIBRARY_NAMES: {
+             uint32_t libID = 0;
+             if (!r_u32(&r, &libID)) {
+-- 
+2.54.0 (Apple Git-157)
+
