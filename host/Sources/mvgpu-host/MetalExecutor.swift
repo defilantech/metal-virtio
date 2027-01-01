@@ -934,7 +934,7 @@ final class MetalExecutor {
                 w.u64(cap.maxApertureBytes ?? 0)
                 reply(0, w.data)
 
-            case MV.opLibraryNew, MV.opLibraryNames, MV.opPipelineNew, MV.opEventNew,
+            case MV.opLibraryNew, MV.opLibraryNewData, MV.opLibraryNames, MV.opPipelineNew, MV.opEventNew,
                  MV.opEventQuery, MV.opObjectFree, MV.opMemoryInfo:
                 try claim(ctx, .mtlv)
                 if !MetalExecutor.executorsInProcess {

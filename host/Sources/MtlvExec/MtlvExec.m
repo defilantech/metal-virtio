@@ -14,8 +14,9 @@ enum {
     MTLV_OP_PIPELINE_NEW  = 4,
     MTLV_OP_EVENT_NEW     = 5,
     MTLV_OP_EVENT_QUERY   = 6,
-    MTLV_OP_OBJECT_FREE   = 7,
-    MTLV_OP_MEMORY_INFO   = 8,
+    MTLV_OP_OBJECT_FREE      = 7,
+    MTLV_OP_MEMORY_INFO      = 8,
+    MTLV_OP_LIBRARY_NEW_DATA = 14,
 
     MTLV_OP_CB_BEGIN      = 16,
     MTLV_OP_ENC_COMPUTE   = 17,
@@ -308,6 +309,58 @@ void mtlvexec_query(void* ctx, const uint8_t* payload, size_t len,
                                 done(user, 0, NULL, 0);
                             } else {
                                 NSString* safe = guest_safe_diagnostics(errText ?: @"compile failed");
+                                fail_query(done, user,
+                                           [NSString stringWithFormat:@"library %u: %@", libID, safe]);
+                            }
+                        }
+                    });
+                }
+            });
+            return;
+        }
+
+        case MTLV_OP_LIBRARY_NEW_DATA: {
+            uint32_t libID = 0, dataLen = 0;
+            if (!r_u32(&r, &libID) || !r_u32(&r, &dataLen)) {
+                fail_query(done, user, @"malformed query: short LIBRARY_NEW_DATA");
+                return;
+            }
+            size_t pad = (4 - (dataLen % 4)) % 4;
+            if (dataLen == 0 || (size_t)dataLen > r.len - r.off || pad > (r.len - r.off) - (size_t)dataLen) {
+                fail_query(done, user, @"malformed query: invalid metallib length");
+                return;
+            }
+            if (object_count(c) >= c->maxObjects) {
+                fail_query(done, user, [NSString stringWithFormat:@"object limit (%u) reached", c->maxObjects]);
+                return;
+            }
+            NSData* rawData = [NSData dataWithBytes:r.p + r.off length:dataLen];
+            r.off += (size_t)dataLen + pad;
+            c->pendingCompiles++;
+            id<MTLDevice> dev = c->device;
+            dispatch_async(c->compileQueue, ^{
+                @autoreleasepool {
+                    dispatch_data_t dd = dispatch_data_create(rawData.bytes, rawData.length, NULL,
+                                                              DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+                    NSError*        err = nil;
+                    id<MTLLibrary>  lib = [dev newLibraryWithData:dd error:&err];
+                    NSString*       errText = err ? err.localizedDescription : nil;
+                    if (lib && lib.type != MTLLibraryTypeExecutable) {
+                        lib = nil;
+                        errText = @"library data must be an executable metallib";
+                    }
+                    dispatch_async(c->queue, ^{
+                        @autoreleasepool {
+                            c->pendingCompiles--;
+                            if (!c->alive) {
+                                fail_query(done, user, @"context closed");
+                                return;
+                            }
+                            if (lib) {
+                                c->libraries[@(libID)] = lib;
+                                done(user, 0, NULL, 0);
+                            } else {
+                                NSString* safe = guest_safe_diagnostics(errText ?: @"metallib load failed");
                                 fail_query(done, user,
                                            [NSString stringWithFormat:@"library %u: %@", libID, safe]);
                             }

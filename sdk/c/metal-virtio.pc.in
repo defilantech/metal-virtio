@@ -1,0 +1,10 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: metal-virtio
+Description: Versioned C11 guest ABI library for metal-virtio (Wire Protocol v2)
+Version: @VERSION@
+Libs: -L${libdir} -lmetal_virtio -lpthread
+Cflags: -I${includedir}

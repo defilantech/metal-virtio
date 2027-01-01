@@ -66,6 +66,7 @@ enum MV {
     static let opQuotaGrant: UInt32 = 11  // admin: register a per-pod QuotaGroup grant
     static let opQuotaRevoke: UInt32 = 12  // admin: revoke a per-pod QuotaGroup grant
     static let opQuotaAttach: UInt32 = 13  // pod context: attach to a granted QuotaGroup
+    static let opLibraryNewData: UInt32 = 14  // load precompiled AOT .metallib bytes
 
     // ring 0 command buffer
     static let opCBBegin: UInt32 = 16

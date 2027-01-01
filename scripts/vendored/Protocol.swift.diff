@@ -1,11 +1,11 @@
-227a228,233
+228a229,234
 > /// Where device log lines go. The runtime helper points this at its Logger; the default
 > /// writes to stderr the way the standalone spike host did.
 > nonisolated(unsafe) var metalGPULogSink: (String) -> Void = { s in
 >     FileHandle.standardError.write(Data((s + "\n").utf8))
 > }
 > 
-234c240
+235c241
 <     FileHandle.standardError.write(Data((line + "\n").utf8))
 ---
 >     metalGPULogSink(line)
